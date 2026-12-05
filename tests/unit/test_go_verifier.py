@@ -123,6 +123,7 @@ def test_go_vet_default_failure_is_advisory(
     (outcome,) = report.outcomes
     assert outcome.status is status
     assert "project diagnostic" in outcome.detail
+    assert report.passed is (status is VerifierStatus.ADVISORY)
 
 
 def test_go_vet_timeout_is_reported_as_a_failure(
