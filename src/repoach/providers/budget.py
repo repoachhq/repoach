@@ -380,6 +380,11 @@ def load_budget_config(root: Path, default_db_path: Path) -> BudgetConfig:
     except ValueError as exc:
         raise ProviderConfigError(f"budget configuration invalid: {exc}") from exc
     pinned = configured_env_value((BUDGET_DB_PATH_VAR,), root)
+    if env_only and pinned is None:
+        raise ProviderConfigError(
+            f"budget ledger path missing: {BUDGET_DB_PATH_VAR} is required when "
+            f"{BUDGET_ENV_ONLY_VAR}=1 (CI); the pull request cannot choose it"
+        )
     db_path = Path(pinned).expanduser() if pinned else default_db_path
     return BudgetConfig(
         budget_usd=Decimal(section.usd),
