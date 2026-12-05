@@ -1,11 +1,11 @@
 ---
 id: SP-CONTRIBUTING
 title: CONTRIBUTING.md is a governed spec, registered through a docs/specs stub
-version: 0.1
+version: 0.2
 status: approved
 author: agent
 created: 2026-10-21
-updated: 2026-10-21
+updated: 2026-12-05
 
 owns:
   code: [CONTRIBUTING.md, .github/ISSUE_TEMPLATE/, CODE_OF_CONDUCT.md, docs/community.md, docs/languages.md]
@@ -18,6 +18,15 @@ constraints: {}
 ---
 
 # CONTRIBUTING.md is a governed spec
+
+## Amendment (0.2, 2026-12-05): name the pytest selectors behind AC3
+
+Follow-up to #329: AC3 now names
+`tests/unit/test_check_contributing.py::test_main_exits_zero_when_every_citation_resolves`
+and
+`tests/unit/test_check_contributing.py::test_main_exits_one_and_names_a_dead_path`,
+so the gate grades this criterion instead of refusing CONTRIBUTING.md
+diffs under SP-CONTRIBUTING. Docs-only; no behaviour change.
 
 ## Intent
 
@@ -98,7 +107,9 @@ flowchart TD
 ## Acceptance Criteria
 - [x] AC1: `repoach arch graph | grep -c SP-CONTRIBUTING` → ≥ 1, and `repoach arch check --base origin/develop` → `edge-honesty: ok`.
 - [x] AC2: `head -30 CONTRIBUTING.md | grep -c '^[1-5]\. '` → 5, and step 2 names a measured test duration.
-- [x] AC3: `python scripts/check_contributing.py CONTRIBUTING.md` → exit 0.
+- [x] AC3: `python scripts/check_contributing.py CONTRIBUTING.md` → exit 0 —
+  `tests/unit/test_check_contributing.py::test_main_exits_zero_when_every_citation_resolves`,
+  `tests/unit/test_check_contributing.py::test_main_exits_one_and_names_a_dead_path`.
 - [x] AC4: `grep -c '^| ' docs/languages.md` → 4 (header, separator, Python, TypeScript) — Go and Rust are detected in code but not yet in this table.
 
 ## Open Questions
