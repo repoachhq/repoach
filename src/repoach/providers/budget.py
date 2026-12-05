@@ -86,11 +86,11 @@ from ..project.config import (
     resolve_budget_section,
 )
 from .errors import GatewayError, ProviderConfigError
-from .prices import price_call, price_row
+from .prices import GEMINI_HOST, price_call, price_row
 
 _log = get_logger(__name__)
 
-METERED_PROVIDERS: frozenset[str] = frozenset({"anthropic"})
+METERED_PROVIDERS: frozenset[str] = frozenset({"anthropic", "gemini"})
 """Providers whose calls the guard prices, admits and sums."""
 
 CHARS_PER_TOKEN = Decimal("3.2")
@@ -380,6 +380,11 @@ def load_budget_config(root: Path, default_db_path: Path) -> BudgetConfig:
     except ValueError as exc:
         raise ProviderConfigError(f"budget configuration invalid: {exc}") from exc
     pinned = configured_env_value((BUDGET_DB_PATH_VAR,), root)
+    if env_only and pinned is None:
+        raise ProviderConfigError(
+            f"budget ledger path missing: {BUDGET_DB_PATH_VAR} is required when "
+            f"{BUDGET_ENV_ONLY_VAR}=1 (CI); the pull request cannot choose it"
+        )
     db_path = Path(pinned).expanduser() if pinned else default_db_path
     return BudgetConfig(
         budget_usd=Decimal(section.usd),
@@ -736,8 +741,9 @@ def price_spend(
     Raises:
         UnpricedModelError: The model has no price row on ``on``.
     """
+    provider = "gemini" if host == GEMINI_HOST else "anthropic"
     cost = price_call(
-        "anthropic",
+        provider,
         model,
         host=host,
         input_tokens=input_tokens,

@@ -20,6 +20,7 @@ depends_on:                                                  # remaining imports
   - SP-PROVIDER-INIT-DEDUP                                   # imports providers.anthropic_messages + providers.base (SP-BYO-PROVIDERS reconciliation)
   - SP-DB-PATH-XDG                                           # imports core.config: the anthropic factory reads REPOACH_ANTHROPIC_WORKSPACE_ID (SP-ANTHROPIC-BUDGET-GUARD D6)
   - SP-UNIVERSAL-INSTALL                                     # imports core.paths: the project root whose env layers hold that id
+  - SP-PROVIDER-ANTIGRAVITY-CLI                              # imports providers.antigravity
 provides_to: []                                              # AUTO-maintained
 
 constraints: {}

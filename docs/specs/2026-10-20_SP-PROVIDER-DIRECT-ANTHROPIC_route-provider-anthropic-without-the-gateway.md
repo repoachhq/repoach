@@ -122,7 +122,7 @@ flowchart TD
 
 ## Acceptance Criteria
 - [x] AC1 (superseded 0.3 by AC6): `pytest -q tests/unit/test_doctor_provider_route.py::test_anthropic_without_a_key_is_a_named_problem` → green: no key → `provider_route=direct (anthropic)`, stderr `provider anthropic: no API key`, rc 2; the not-routed wording now belongs to `openai` / `openai_compatible` (`test_unrouted_kind_without_gateway`).
-- [x] AC2 (superseded 0.3): `pytest -q tests/unit/test_doctor_provider_route.py::test_unrouted_kind_with_gateway_names_the_live_route` → green: `provider_route=gateway (<url>)` for an unrouted kind.
+- [x] AC2 (superseded 0.3): superseded by AC6 and removed in #220; an unrouted kind with gateway is tested under AC6 and provider select.
 - [x] AC3: `pytest -q tests/unit/test_doctor_provider_route.py::test_gateway_kind` → green.
 - [x] AC3b: `pytest -q tests/unit/test_doctor_provider_route.py::test_anthropic_credential_order_never_prints_the_value` → green: both set → `REPOACH_ANTHROPIC_API_KEY (present)`; only the second → `ANTHROPIC_API_KEY (present)`; none → the `reads …` line; no value in the output.
 - [ ] AC4: `REPOACH_PROVIDER=anthropic ANTHROPIC_API_KEY=$KEY repoach review pr <n> --dry-run` with no gateway process → rc 0 or 2, `len(reviews) == 4`, no `ERROR`. Not run: no Anthropic key on the measuring machine (`docs/tech_debt.md`); the same path end to end is pinned against a loopback HTTP server by AC5, and the `claude_code` sibling was measured live (SP-UNIVERSAL-PROVIDERS AC3b).

@@ -226,7 +226,7 @@ inspected event by event. Total probe spend: under 0.03 USD.
   - When that size, plus the estimate of the pending tool result, would
     exceed `context_tokens - contract_reserve_tokens`, repoach ends the
     segment at that turn boundary: SIGTERM to the process group with the
-    existing `_kill_subprocess_on_exit(..., group=True)`. The pending tool
+    existing `kill_subprocess_on_exit(..., group=True)`. The pending tool
     call is not answered.
   - The summarizer of the sibling's G4 runs on the transcript repoach
     captured from the stream. A new segment then starts with a **new**

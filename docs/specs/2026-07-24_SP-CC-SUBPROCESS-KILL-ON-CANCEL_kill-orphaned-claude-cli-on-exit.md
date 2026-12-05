@@ -136,16 +136,16 @@ cancelling a losing `claude_code` hedge branch under LEVER-1.
 `src/repoach/llm_proxy/providers/claude_code/client.py`:
 
 ```python
-_SUBPROCESS_KILL_GRACE_S: float = 2.0
+SUBPROCESS_KILL_GRACE_S: float = 2.0
 
 
-async def _kill_subprocess_on_exit(
+async def kill_subprocess_on_exit(
     proc: asyncio.subprocess.Process, req_tag: str
 ) -> None:
     """Ensure ``proc`` is not left running past the end of a stream call.
 
     Best-effort, never raises: sends SIGTERM and waits up to
-    ``_SUBPROCESS_KILL_GRACE_S`` seconds for a clean exit; escalates to
+    ``SUBPROCESS_KILL_GRACE_S`` seconds for a clean exit; escalates to
     SIGKILL and waits again if the child is still alive. A no-op if the
     process has already exited or already vanished.
 
@@ -164,7 +164,7 @@ before `unregister_pid(proc.pid)`.
 ### Nominal
 
 - `stream_response` completes normally (`proc.returncode == 0` already
-  observed via `communicate()` returning) → `_kill_subprocess_on_exit`
+  observed via `communicate()` returning) → `kill_subprocess_on_exit`
   sees `proc.returncode is not None` and returns immediately; no signal
   sent; behavior identical to today.
 

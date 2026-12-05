@@ -118,10 +118,153 @@ def write_fake_claude(
 
 
 def read_calls(log: Path) -> list[dict[str, Any]]:
-    """Return the ``--print`` calls a fake ``claude`` logged."""
+    """Return the ``--print`` calls a fake ``claude`` or ``agy`` logged."""
     if not log.is_file():
         return []
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+
+
+_AGY_SCRIPT = """#!{python}
+import json
+import os
+import subprocess
+import sys
+import time
+
+LOG = {log!r}
+VERSION_LOG = {version_log!r}
+args = sys.argv[1:]
+if args == ["--version"]:
+    with open(VERSION_LOG, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{"argv": args, "cwd": os.getcwd(), "env": dict(os.environ)}}) + "\\n")
+    print({version!r})
+    sys.exit({version_exit_code!r})
+agent = args[args.index("--agent") + 1] if "--agent" in args else ""
+agent_file = os.path.join(os.getcwd(), ".agents", "agents", agent + ".md") if agent else ""
+if agent and not os.path.isfile(agent_file):
+    sys.stderr.write('error: unknown agent "' + agent + '"\\n')
+    sys.exit(1)
+settings = args[args.index("--settings") + 1] if "--settings" in args else ""
+stdin_raw = sys.stdin.read()
+grandchild = None
+if {spawn_grandchild!r}:
+    grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"]).pid
+listing = sorted(
+    os.path.relpath(os.path.join(root, name), os.getcwd())
+    for root, _dirs, files in os.walk(os.getcwd())
+    for name in files
+)
+with open(LOG, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{
+        "argv": args,
+        "stdin": stdin_raw,
+        "cwd": os.getcwd(),
+        "cwd_files": listing,
+        "agent_file": open(agent_file, encoding="utf-8").read() if agent_file else "",
+        "settings": settings,
+        "session_leader": os.getsid(0) == os.getpid(),
+        "pid": os.getpid(),
+        "grandchild_pid": grandchild,
+        "env": dict(os.environ),
+    }}) + "\\n")
+print(json.dumps({{"event": "init", "init": {{"conversation_id": "fake_conv"}}}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 0, "step_type": "user_input"}}}}), flush=True)
+if {tool_step!r}:
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": {tool_step!r},
+    }}}}), flush=True)
+time.sleep({sleep_s!r})
+exit_code = {exit_code!r}
+if exit_code:
+    if {error_text!r}:
+        print(json.dumps({{
+            "event": "result",
+            "result": {{
+                "conversation_id": "fake_conv",
+                "status": "ERROR",
+                "response": "",
+                "error": {error_text!r},
+                "duration_seconds": 0.1,
+                "num_turns": 0,
+            }},
+        }}))
+    sys.stderr.write({stderr!r})
+    sys.exit(exit_code)
+print(json.dumps({{
+    "event": "result",
+    "result": {{
+        "conversation_id": "fake_conv",
+        "status": "SUCCESS",
+        "response": {result!r},
+        "duration_seconds": 0.1,
+        "num_turns": 1,
+        "usage": {usage!r},
+    }},
+}}))
+"""
+
+AGY_FAKE_VERSION = "1.5.10"
+"""The version a fake ``agy`` reports by default: at the supported floor or above."""
+
+AGY_FAKE_USAGE: dict[str, int] = {
+    "input_tokens": 111,
+    "output_tokens": 7,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 100,
+    "total_tokens": 118,
+}
+"""The ``usage`` block a fake ``agy`` reports by default."""
+
+
+def write_fake_agy(
+    directory: Path,
+    *,
+    version: str = AGY_FAKE_VERSION,
+    version_exit_code: int = 0,
+    result: str = APPROVE_JSON,
+    exit_code: int = 0,
+    error_text: str = "",
+    stderr: str = "",
+    sleep_s: float = 0.0,
+    tool_step: str = "",
+    spawn_grandchild: bool = False,
+    usage: dict[str, int] | None = None,
+) -> tuple[Path, Path]:
+    """Write a fake ``agy`` executable into ``directory``.
+
+    Like ``agy``, it exits 1 when ``--agent`` names an agent with no
+    ``.agents/agents/<name>.md`` in its cwd. Each turn logs its argv, stdin,
+    cwd and the files under it, the agent file, the ``--settings`` value,
+    whether it leads its session, its pid (and a grandchild's when
+    ``spawn_grandchild``) and its environment; each ``--version`` call logs
+    its cwd and environment to ``agy_version_calls.jsonl``.
+
+    Returns:
+        ``(executable, turn log)``.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    log = directory / "agy_calls.jsonl"
+    executable = directory / "agy"
+    executable.write_text(
+        _AGY_SCRIPT.format(
+            python=sys.executable,
+            log=str(log),
+            version_log=str(directory / "agy_version_calls.jsonl"),
+            version=version,
+            version_exit_code=version_exit_code,
+            result=result,
+            exit_code=exit_code,
+            error_text=error_text,
+            stderr=stderr,
+            sleep_s=sleep_s,
+            tool_step=tool_step,
+            spawn_grandchild=spawn_grandchild,
+            usage=usage if usage is not None else AGY_FAKE_USAGE,
+        ),
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    return executable, log
 
 
 def _sse(event: str, data: dict[str, Any]) -> bytes:

@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from repoach.llm_proxy.providers import model_catalog
+from repoach.llm_proxy.providers.catalog import classify_thinking
 from repoach.llm_proxy.providers.model_catalog import (
     UNSWEPT_PROVIDERS,
     ListedModel,
@@ -109,8 +110,9 @@ async def test_empty_data_is_a_clean_zero_listing() -> None:
     assert "0" in listing.detail
 
 
-def test_sweepability_excludes_claude_code() -> None:
+def test_unswept_providers_are_the_cli_and_metered_ones() -> None:
     assert is_sweepable("claude_code") is False
+    assert is_sweepable("antigravity") is False
     assert is_sweepable("nvidia_nim") is True
-    assert "claude_code" in UNSWEPT_PROVIDERS
-    assert len(UNSWEPT_PROVIDERS) == 1
+    assert frozenset({"claude_code", "gemini", "antigravity"}) == UNSWEPT_PROVIDERS
+    assert classify_thinking("antigravity/gemini-4-argon-high") == "unknown"

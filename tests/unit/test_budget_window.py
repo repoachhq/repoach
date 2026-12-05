@@ -188,6 +188,7 @@ def test_env_only_ignores_the_checkout_budget_section(
     )
     reset_budget_process_state()
     monkeypatch.setenv("REPOACH_BUDGET_ENV_ONLY", "1")
+    monkeypatch.setenv("REPOACH_BUDGET_DB_PATH", str(clone.parent / "review.db"))
     untrusted = _config(clone)
     assert (
         untrusted.budget_usd,
@@ -198,6 +199,24 @@ def test_env_only_ignores_the_checkout_budget_section(
     reset_budget_process_state()
     monkeypatch.setenv("REPOACH_BUDGET_USD", "1")
     assert _config(clone).budget_usd == Decimal(1)
+
+
+def test_env_only_requires_the_ledger_path_from_the_environment(
+    clone: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#341: under ``REPOACH_BUDGET_ENV_ONLY=1`` the ledger path must come from
+    ``REPOACH_BUDGET_DB_PATH``; the checkout's ``[state].db_path`` is never used."""
+    monkeypatch.setenv("REPOACH_BUDGET_ENV_ONLY", "1")
+    monkeypatch.delenv("REPOACH_BUDGET_DB_PATH", raising=False)
+    (clone / "repoach.toml").write_text('[state]\ndb_path = "pr-chosen.db"\n', encoding="utf-8")
+    with pytest.raises(ProviderConfigError) as caught:
+        _config(clone)
+    assert "REPOACH_BUDGET_DB_PATH" in str(caught.value)
+    assert "required" in str(caught.value)
+    reset_budget_process_state()
+    monkeypatch.setenv("REPOACH_BUDGET_DB_PATH", str(clone.parent / "ci-ledger.db"))
+    config = _config(clone)
+    assert config.db_path == clone.parent / "ci-ledger.db"
 
 
 def test_since_period_without_a_since_is_refused_by_name(

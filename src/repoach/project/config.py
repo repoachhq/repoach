@@ -123,6 +123,7 @@ ProviderKind = Literal[
     "",
     "anthropic",
     "claude_code",
+    "antigravity",
     "openai_compatible",
     "gemini",
     "gateway",
@@ -320,8 +321,10 @@ class CoderSection(_Section):
 class ProviderSection(_Section):
     """``[provider]``: the provider *name* and model ids, never a credential (M4).
 
-    ``cli_path`` is the ``claude`` executable the ``claude_code`` provider
-    runs; empty means ``claude`` on ``PATH`` (SP-UNIVERSAL-PROVIDERS).
+    ``cli_path`` is the executable of the file's own CLI ``kind``: ``claude``
+    for ``claude_code`` (empty means ``claude`` on ``PATH``,
+    SP-UNIVERSAL-PROVIDERS), ``agy`` for ``antigravity`` (empty means ``agy``
+    on ``PATH``, SP-DIRECT-ANTIGRAVITY-ROUTE).
     ``base_url`` is the endpoint root of a bare ``openai_compatible``
     (required there); a preset or ``gemini`` fixes its host and refuses it.
     ``transport_retry_window_s`` is how long one model call keeps retrying

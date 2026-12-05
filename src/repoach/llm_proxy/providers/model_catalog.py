@@ -14,8 +14,12 @@ those is the matrix builder's job, 1b), so this leaf stays decoupled from
 dead or misbehaving provider is captured as ``ok=False`` with a ``detail``
 string and logged, so one bad provider never aborts a full sweep.
 
-``claude_code`` is excluded from the sweep — it is a subprocess backstop with
-no HTTP ``/v1/models`` endpoint, so :func:`is_sweepable` rejects it.
+``claude_code`` and ``antigravity`` are excluded from the sweep — they are
+subprocess backstops with no HTTP ``/v1/models`` endpoint, so
+:func:`is_sweepable` rejects them (SP-PROVIDER-ANTIGRAVITY-CLI G11).
+``gemini`` is excluded until a ChainPilot spec opts it in: its key is metered,
+and a sweep would spend a key the operator set for chain hops only
+(SP-PROXY-GEMINI-PROVIDER D1).
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from repoach.core.logging import get_logger
 
 _log = get_logger(__name__)
 
-UNSWEPT_PROVIDERS: frozenset[str] = frozenset({"claude_code"})
+UNSWEPT_PROVIDERS: frozenset[str] = frozenset({"claude_code", "gemini", "antigravity"})
 
 __all__ = [
     "UNSWEPT_PROVIDERS",
@@ -73,8 +77,10 @@ def is_sweepable(provider_id: str) -> bool:
         provider_id: The stable provider identifier.
 
     Returns:
-        ``False`` for the subprocess backstops in :data:`UNSWEPT_PROVIDERS`
-        (currently ``claude_code``), ``True`` otherwise.
+        ``False`` for the providers in :data:`UNSWEPT_PROVIDERS` (the
+        ``claude_code`` and ``antigravity`` subprocess backstops and the
+        metered ``gemini`` key),
+        ``True`` otherwise.
     """
     return provider_id not in UNSWEPT_PROVIDERS
 

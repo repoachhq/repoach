@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 
 from repoach.llm_proxy.core.anthropic.tools import HeuristicToolParser
-from repoach.llm_proxy.providers.claude_code.client import ClaudeCodeProvider
+from repoach.llm_proxy.providers.cli_common import content_text
 
 
 def _feed_all(parser: HeuristicToolParser, *chunks: str) -> tuple[str, list[dict]]:
@@ -172,7 +172,7 @@ class TestHistoryRoundTrip:
                 },
             ],
         }
-        serialized = ClaudeCodeProvider._content_text(message)
+        serialized = content_text(message)
         _, tools = HeuristicToolParser().feed(serialized)
         assert len(tools) == 1
         assert tools[0]["name"] == "read_file"
@@ -189,7 +189,7 @@ class TestHistoryRoundTrip:
                 }
             ],
         }
-        serialized = ClaudeCodeProvider._content_text(message)
+        serialized = content_text(message)
         text, tools = HeuristicToolParser().feed(serialized)
         assert tools == []
         assert "line1" in text

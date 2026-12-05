@@ -924,6 +924,9 @@ class ReviewTeamOrchestrator:
             )
 
         round1_snapshot = list(outcomes)
+        prior_per_role = _build_prior_review_context(
+            pr_number, diff_hash=diff_hash, db_path=self._db_path
+        )
         outcomes = self._round_two(
             reviewers=reviewers,
             round1_outcomes=outcomes,
@@ -933,6 +936,7 @@ class ReviewTeamOrchestrator:
             pr_number=pr_number,
             extra_prompt_section=lessons_block,
             arch_edges=arch_edges_block,
+            prior_per_role=prior_per_role,
         )
         round2_ran = False
         for before, after in zip(round1_snapshot, outcomes, strict=True):
@@ -1921,6 +1925,7 @@ class ReviewTeamOrchestrator:
         pr_number: int,
         extra_prompt_section: str = "",
         arch_edges: str = "",
+        prior_per_role: dict[BotRole, PriorReviewContext] | None = None,
     ) -> list[ReviewerOutcome]:
         """Re-invoke every reviewer that flagged blocker / major.
 
@@ -1949,6 +1954,10 @@ class ReviewTeamOrchestrator:
             arch_edges: The declared-dependency block for the Architect's
                 ``{ARCH_EDGES}`` placeholder — same block as round 1, so
                 edge-awareness is consistent across both rounds.
+            prior_per_role: Cross-invocation context per reviewer role
+                (issue #370) — each flagging reviewer also receives its own
+                prior verdict via ``prior_review=`` so it sees its history
+                across review turns, not just within this run.
 
         Returns:
             New outcomes — one per reviewer.  For reviewers that did
@@ -1979,6 +1988,7 @@ class ReviewTeamOrchestrator:
                     pr_number=pr_number,
                     spec_plan=spec_plan,
                     dialogue_context=ctx,
+                    prior_review=(prior_per_role or {}).get(reviewer.role),
                     extra_prompt_section=extra_prompt_section,
                     arch_edges=arch_edges,
                 )

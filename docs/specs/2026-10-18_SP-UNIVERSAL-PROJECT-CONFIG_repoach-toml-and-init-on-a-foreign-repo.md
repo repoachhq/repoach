@@ -1,11 +1,11 @@
 ---
 id: SP-UNIVERSAL-PROJECT-CONFIG
 title: repoach.toml and repoach init on a foreign repository; spec source and spec dir
-version: 0.1
+version: 0.1.1
 status: draft
 author: agent
 created: 2026-10-18
-updated: 2026-10-20
+updated: 2026-12-04
 
 owns:
   code: [src/repoach/project/, tests/unit/test_project_config.py, tests/unit/test_init_foreign_repo.py]
@@ -26,6 +26,8 @@ repoach everything project-specific: forge, branches, merge method,
 languages, commands, spec and plan directories, bot identity, state
 path. `repoach init` writes it from measured defaults and never touches
 the host's hooks, CI or agent configuration.
+
+**0.1.1 (2026-12-04): kind list refreshed.** The `[provider].kind` comment in the Interface sample now lists `antigravity` and `gemini`, the kinds `ProviderKind` accepts since #361 and #355. No behaviour change.
 
 ## Context
 
@@ -101,7 +103,7 @@ forbidden_prefixes = []          # added to the built-in list
 forbidden_paths = []
 
 [provider]
-kind = ""                        # anthropic | claude_code | openai | openai_compatible | gateway
+kind = ""                        # anthropic | claude_code | antigravity | openai | openai_compatible | gemini | gateway
 opus = ""                        # model id per tier (SP-UNIVERSAL-PROVIDERS)
 sonnet = ""
 haiku = ""
