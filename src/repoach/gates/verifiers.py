@@ -578,7 +578,7 @@ VERIFIERS: dict[str, Verifier] = {
         ("vet", "./..."),
         advisory_unless_declared=True,
         project_scoped=True,
-        env=(("GOTOOLCHAIN", "local"),),
+        env=(("GOTOOLCHAIN", "local"), ("CGO_ENABLED", "0")),
     ),
     "bash_n": CommandVerifier("bash_n", Language.SHELL, "bash", ("-n", "{file}")),
     "shellcheck": CommandVerifier(
