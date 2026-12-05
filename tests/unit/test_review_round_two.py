@@ -393,3 +393,71 @@ def test_render_prompt_falls_back_when_no_dialogue_context():
     rendered = arch._render_prompt("DIFF", spec_plan=None, dialogue_context=None)
     assert "{DIALOGUE_CONTEXT}" not in rendered
     assert "round 1" in rendered
+
+
+# ---------------------------------------------------------------------------
+# 11. prior review context is injected into round 2 (issue #370)
+# ---------------------------------------------------------------------------
+
+
+def test_round_two_injects_prior_review_context(tmp_path, monkeypatch):
+    """#370: round 2 must forward each flagging reviewer's prior cross-invocation
+    context (PriorReviewContext) so the reviewer sees its own history across turns."""
+    from repoach.review.reviewer import PriorReviewContext
+
+    orch = _orchestrator(tmp_path)
+    reviewers = [_reviewer(BotRole.SCRIBE)]
+    blocker = ReviewComment(file="src/x.py", line=42, severity="blocker", body="b")
+    round1 = [
+        _outcome(role=BotRole.SCRIBE, verdict=ReviewVerdict.REQUEST_CHANGES, comments=[blocker]),
+    ]
+    captured_kwargs = {}
+
+    def fake_review_diff(diff, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _outcome(role=BotRole.SCRIBE, verdict=ReviewVerdict.APPROVE)
+
+    monkeypatch.setattr(reviewers[0], "review_diff", MagicMock(side_effect=fake_review_diff))
+    prior = PriorReviewContext(
+        role=BotRole.SCRIBE,
+        verdict=ReviewVerdict.REQUEST_CHANGES,
+        summary="previous round asked for X",
+        n_comments=2,
+        diff_changed=True,
+    )
+    orch._round_two(
+        reviewers=reviewers,
+        round1_outcomes=round1,
+        spec_plan=None,
+        guard_events=[],
+        diff="diff",
+        pr_number=1,
+        prior_per_role={BotRole.SCRIBE: prior},
+    )
+    assert captured_kwargs.get("prior_review") is prior
+
+
+def test_round_two_without_prior_context_passes_none(tmp_path, monkeypatch):
+    """#370: when no prior context exists, prior_review is None (first review)."""
+    orch = _orchestrator(tmp_path)
+    reviewers = [_reviewer(BotRole.SCRIBE)]
+    blocker = ReviewComment(file="src/x.py", line=42, severity="blocker", body="b")
+    round1 = [
+        _outcome(role=BotRole.SCRIBE, verdict=ReviewVerdict.REQUEST_CHANGES, comments=[blocker]),
+    ]
+    captured_kwargs = {}
+
+    def fake_review_diff(diff, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _outcome(role=BotRole.SCRIBE, verdict=ReviewVerdict.APPROVE)
+
+    monkeypatch.setattr(reviewers[0], "review_diff", MagicMock(side_effect=fake_review_diff))
+    orch._round_two(
+        reviewers=reviewers,
+        round1_outcomes=round1,
+        spec_plan=None,
+        guard_events=[],
+        diff="diff",
+        pr_number=1,
+    )
+    assert captured_kwargs.get("prior_review") is None

@@ -23,6 +23,16 @@ constraints:
 
 # The reviewer remembers every round
 
+## Amendment (0.8, 2026-12-05): prior review context is also injected into round 2
+
+Issue #370: the round-2 confirm-or-retract pass (`_round_two`) previously
+received only the in-run `DialogueContext` (peer outcomes, guard verdicts,
+file excerpts). It now also receives each flagging reviewer's
+`PriorReviewContext` (cross-invocation history from `pr_review_dialogue`)
+via the new `prior_per_role` parameter, forwarded as `prior_review=` to
+`review_diff`. This ensures the reviewer sees its own prior verdicts across
+review turns, not just within a single run.
+
 ## Amendment (0.6, 2026-11-18): the replay reads the anonymised fixture, the live condition is any project's
 
 Owner principle 2026-11-17, repoach is for everyone. C1 replayed
