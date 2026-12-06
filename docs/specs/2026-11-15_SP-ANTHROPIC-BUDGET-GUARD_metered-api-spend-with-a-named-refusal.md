@@ -1,7 +1,7 @@
 ---
 id: SP-ANTHROPIC-BUDGET-GUARD
 title: Every metered Anthropic call is priced, summed against a configured budget, and refused by name when the budget is reached
-version: 0.14
+version: 0.15
 status: approved
 author: agent
 created: 2026-11-15
@@ -22,7 +22,7 @@ constraints:
 
 # Every metered Anthropic call is priced, summed against a budget, and refused by name when the budget is reached
 
-## Amendment (0.14, 2026-12-06): METERING_EVENT moves below api and routing
+## Amendment (0.15, 2026-12-06): METERING_EVENT moves below api and routing
 
 #344: `METERING_EVENT` now lives in `src/repoach/llm_proxy/metering.py`,
 owned by SP-METERING-EVENT-HOME; `routing/budget_gate.py` imports it from
