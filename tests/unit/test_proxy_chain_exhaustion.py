@@ -40,6 +40,7 @@ from repoach.llm_proxy.config import settings as settings_module
 from repoach.llm_proxy.config.settings import Settings
 from repoach.llm_proxy.providers.base import BaseProvider, ProviderConfig
 from repoach.llm_proxy.routing import get_breaker, reset_breaker
+from repoach.llm_proxy.routing.breaker import SUBSCRIPTION_EXHAUSTED
 from repoach.llm_proxy.routing.refs import ModelRef
 
 
@@ -183,4 +184,36 @@ def test_preflight_exhaustion_returns_502(monkeypatch: pytest.MonkeyPatch) -> No
         "a pre-flight-exhausted chain must return 502 without dispatching a single candidate"
     )
     assert "breaker-tripped" in json.dumps(response.json())
+    assert 105 <= int(response.headers["retry-after"]) <= 120
+
+
+def test_chain_held_error_keeps_the_502_wire_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NG1: a pre-flight chain whose tail is held renders ChainHeldError on the wire.
+
+    The 502 body keeps the ``{"error", "message"}`` detail shape and the
+    ``Retry-After`` header names the hold's remaining seconds.
+    """
+    ref = ModelRef.parse("nvidia_nim/only-model")
+    get_breaker().hold(ref, now=time.monotonic(), ttl_s=120.0, reason=SUBSCRIPTION_EXHAUSTED)
+
+    providers: dict[str, BaseProvider] = {
+        "nvidia_nim": _AlwaysFailingProvider(
+            ProviderConfig(api_key="x"), error_message="must never be dispatched"
+        ),
+    }
+    client = _wire_client(
+        monkeypatch,
+        chain_env="nvidia_nim/only-model",
+        providers=providers,
+    )
+
+    with client:
+        response = client.post("/v1/messages", json=_request_body())
+
+    assert response.status_code == 502
+    assert providers["nvidia_nim"].call_count == 0
+    detail = response.json()["detail"]
+    assert detail["error"] == "subscription_exhausted"
+    assert detail["message"].startswith("subscription exhausted on nvidia_nim until ")
+    assert "every hop ahead of it in the chain failed or was skipped" in detail["message"]
     assert 105 <= int(response.headers["retry-after"]) <= 120
