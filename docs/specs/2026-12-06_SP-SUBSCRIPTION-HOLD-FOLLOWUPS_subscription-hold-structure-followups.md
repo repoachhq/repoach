@@ -111,8 +111,8 @@ def _exhaustion_cause(
 
 ### Nominal
 
-1. A `claude` CLI usage-limit answer arrives. The failover classifies it as `subscription_exhausted`. The exception handler extracts `hold_s = exc.ttl_s` and calls `self._trip_breaker(candidate, SUBSCRIPTION_EXHAUSTED, chain=chain, exc=exc)`.
-2. `_trip_breaker` sees `reason in SUBSCRIPTION_REASONS`, asserts `isinstance(exc, SubscriptionLimitError)`, calls `self._hold_provider(ref, reason, exc.ttl_s)` and returns early.
+1. A `claude` CLI usage-limit answer arrives. The failover classifies it as `subscription_exhausted`. The exception handler passes the exception through to `self._trip_breaker(candidate, SUBSCRIPTION_EXHAUSTED, chain=chain, exc=exc)`.
+2. `_trip_breaker` sees `reason in SUBSCRIPTION_REASONS`, checks `isinstance(exc, SubscriptionLimitError)`; if not, logs the bound exc with the reason and raises `ValueError`; otherwise calls `self._hold_provider(ref, reason, exc.ttl_s)` and returns early.
 3. On a later request whose chain is entirely held, `create_message` pre-flights, builds the hold sentence via `_subscription_hold_sentence`, and raises `ChainHeldError(message=subscription, headers=retry_after)`. FastAPI renders the same 502 body.
 4. The agent dispatcher catches `ChainHeldError`, returns `_subscription_response(request, exc.hold_message, started_ms)` with `AgentError.code = subscription_exhausted`.
 5. If the walk exhausts without serving content and the last tried ref was not the configured tail (some refs were held/skipped), `_walk_chain` calls `self._exhaustion_cause(chain, original_request)` and yields the sentence as an in-band SSE `error` event with `type = subscription_exhausted`. The dispatcher's `failure.type` branch maps it to the same `AgentError`.
@@ -146,7 +146,7 @@ flowchart LR
     end
     API[api/routes.py] -->|import| HS
     API -->|import| SL
-    Usage[providers/claude_code/usage_limit.py] -. no longer imports Routing
+    Usage[providers/claude_code/usage_limit.py] -.->|no longer imports| Routing[routing/breaker.py]
     Svc[api/services.py] -->|raise| CH[ChainHeldError]
     Disp[api/agent_dispatcher.py] -->|catch| CH
     Svc -->|_trip_breaker(exc=)| Exc[SubscriptionLimitError.ttl_s]
