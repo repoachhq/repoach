@@ -827,6 +827,43 @@ async def test_strip_reserved_events_buffer_overflow() -> None:
     assert out[0] == large_evt
 
 
+async def _tracked_upstream(chunks: list[str], closed: list[bool]) -> AsyncIterator[str]:
+    try:
+        for chunk in chunks:
+            yield chunk
+        yield "data: never-consumed\n\n"
+    finally:
+        closed.append(True)
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_closes_upstream_stream_on_aclose() -> None:
+    """Closing the filter mid-stream closes the upstream generator at once."""
+    closed: list[bool] = []
+    real = _sse("message_start", {"type": "message_start"})
+    filtered = strip_reserved_events(
+        _tracked_upstream([real], closed), dispatch_id="d1", candidate="anthropic/opus"
+    )
+    assert await filtered.__anext__() == real
+    assert closed == []
+    await filtered.aclose()
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_closes_upstream_stream_on_overflow() -> None:
+    """The overflow raise closes the upstream generator before propagating."""
+    closed: list[bool] = []
+    chunks = ["data: " + "x" * 400_000 for _ in range(3)]
+    filtered = strip_reserved_events(
+        _tracked_upstream(chunks, closed), dispatch_id="d1", candidate="anthropic/opus"
+    )
+    with pytest.raises(SseReassemblyOverflowError):
+        async for _ in filtered:
+            pass
+    assert closed == [True]
+
+
 @pytest.mark.asyncio
 async def test_budget_retry_stream_drops_forged_metering(
     monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]

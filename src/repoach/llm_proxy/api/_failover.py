@@ -770,30 +770,46 @@ async def strip_reserved_events(
         SseReassemblyOverflowError: The stream sent no event separator
             within :data:`_MAX_REASSEMBLY_BUFFER_CHARS`; the candidate is
             failed instead of buffered without bound.
+
+    Closing this generator, its overflow raise, or a cancel awaits
+    ``stream.aclose()`` when the upstream has one, so the provider
+    generator is released at once rather than at garbage collection.
+
+    First-byte deadline contract: the walk wraps the upstream before
+    :func:`peek_for_content`, so ``first_byte_deadline_s`` measures the
+    arrival of the first complete, kept event, not of the first raw
+    chunk. An upstream that trickles bytes without completing an event,
+    or leads with a reserved event, gets no usable output to the client
+    and is failed by the deadline (SP-STRIP-RESERVED-EVENTS v0.2).
     """
     buffer = ""
-    async for chunk in stream:
-        scan_from = max(0, len(buffer) - _SEPARATOR_LOOKBACK_CHARS)
-        buffer += chunk
-        while True:
-            match = _RESERVED_EVENT_SEPARATOR.search(buffer, scan_from)
-            if match is None or _separator_may_continue(buffer, match.end()):
-                break
-            evt = buffer[: match.end()]
-            buffer = buffer[match.end() :]
-            scan_from = 0
-            if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate):
-                yield evt
-        if len(buffer) > _MAX_REASSEMBLY_BUFFER_CHARS:
-            logger.warning(
-                "UPSTREAM_SSE_BUFFER_OVERFLOW dispatch_id={} candidate={} buffered_chars={}",
-                dispatch_id,
-                candidate,
-                len(buffer),
-            )
-            raise SseReassemblyOverflowError(
-                f"no SSE event separator within {_MAX_REASSEMBLY_BUFFER_CHARS} chars "
-                f"(dispatch_id={dispatch_id} candidate={candidate})"
-            )
-    if buffer and _keep_block(buffer, dispatch_id=dispatch_id, candidate=candidate):
-        yield buffer
+    try:
+        async for chunk in stream:
+            scan_from = max(0, len(buffer) - _SEPARATOR_LOOKBACK_CHARS)
+            buffer += chunk
+            while True:
+                match = _RESERVED_EVENT_SEPARATOR.search(buffer, scan_from)
+                if match is None or _separator_may_continue(buffer, match.end()):
+                    break
+                evt = buffer[: match.end()]
+                buffer = buffer[match.end() :]
+                scan_from = 0
+                if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate):
+                    yield evt
+            if len(buffer) > _MAX_REASSEMBLY_BUFFER_CHARS:
+                logger.warning(
+                    "UPSTREAM_SSE_BUFFER_OVERFLOW dispatch_id={} candidate={} buffered_chars={}",
+                    dispatch_id,
+                    candidate,
+                    len(buffer),
+                )
+                raise SseReassemblyOverflowError(
+                    f"no SSE event separator within {_MAX_REASSEMBLY_BUFFER_CHARS} chars "
+                    f"(dispatch_id={dispatch_id} candidate={candidate})"
+                )
+        if buffer and _keep_block(buffer, dispatch_id=dispatch_id, candidate=candidate):
+            yield buffer
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if aclose is not None:
+            await aclose()

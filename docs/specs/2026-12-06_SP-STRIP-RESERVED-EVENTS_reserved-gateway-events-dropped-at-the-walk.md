@@ -156,7 +156,7 @@ flowchart TD
 - [ ] AC7: existing unit tests in `test_proxy_chain_failover.py`, `test_budget_gate_dispatch.py`, `test_capability_gateway_dispatcher.py` pass unchanged.
 - [ ] AC8: a block the classifier cannot decode into one JSON object fails closed: it is dropped when a single `data:` line decodes on its own to a reserved event, or when the block text carries a reserved marker; otherwise it passes. Bad JSON with `event: error`, an array payload, a non-object `error` and a non-string `error.type` pass. Selector: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_malformed_payloads`
 - [ ] AC9: an upstream that never sends a separator, over several small chunks, overflows the reassembly cap and the walk fails over to the next candidate, which serves the response. Selector: `tests/unit/test_upstream_reserved_strip.py::test_walk_fails_over_on_sse_reassembly_overflow`
-- [ ] AC10: closing the filter, or its overflow raise, closes the upstream stream. Selector: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_closes_upstream_stream`
+- [ ] AC10: closing the filter, or its overflow raise, closes the upstream stream. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_closes_upstream_stream_on_aclose`, `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_closes_upstream_stream_on_overflow`
 
 ## Open Questions
 
