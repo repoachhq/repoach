@@ -10,8 +10,7 @@ from repoach.health.credits import get_cached_credits
 from repoach.llm_proxy.config.settings import Settings
 from repoach.llm_proxy.core.anthropic import get_token_count
 from repoach.llm_proxy.instance import current_instance
-from repoach.llm_proxy.providers.claude_code.usage_limit import hold_statuses
-from repoach.llm_proxy.routing import RoutingTable, Tier, get_breaker
+from repoach.llm_proxy.routing import RoutingTable, Tier, get_breaker, hold_statuses
 from repoach.llm_proxy.routing.budget_gate import BudgetDispatchGuard, gateway_budget_config
 from repoach.providers.budget import (
     BudgetRefusedError,

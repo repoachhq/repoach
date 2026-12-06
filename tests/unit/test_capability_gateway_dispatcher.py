@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 from repoach.llm_proxy.api.agent_dispatcher import (
@@ -36,6 +37,7 @@ from repoach.llm_proxy.api.models.agent_v1 import (
 from repoach.llm_proxy.api.models.agent_v1 import (
     Message as AgentMessage,
 )
+from repoach.llm_proxy.api.services import ChainHeldError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -456,3 +458,48 @@ async def test_dispatch_agent_request_with_tool_call_in_history() -> None:
     assert len(sent_request.messages) == 3
     assert sent_request.messages[1].content[0].type == "tool_use"
     assert sent_request.messages[2].content[0].type == "tool_result"
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_maps_subscription_detail_to_agent_error() -> None:
+    """The held-chain branches of dispatch_agent_request (issue #349 follow-up).
+
+    Covers three branches:
+    1. pre-dispatch ChainHeldError raised by the service (pre-flight 502).
+    2. SSE in-band error event with failure.type == subscription_exhausted.
+    3. a non-matching HTTPException being re-raised.
+    """
+    request = _build_request()
+
+    # 1. ChainHeldError pre-flight branch
+    held = ChainHeldError(message="subscription exhausted on claude_code until 13:50 UTC ...")
+    service = MagicMock()
+    service.create_message = MagicMock(side_effect=held)
+    response = await dispatch_agent_request(request, service)
+    assert response.stop_reason == "error"
+    assert response.error is not None
+    assert response.error.code == "subscription_exhausted"
+    assert "until 13:50 UTC" in response.error.message
+
+    # 2. SSE failure.type branch (in-band error event from the walk)
+    sse_error = _sse(
+        [
+            {
+                "type": "error",
+                "error": {"type": "subscription_exhausted", "message": "held in-band"},
+            }
+        ]
+    )
+    service2 = MagicMock()
+    service2.create_message = MagicMock(
+        return_value=StreamingResponse(_async_chunks(sse_error), media_type="text/event-stream")
+    )
+    response2 = await dispatch_agent_request(request, service2)
+    assert response2.error is not None and response2.error.code == "subscription_exhausted"
+    assert response2.error.message == "held in-band"
+
+    # 3. non-matching HTTPException is re-raised
+    service3 = MagicMock()
+    service3.create_message = MagicMock(side_effect=HTTPException(status_code=502, detail="boom"))
+    with pytest.raises(HTTPException):
+        await dispatch_agent_request(request, service3)

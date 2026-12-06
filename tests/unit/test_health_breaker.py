@@ -7,6 +7,7 @@ out of the resolved chain, and the service wiring that trips it.
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -19,13 +20,17 @@ from repoach.health.credits import reset_credits_cache
 from repoach.llm_proxy.api.app import create_app
 from repoach.llm_proxy.api.dependencies import get_credits_client, get_settings
 from repoach.llm_proxy.api.model_router import ModelRouter, ResolvedModel
+from repoach.llm_proxy.api.models.anthropic import Message, MessagesRequest
 from repoach.llm_proxy.api.services import ClaudeProxyService
 from repoach.llm_proxy.config import settings as settings_module
 from repoach.llm_proxy.config.settings import (
     Settings,
 )
+from repoach.llm_proxy.providers.claude_code.usage_limit import UsageLimit
+from repoach.llm_proxy.providers.exceptions import SubscriptionLimitError
 from repoach.llm_proxy.routing import get_breaker, reset_breaker
 from repoach.llm_proxy.routing.breaker import (
+    SUBSCRIPTION_EXHAUSTED,
     BreakerState,
     escalated_ttl,
     ttl_for_reason,
@@ -841,3 +846,122 @@ def test_get_credits_client_returns_async_client() -> None:
     """The dependency returns an httpx.AsyncClient."""
     client = get_credits_client()
     assert isinstance(client, httpx.AsyncClient)
+
+
+def test_trip_breaker_derives_the_hold_from_the_subscription_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When _trip_breaker is called with a subscription reason and a
+    SubscriptionLimitError, it uses exc.ttl_s for the hold TTL."""
+    monkeypatch.setenv("REPOACH_BREAKER_ENABLED", "true")
+    service = _service(monkeypatch, enabled=True)
+    cand = _candidate()
+    now = time.monotonic()
+
+    limit = UsageLimit(
+        resets_at=datetime(2026, 1, 1, 13, 50, tzinfo=UTC),
+        ttl_s=6600.0,
+        until=datetime(2026, 1, 1, 13, 50, tzinfo=UTC),
+        defaulted=False,
+        capped=False,
+        message="limit",
+    )
+    exc = SubscriptionLimitError(
+        "subscription limit reached",
+        limit=limit,
+        until="until 13:50 UTC (the CLI's own answer)",
+    )
+
+    service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=exc)
+
+    ref = _ref(cand.provider_model_ref)
+    entry = next(e for e in get_breaker().snapshot(now) if e.ref == ref)
+    assert entry.reason == SUBSCRIPTION_EXHAUSTED
+    assert entry.ttl_remaining_s == pytest.approx(6600.0, abs=1.0)
+    # consecutive_failures should NOT increment for holds (holds are not strikes)
+    assert entry.consecutive_failures == 0
+
+
+def test_trip_breaker_fails_a_subscription_reason_without_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subscription reason without a SubscriptionLimitError raises ValueError."""
+    monkeypatch.setenv("REPOACH_BREAKER_ENABLED", "true")
+    service = _service(monkeypatch, enabled=True)
+    cand = _candidate()
+
+    with pytest.raises(ValueError, match="SubscriptionLimitError"):
+        service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=None)
+
+    with pytest.raises(ValueError, match="SubscriptionLimitError"):
+        service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=Exception("other"))
+
+
+def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
+    """hold_statuses groups holds by provider and picks the longest TTL."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    entries = [
+        ("claude_code/opus", "subscription_exhausted", 100.0),
+        ("claude_code/sonnet", "subscription_exhausted", 3600.0),
+        ("groq/x", "timeout", 50.0),
+    ]
+    from repoach.llm_proxy.routing import hold_statuses, status_line
+
+    holds = hold_statuses(entries, now=now)
+
+    expected_until = (now + timedelta(seconds=3600)).isoformat()
+    expected_line = status_line("claude_code", now + timedelta(seconds=3600))
+    assert holds == [
+        {
+            "provider": "claude_code",
+            "reason": SUBSCRIPTION_EXHAUSTED,
+            "until": expected_until,
+            "line": expected_line,
+        }
+    ]
+    # Verify the actual values
+    assert holds[0]["until"] == "2026-01-01T13:00:00+00:00"
+    assert holds[0]["line"] == "claude_code: subscription_exhausted until 13:00 UTC"
+
+
+def test_status_line_formats_wall_clock() -> None:
+    """status_line returns the expected format using wall_clock."""
+    from repoach.llm_proxy.routing import status_line
+
+    # wall_clock rounds to nearest minute (adds 30s before truncating)
+    # Use exactly 13:50:00 so rounding gives 13:50 UTC
+    moment = datetime(2026, 1, 1, 13, 50, 0, tzinfo=UTC)
+    line = status_line("claude_code", moment)
+    assert line == "claude_code: subscription_exhausted until 13:50 UTC"
+
+
+def test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two None branches of _exhaustion_cause, plus its held-tail branch.
+
+    An empty chain and a chain whose last ref IS the configured tail carry no
+    exhaustion sentence; a chain that lost its tail to a subscription hold
+    returns the D4 sentence naming the tail.
+    """
+    for key in ("MODEL", "MODEL_SONNET", "REPOACH_PROXY_DEFAULT_MODEL", "REPOACH_MODEL_SONNET"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MODEL_SONNET", "nvidia_nim/a/b,open_router/c,claude_code/sonnet")
+    service = _service(monkeypatch, enabled=True)
+    request = MessagesRequest(
+        model="claude-sonnet-4",
+        max_tokens=64,
+        messages=[Message(role="user", content="ping")],
+    )
+    chain = service._model_router.resolve_chain("claude-sonnet-4")
+    tail = service._model_router.configured_tail("claude-sonnet-4")
+    assert ModelRef.parse(chain[-1].provider_model_ref) == tail
+
+    assert service._exhaustion_cause([], request) is None
+    assert service._exhaustion_cause(chain, request) is None
+
+    get_breaker().hold(tail, now=time.monotonic(), ttl_s=3600.0, reason=SUBSCRIPTION_EXHAUSTED)
+    sentence = service._exhaustion_cause(chain[:-1], request)
+    assert sentence is not None
+    assert sentence.startswith("subscription exhausted on claude_code until ")
+    assert sentence.endswith("every hop ahead of it in the chain failed or was skipped")
