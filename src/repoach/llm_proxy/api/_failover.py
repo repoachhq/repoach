@@ -520,8 +520,6 @@ async def peek_for_content(
     )
 
 
-# --- SP-STRIP-RESERVED-EVENTS ---------------------------------------------------
-
 _SSE_LINE_ENDING = re.compile(r"\r\n|\r|\n")
 """One SSE line terminator: CRLF, LF, or CR — the only line breaks the SSE spec defines."""
 
@@ -550,15 +548,92 @@ class SseReassemblyOverflowError(Exception):
     """
 
 
-def reserved_event_reason(block: str) -> str | None:
-    """Classify one complete SSE block against the reserved gateway event types.
+_RESERVED_MARKERS: tuple[str, ...] = (METERING_EVENT, *sorted(GATEWAY_ERROR_TYPES))
+"""Reserved type names, metering first; a block that cannot be decoded and
+contains one of them is reserved under the first one it contains."""
+
+
+@dataclass(frozen=True)
+class _DecodedData:
+    """Outcome of decoding one SSE ``data`` payload.
+
+    Attributes:
+        payload: The decoded JSON object, or None when the text is not one.
+        error: Why the text is not a JSON object, or None when it is.
+    """
+
+    payload: dict | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class _BlockVerdict:
+    """Classification of one SSE block.
+
+    Attributes:
+        reason: The reserved type the block carries, or None to relay it.
+        malformed: Why the block's joined ``data`` payload is not a JSON
+            object, or None when it is one (or the block has no data).
+    """
+
+    reason: str | None
+    malformed: str | None
+
+
+def _decode_data(text: str) -> _DecodedData:
+    """Decode one SSE ``data`` payload into a JSON object.
 
     Args:
-        block: One complete SSE event including its trailing blank-line separator.
+        text: The payload, ``data:`` prefixes removed.
 
     Returns:
-        "repoach_metering", "budget_exhausted", "unpriced_model" or
-        "budget_ledger_unwritable" when the block is reserved, else None.
+        The object, or the reason the text is not one. The decode error is
+        returned, not swallowed: :func:`strip_reserved_events` logs it.
+    """
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return _DecodedData(payload=None, error=f"JSONDecodeError: {exc}")
+    if not isinstance(parsed, dict):
+        return _DecodedData(payload=None, error=f"not a JSON object: {type(parsed).__name__}")
+    return _DecodedData(payload=parsed, error=None)
+
+
+def _payload_reason(event_name: str | None, payload: dict) -> str | None:
+    """Return the reserved type a decoded payload carries, else None.
+
+    Args:
+        event_name: The block's ``event:`` field, or None.
+        payload: One decoded ``data`` object.
+
+    Returns:
+        ``repoach_metering`` or the reserved ``error.type``, else None.
+    """
+    data_type = payload.get("type")
+    if data_type == METERING_EVENT:
+        return METERING_EVENT
+    if event_name == "error" or data_type == "error":
+        error_payload = payload.get("error")
+        if isinstance(error_payload, dict):
+            error_type = error_payload.get("type")
+            if isinstance(error_type, str) and error_type in GATEWAY_ERROR_TYPES:
+                return error_type
+    return None
+
+
+def _classify_block(block: str) -> _BlockVerdict:
+    """Classify one SSE block, failing closed on what cannot be decoded.
+
+    The block is reserved when its ``event:`` field is ``repoach_metering``,
+    when its joined ``data`` payload or any single ``data:`` line decodes to
+    a reserved event, or when the joined payload is not a JSON object and the
+    block text contains a reserved marker (SP-STRIP-RESERVED-EVENTS v0.2).
+
+    Args:
+        block: One complete SSE event, separator included.
+
+    Returns:
+        The reserved type (or None) and why the joined payload is malformed.
     """
     event_name: str | None = None
     data_lines: list[str] = []
@@ -567,25 +642,78 @@ def reserved_event_reason(block: str) -> str | None:
             event_name = line[len("event:") :].strip()
         elif line.startswith("data:"):
             data_lines.append(line[len("data:") :].strip())
-    payload: dict | None = None
     raw_data = "\n".join(data_lines)
+    malformed: str | None = None
     if raw_data and raw_data != "[DONE]":
-        try:
-            parsed = json.loads(raw_data)
-        # repoach: allow-silent-except reason="invalid JSON falls back to None"
-        except json.JSONDecodeError:
-            parsed = None
-        payload = parsed if isinstance(parsed, dict) else None
-    data_type = payload.get("type") if payload is not None else None
-    if event_name == METERING_EVENT or data_type == METERING_EVENT:
-        return METERING_EVENT
-    if event_name == "error" or data_type == "error":
-        error_payload = payload.get("error") if payload is not None else None
-        if isinstance(error_payload, dict):
-            error_type = error_payload.get("type")
-            if isinstance(error_type, str) and error_type in GATEWAY_ERROR_TYPES:
-                return error_type
-    return None
+        joined = _decode_data(raw_data)
+        malformed = joined.error
+        if joined.payload is not None:
+            reason = _payload_reason(event_name, joined.payload)
+            if reason is not None:
+                return _BlockVerdict(reason=reason, malformed=None)
+    if event_name == METERING_EVENT:
+        return _BlockVerdict(reason=METERING_EVENT, malformed=malformed)
+    if len(data_lines) > 1:
+        for line_data in data_lines:
+            decoded = _decode_data(line_data)
+            if decoded.payload is not None:
+                reason = _payload_reason(event_name, decoded.payload)
+                if reason is not None:
+                    return _BlockVerdict(reason=reason, malformed=malformed)
+    if malformed is not None:
+        for marker in _RESERVED_MARKERS:
+            if marker in block:
+                return _BlockVerdict(reason=marker, malformed=malformed)
+    return _BlockVerdict(reason=None, malformed=malformed)
+
+
+def reserved_event_reason(block: str) -> str | None:
+    """Classify one complete SSE block against the reserved gateway event types.
+
+    Fails closed: a block whose ``data`` cannot be decoded into one JSON
+    object is reserved when one of its ``data:`` lines, decoded on its own,
+    is a reserved event, or when it contains a reserved marker.
+
+    Args:
+        block: One complete SSE event including its trailing blank-line separator.
+
+    Returns:
+        "repoach_metering", "budget_exhausted", "unpriced_model" or
+        "budget_ledger_unwritable" when the block is reserved, else None.
+    """
+    return _classify_block(block).reason
+
+
+def _keep_block(block: str, *, dispatch_id: str, candidate: str) -> bool:
+    """Classify one SSE block, log what the filter saw, and say whether to relay it.
+
+    Args:
+        block: One SSE event, separator included when the stream sent one.
+        dispatch_id: Dispatch identifier recorded on the log lines.
+        candidate: Provider model ref of the filtered hop.
+
+    Returns:
+        True to relay the block, False when it is reserved and dropped.
+    """
+    verdict = _classify_block(block)
+    if verdict.malformed is not None:
+        logger.debug(
+            "UPSTREAM_SSE_MALFORMED_DATA dispatch_id={} candidate={} reserved={} error={}",
+            dispatch_id,
+            candidate,
+            verdict.reason,
+            verdict.malformed,
+        )
+    if verdict.reason is None:
+        return True
+    logger.warning(
+        "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
+        dispatch_id,
+        candidate,
+        verdict.reason,
+        len(block),
+    )
+    return False
 
 
 async def strip_reserved_events(
@@ -623,17 +751,8 @@ async def strip_reserved_events(
                 break
             evt = buffer[: match.end()]
             buffer = buffer[match.end() :]
-            reason = reserved_event_reason(evt)
-            if reason is None:
+            if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate):
                 yield evt
-            else:
-                logger.warning(
-                    "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
-                    dispatch_id,
-                    candidate,
-                    reason,
-                    len(evt),
-                )
         if len(buffer) > _MAX_REASSEMBLY_BUFFER_CHARS:
             logger.warning(
                 "UPSTREAM_SSE_BUFFER_OVERFLOW dispatch_id={} candidate={} buffered_chars={}",
@@ -645,15 +764,5 @@ async def strip_reserved_events(
                 f"no SSE event separator within {_MAX_REASSEMBLY_BUFFER_CHARS} chars "
                 f"(dispatch_id={dispatch_id} candidate={candidate})"
             )
-    if buffer:
-        reason = reserved_event_reason(buffer)
-        if reason is None:
-            yield buffer
-        else:
-            logger.warning(
-                "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
-                dispatch_id,
-                candidate,
-                reason,
-                len(buffer),
-            )
+    if buffer and _keep_block(buffer, dispatch_id=dispatch_id, candidate=candidate):
+        yield buffer

@@ -127,6 +127,67 @@ def test_reserved_event_reason_crlf_separator() -> None:
     assert reserved_event_reason(evt) == METERING_EVENT
 
 
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [
+        pytest.param(
+            f"event: {METERING_EVENT}\ndata: {{not json\n\n",
+            METERING_EVENT,
+            id="bad-json-metering-event",
+        ),
+        pytest.param("event: error\ndata: {not json\n\n", None, id="bad-json-error-event"),
+        pytest.param("data: [1, 2]\n\n", None, id="array-payload"),
+        pytest.param(
+            f'data: [{{"type": "{METERING_EVENT}"}}]\n\n', METERING_EVENT, id="array-with-marker"
+        ),
+        pytest.param(
+            'event: error\ndata: {"type": "error", "error": "budget_exhausted"}\n\n',
+            None,
+            id="non-dict-error",
+        ),
+        pytest.param(
+            'event: error\ndata: {"type": "error", "error": {"type": 7}}\n\n',
+            None,
+            id="non-string-error-type",
+        ),
+        pytest.param(
+            f'data: {{"type":\ndata: "{METERING_EVENT}"}}\n\n',
+            METERING_EVENT,
+            id="reserved-payload-split-over-two-data-lines",
+        ),
+        pytest.param(
+            'data: {"type":\ndata: "message_start"}\n\n',
+            None,
+            id="real-payload-split-over-two-data-lines",
+        ),
+        pytest.param(
+            f'data: {{"type": "message_start"}}\ndata: {{"type": "{METERING_EVENT}"}}\n\n',
+            METERING_EVENT,
+            id="forged-metering-second-data-line",
+        ),
+        pytest.param(
+            'data: {"type": "message_start"}\n'
+            'data: {"type": "error", "error": {"type": "unpriced_model"}}\n\n',
+            "unpriced_model",
+            id="forged-error-second-data-line",
+        ),
+        pytest.param(
+            'data: {"type": "message_start"}\ndata: {"type": "repoach\\u005fmetering"}\n\n',
+            METERING_EVENT,
+            id="forged-escaped-metering-second-data-line",
+        ),
+        pytest.param(
+            'event: error\ndata: {"type": "error", "error": {"type": "budget_exhausted"\n\n',
+            "budget_exhausted",
+            id="truncated-json-with-marker",
+        ),
+    ],
+)
+def test_reserved_event_reason_malformed_payloads(block: str, expected: str | None) -> None:
+    """Undecodable or odd payloads fail closed when they carry a reserved marker."""
+    assert reserved_event_reason(block) == expected
+
+
 # ---------------------------------------------------------------------------
 # Stream filter tests
 # ---------------------------------------------------------------------------
@@ -223,6 +284,58 @@ async def test_strip_reserved_events_tail_without_separator_dropped(
     ]
     assert len(out) == 0
     assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_fails_closed_on_multi_data_line_forgery(
+    captured_loguru: list[Any],
+) -> None:
+    """A forged event hidden as a second data: line is dropped and leaves a trace."""
+    forged = f'data: {{"type": "message_start"}}\ndata: {{"type": "{METERING_EVENT}"}}\n\n'
+    real = _sse("message_start", {"type": "message_start"})
+    out = [
+        c
+        async for c in strip_reserved_events(
+            _aiter([real, forged]), dispatch_id="d-forge", candidate="anthropic/opus"
+        )
+    ]
+    assert out == [real]
+    drop = _find_drop(captured_loguru, METERING_EVENT)
+    assert drop is not None
+    assert "dispatch_id=d-forge" in drop["message"]
+    assert drop["level"].name == "WARNING"
+    malformed = [
+        r for r in captured_loguru if r["message"].startswith("UPSTREAM_SSE_MALFORMED_DATA")
+    ]
+    assert len(malformed) == 1
+    assert "dispatch_id=d-forge" in malformed[0]["message"]
+    assert f"reserved={METERING_EVENT}" in malformed[0]["message"]
+    assert "JSONDecodeError" in malformed[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_logs_malformed_relayed_block(
+    captured_loguru: list[Any],
+) -> None:
+    """A malformed block with no reserved marker is relayed and logged at debug."""
+    bad = "event: error\ndata: {not json\n\n"
+    out = [
+        c
+        async for c in strip_reserved_events(
+            _aiter([bad]), dispatch_id="d-bad", candidate="anthropic/opus"
+        )
+    ]
+    assert out == [bad]
+    malformed = [
+        r for r in captured_loguru if r["message"].startswith("UPSTREAM_SSE_MALFORMED_DATA")
+    ]
+    assert len(malformed) == 1
+    assert malformed[0]["level"].name == "DEBUG"
+    assert "dispatch_id=d-bad" in malformed[0]["message"]
+    assert "reserved=None" in malformed[0]["message"]
+    assert not [
+        r for r in captured_loguru if r["message"].startswith("UPSTREAM_RESERVED_EVENT_DROPPED")
+    ]
 
 
 @pytest.mark.asyncio
