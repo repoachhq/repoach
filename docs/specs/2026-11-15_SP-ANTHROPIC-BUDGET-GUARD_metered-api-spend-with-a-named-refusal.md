@@ -1,7 +1,7 @@
 ---
 id: SP-ANTHROPIC-BUDGET-GUARD
 title: Every metered Anthropic call is priced, summed against a configured budget, and refused by name when the budget is reached
-version: 0.14
+version: 0.15
 status: approved
 author: agent
 created: 2026-11-15
@@ -22,20 +22,13 @@ constraints:
 
 # Every metered Anthropic call is priced, summed against a budget, and refused by name when the budget is reached
 
-## Amendment (0.14, 2026-12-06): METERING_EVENT moves below api and routing
+## Amendment (0.15, 2026-12-06): METERING_EVENT moves below api and routing
 
 #344: `METERING_EVENT` now lives in `src/repoach/llm_proxy/metering.py`,
 owned by SP-METERING-EVENT-HOME; `routing/budget_gate.py` imports it from
 there instead of from `api/models/agent_v1.py`, so the routing layer no
 longer imports upward. The emitted SSE framing is unchanged. This spec
 declares the new `depends_on` edge.
-
-## Amendment (0.13, 2026-12-05): the guard also meters the Gemini gateway key
-
-PR #369 extends `METERED_PROVIDERS` with `gemini` and maps the Gemini host
-pricing. This spec now also owns `src/repoach/providers/prices.py` (moved
-from SP-UNIVERSAL-PROVIDERS, which stays draft) and
-`tests/unit/test_budget_gemini.py`. Closes #353.
 
 ## Amendment (0.14, 2026-12-06): metering follows the resolved host, not the provider name
 
@@ -56,6 +49,13 @@ whose transport names no base URL stays unmetered (NG4). A host-metered
 candidate's rows land under the resolved host, so they use the
 `api.anthropic.com` price rows and the same `anthropic_spend` total. The
 Interface, the Tests table and AC12 carry it.
+
+## Amendment (0.13, 2026-12-05): the guard also meters the Gemini gateway key
+
+PR #369 extends `METERED_PROVIDERS` with `gemini` and maps the Gemini host
+pricing. This spec now also owns `src/repoach/providers/prices.py` (moved
+from SP-UNIVERSAL-PROVIDERS, which stays draft) and
+`tests/unit/test_budget_gemini.py`. Closes #353.
 
 ## Amendment (0.12, 2026-12-02): a boot error is scrubbed and stays in the log
 
