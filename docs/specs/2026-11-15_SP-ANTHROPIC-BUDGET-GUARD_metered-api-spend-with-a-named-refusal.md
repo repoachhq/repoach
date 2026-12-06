@@ -30,13 +30,6 @@ there instead of from `api/models/agent_v1.py`, so the routing layer no
 longer imports upward. The emitted SSE framing is unchanged. This spec
 declares the new `depends_on` edge.
 
-## Amendment (0.13, 2026-12-05): the guard also meters the Gemini gateway key
-
-PR #369 extends `METERED_PROVIDERS` with `gemini` and maps the Gemini host
-pricing. This spec now also owns `src/repoach/providers/prices.py` (moved
-from SP-UNIVERSAL-PROVIDERS, which stays draft) and
-`tests/unit/test_budget_gemini.py`. Closes #353.
-
 ## Amendment (0.14, 2026-12-06): metering follows the resolved host, not the provider name
 
 Issue #340: the guard metered only candidates whose provider is named in
@@ -56,6 +49,13 @@ whose transport names no base URL stays unmetered (NG4). A host-metered
 candidate's rows land under the resolved host, so they use the
 `api.anthropic.com` price rows and the same `anthropic_spend` total. The
 Interface, the Tests table and AC12 carry it.
+
+## Amendment (0.13, 2026-12-05): the guard also meters the Gemini gateway key
+
+PR #369 extends `METERED_PROVIDERS` with `gemini` and maps the Gemini host
+pricing. This spec now also owns `src/repoach/providers/prices.py` (moved
+from SP-UNIVERSAL-PROVIDERS, which stays draft) and
+`tests/unit/test_budget_gemini.py`. Closes #353.
 
 ## Amendment (0.12, 2026-12-02): a boot error is scrubbed and stays in the log
 
