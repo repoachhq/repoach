@@ -99,11 +99,12 @@ async def strip_reserved_events(
 ```
 
 `src/repoach/llm_proxy/api/models/reserved.py` (a dependency-free leaf both the
-transport helpers and the agent schema import) holds the reserved vocabulary:
+transport helpers and the agent schema import) holds the reserved `error` types.
+The metering event name is not redefined there: `METERING_EVENT` keeps its single
+home in `src/repoach/llm_proxy/metering.py` (SP-METERING-EVENT-HOME), from which
+`_failover.py`, `agent_dispatcher.py` and `budget_gate.py` import it at top level:
 
 ```python
-METERING_EVENT = "repoach_metering"
-
 GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(
     {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}
 )
@@ -115,7 +116,8 @@ the walk drops the event instead of relaying it (SP-STRIP-RESERVED-EVENTS)."""
 `src/repoach/llm_proxy/api/agent_dispatcher.py` aliases it:
 
 ```python
-from .models.reserved import GATEWAY_ERROR_TYPES, METERING_EVENT
+from ..metering import METERING_EVENT
+from .models.reserved import GATEWAY_ERROR_TYPES
 BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
 ```
 
@@ -125,6 +127,7 @@ BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-PROXY-FIRST-BYTE-DEADLINE (modifies `_failover.py`).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-AGENT-THINKING-CONTROL (modifies `agent_dispatcher.py`).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-ANTHROPIC-BUDGET-GUARD (metering event vocabulary, budget refusal types).
+- Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-METERING-EVENT-HOME (imports `METERING_EVENT` from `llm_proxy/metering.py`).
 - New test file `tests/unit/test_upstream_reserved_strip.py` owned by this spec.
 
 ## Diagram
