@@ -20,6 +20,7 @@ from repoach.health.credits import reset_credits_cache
 from repoach.llm_proxy.api.app import create_app
 from repoach.llm_proxy.api.dependencies import get_credits_client, get_settings
 from repoach.llm_proxy.api.model_router import ModelRouter, ResolvedModel
+from repoach.llm_proxy.api.models.anthropic import Message, MessagesRequest
 from repoach.llm_proxy.api.services import ClaudeProxyService
 from repoach.llm_proxy.config import settings as settings_module
 from repoach.llm_proxy.config.settings import (
@@ -932,3 +933,35 @@ def test_status_line_formats_wall_clock() -> None:
     moment = datetime(2026, 1, 1, 13, 50, 0, tzinfo=UTC)
     line = status_line("claude_code", moment)
     assert line == "claude_code: subscription_exhausted until 13:50 UTC"
+
+
+def test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two None branches of _exhaustion_cause, plus its held-tail branch.
+
+    An empty chain and a chain whose last ref IS the configured tail carry no
+    exhaustion sentence; a chain that lost its tail to a subscription hold
+    returns the D4 sentence naming the tail.
+    """
+    for key in ("MODEL", "MODEL_SONNET", "REPOACH_PROXY_DEFAULT_MODEL", "REPOACH_MODEL_SONNET"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MODEL_SONNET", "nvidia_nim/a/b,open_router/c,claude_code/sonnet")
+    service = _service(monkeypatch, enabled=True)
+    request = MessagesRequest(
+        model="claude-sonnet-4",
+        max_tokens=64,
+        messages=[Message(role="user", content="ping")],
+    )
+    chain = service._model_router.resolve_chain("claude-sonnet-4")
+    tail = service._model_router.configured_tail("claude-sonnet-4")
+    assert ModelRef.parse(chain[-1].provider_model_ref) == tail
+
+    assert service._exhaustion_cause([], request) is None
+    assert service._exhaustion_cause(chain, request) is None
+
+    get_breaker().hold(tail, now=time.monotonic(), ttl_s=3600.0, reason=SUBSCRIPTION_EXHAUSTED)
+    sentence = service._exhaustion_cause(chain[:-1], request)
+    assert sentence is not None
+    assert sentence.startswith("subscription exhausted on claude_code until ")
+    assert sentence.endswith("every hop ahead of it in the chain failed or was skipped")
