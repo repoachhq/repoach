@@ -13,6 +13,7 @@ from collections.abc import Coroutine
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,7 +26,14 @@ from repoach.llm_proxy.api.models.anthropic import Message as AnthropicMessage
 from repoach.llm_proxy.api.models.anthropic import MessagesRequest
 from repoach.llm_proxy.api.models.anthropic import Tool as AnthropicTool
 from repoach.llm_proxy.core.anthropic.tokens import ENCODER, get_token_count
-from repoach.llm_proxy.routing.budget_gate import SpendMeter, record_metered
+from repoach.llm_proxy.routing.budget_gate import (
+    DEFAULT_HOST,
+    SpendMeter,
+    candidate_host,
+    is_metered,
+    record_metered,
+    resolved_host,
+)
 from repoach.llm_proxy.routing.refs import ModelRef
 from repoach.providers import budget as budget_module
 from repoach.providers import direct as direct_module
@@ -43,6 +51,7 @@ from repoach.providers.budget import (
     budget_state,
     estimate_prompt_tokens,
     failed_call_is_billed,
+    is_metered_provider,
     load_budget_config,
     recent_spend,
     record_spend,
@@ -535,3 +544,31 @@ def test_a_refusal_reaches_the_run_even_when_its_ledger_row_cannot_be_built(
     assert event.refusal == "budget_exhausted"
     assert run_budget_json(run)["provider"]["refusal"] == "budget_exhausted"
     assert not run.recorded
+
+
+def test_is_metered_provider_meters_the_anthropic_host_under_any_name() -> None:
+    """0.14, #340: the metering predicate follows the resolved host, not the provider name."""
+    assert is_metered_provider("openai_compatible", "api.anthropic.com")
+    assert is_metered_provider("anthropic", "")
+    assert is_metered_provider("gemini", "generativelanguage.googleapis.com")
+    assert not is_metered_provider("openai_compatible", "api.example.com")
+    assert not is_metered_provider("claude_code", "")
+    assert not is_metered_provider("openai_compatible", "")
+
+
+def test_resolved_host_reads_the_transport_base_url_and_candidate_host_falls_back() -> None:
+    """0.14: the gateway resolves the host from the transport, and only the price key falls back."""
+    pointed = SimpleNamespace(_base_url="https://api.anthropic.com/v1")
+    other = SimpleNamespace(_base_url="https://api.example.com/v1")
+    bare = SimpleNamespace()
+    assert resolved_host(pointed) == "api.anthropic.com"
+    assert resolved_host(other) == "api.example.com"
+    assert resolved_host(bare) == ""
+    assert candidate_host(pointed) == "api.anthropic.com"
+    assert candidate_host(bare) == DEFAULT_HOST == "api.anthropic.com"
+    renamed = ModelRef.parse("openai_compatible/claude-opus-5-5")
+    assert is_metered(renamed, resolved_host(pointed))
+    assert not is_metered(renamed, resolved_host(other))
+    assert not is_metered(renamed, resolved_host(bare))
+    assert is_metered(ModelRef.parse("anthropic/claude-opus-5-5"), resolved_host(bare))
+    assert not is_metered(ModelRef.parse("claude_code/opus"), resolved_host(bare))
