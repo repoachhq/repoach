@@ -409,6 +409,7 @@ class _ScriptedProvider(BaseProvider):
         self._chunks = chunks or []
         self._chunk_sets = chunk_sets or []
         self._call_count = 0
+        self.stream_calls = 0
 
     async def cleanup(self) -> None:
         return None
@@ -420,6 +421,7 @@ class _ScriptedProvider(BaseProvider):
         *,
         request_id: str | None = None,
     ) -> AsyncIterator[str]:
+        self.stream_calls += 1
         if self._chunk_sets:
             chunks = self._chunk_sets[self._call_count]
             self._call_count += 1
@@ -699,38 +701,44 @@ def test_gateway_error_types_matches_budget_refusals() -> None:
 # ---------------------------------------------------------------------------
 
 
+_CRLF_METERING = f"event: {METERING_EVENT}\r\ndata: {json.dumps({'type': METERING_EVENT})}\r\n\r\n"
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event", "split_at"),
+    [
+        pytest.param(_metering_sse(cost_usd="0.01"), -1, id="lf-between-the-two-lf"),
+        pytest.param(_CRLF_METERING, -2, id="crlf-between-the-two-crlf"),
+        pytest.param(_CRLF_METERING, -1, id="crlf-inside-the-second-crlf"),
+    ],
+)
 async def test_strip_reserved_events_boundary_inside_separator(
+    captured_loguru: list[Any], event: str, split_at: int
+) -> None:
+    """A forged event whose separator is split across two chunks is still dropped."""
+    stream = _aiter([event[:split_at], event[split_at:]])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert out == []
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_boundary_inside_separator_keeps_real_event(
     captured_loguru: list[Any],
 ) -> None:
-    """Splitting between the two newlines of a separator still reassembles correctly."""
-    # Separator is \n\n; split between the two newlines
-    evt = _metering_sse(cost_usd="0.01")
-    # Case 1: chunk ends with first \n, next starts with second \n
-    stream = _aiter([evt[:-1], evt[-1:]])
-    out = [
-        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
-    ]
-    assert len(out) == 0
-    assert _find_drop(captured_loguru, METERING_EVENT) is not None
-
-    # Case 2: CRLF separator \r\n\r\n split between the two CRLF
-    evt_crlf = f"event: {METERING_EVENT}\r\ndata: {json.dumps({'type': METERING_EVENT})}\r\n\r\n"
-    stream = _aiter([evt_crlf[:-2], evt_crlf[-2:]])
-    out = [
-        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
-    ]
-    assert len(out) == 0
-    assert _find_drop(captured_loguru, METERING_EVENT) is not None
-
-    # Case 3: Real event split at boundary should pass through
+    """A real event whose separator is split across two chunks passes byte-identical."""
     real = _sse("message_start", {"type": "message_start"})
     stream = _aiter([real[:-1], real[-1:]])
     out = [
         c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
     ]
-    assert len(out) == 1
-    assert out[0] == real
+    assert out == [real]
+    assert not [
+        r for r in captured_loguru if r["message"].startswith("UPSTREAM_RESERVED_EVENT_DROPPED")
+    ]
 
 
 @pytest.mark.asyncio
@@ -830,6 +838,49 @@ async def test_strip_reserved_events_buffer_overflow() -> None:
     assert out[0] == large_evt
 
 
+@pytest.mark.asyncio
+async def test_walk_fails_over_on_sse_reassembly_overflow(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """A first candidate that never sends a separator fails over to the next one.
+
+    The overflow is reached across many small chunks, none of which exceeds
+    the cap on its own.
+    """
+    small = "data: " + "x" * 40_000
+    overflow_chunks = [small] * 30
+    assert len(small) < 1_048_576 < len(small) * len(overflow_chunks)
+    real_chunks = [
+        _MESSAGE_START,
+        _TEXT_CONTENT_START,
+        _REAL_TEXT_DELTA,
+        _CONTENT_BLOCK_STOP,
+        _TERMINAL_REAL_DELTA,
+        _MESSAGE_STOP,
+    ]
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"),
+        chunk_sets=[overflow_chunks, real_chunks],
+    )
+    service = _build_service(monkeypatch, provider)
+
+    response = service.create_message(_make_request())
+    chunks = await _drain_stream_response(response)
+
+    assert provider.stream_calls == 2
+    assert _REAL_TEXT_DELTA in chunks
+    assert _TERMINAL_REAL_DELTA in chunks
+    assert not any(small in c for c in chunks)
+    overflows = [
+        r for r in captured_loguru if r["message"].startswith("UPSTREAM_SSE_BUFFER_OVERFLOW")
+    ]
+    assert len(overflows) == 1
+    failovers = [r for r in captured_loguru if r["message"] == "proxy_chain_failover_fired"]
+    assert len(failovers) == 1
+    assert failovers[0]["extra"]["primary_error_type"] == "SseReassemblyOverflowError"
+    assert failovers[0]["extra"]["attempt"] == 1
+
+
 async def _tracked_upstream(chunks: list[str], closed: list[bool]) -> AsyncIterator[str]:
     try:
         for chunk in chunks:
@@ -914,6 +965,10 @@ async def test_budget_retry_stream_drops_forged_metering(
     response = service.create_message(_make_request())
     chunks = await _drain_stream_response(response)
 
+    assert provider.stream_calls == 2
+    retries = [r for r in captured_loguru if r["message"] == "proxy_budget_retry"]
+    assert len(retries) == 1
+    assert retries[0]["extra"]["got_content"] is True
     # Forged metering must not appear in output
     assert _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker") not in chunks
     # Real content must be present
