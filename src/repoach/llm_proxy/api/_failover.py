@@ -515,3 +515,88 @@ async def peek_for_content(
         upstream_status_code=upstream_status_code,
         upstream_error_type=upstream_error_type,
     )
+
+
+# --- SP-STRIP-RESERVED-EVENTS ---------------------------------------------------
+
+_RESERVED_EVENT_SEPARATOR = re.compile(r"\r\n\r\n|\n\n|\r\r")
+
+
+def reserved_event_reason(block: str) -> str | None:
+    """Return the reserved type of one complete SSE block, else None.
+
+    Returns "repoach_metering", "budget_exhausted", "unpriced_model",
+    or "budget_ledger_unwritable" if the block is reserved; None otherwise.
+    """
+    from .models.agent_v1 import GATEWAY_ERROR_TYPES, METERING_EVENT
+
+    event_name: str | None = None
+    data_lines: list[str] = []
+    for line in block.splitlines():
+        if line.startswith("event:"):
+            event_name = line[len("event:") :].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[len("data:") :].strip())
+    payload: dict | None = None
+    raw_data = "\n".join(data_lines)
+    if raw_data and raw_data != "[DONE]":
+        try:
+            parsed = json.loads(raw_data)
+        # repoach: allow-silent-except reason="invalid JSON falls back to None"
+        except json.JSONDecodeError:
+            parsed = None
+        payload = parsed if isinstance(parsed, dict) else None
+    data_type = payload.get("type") if payload is not None else None
+    if event_name == METERING_EVENT or data_type == METERING_EVENT:
+        return METERING_EVENT
+    if event_name == "error" or data_type == "error":
+        error_payload = payload.get("error") if payload is not None else None
+        if isinstance(error_payload, dict):
+            error_type = error_payload.get("type")
+            if isinstance(error_type, str) and error_type in GATEWAY_ERROR_TYPES:
+                return error_type
+    return None
+
+
+async def strip_reserved_events(
+    stream: AsyncIterator[str],
+    *,
+    dispatch_id: str,
+    candidate: str,
+) -> AsyncIterator[str]:
+    """Reassemble SSE events from `stream`, drop reserved ones, log each drop.
+
+    Yields only non-reserved events, preserving their exact original bytes.
+    """
+    buffer = ""
+    async for chunk in stream:
+        buffer += chunk
+        while True:
+            match = _RESERVED_EVENT_SEPARATOR.search(buffer)
+            if match is None:
+                break
+            evt = buffer[: match.end()]
+            buffer = buffer[match.end() :]
+            reason = reserved_event_reason(evt)
+            if reason is None:
+                yield evt
+            else:
+                logger.warning(
+                    "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
+                    dispatch_id,
+                    candidate,
+                    reason,
+                    len(evt),
+                )
+    if buffer:
+        reason = reserved_event_reason(buffer)
+        if reason is None:
+            yield buffer
+        else:
+            logger.warning(
+                "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
+                dispatch_id,
+                candidate,
+                reason,
+                len(buffer),
+            )

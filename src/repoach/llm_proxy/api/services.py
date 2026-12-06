@@ -49,7 +49,7 @@ from repoach.llm_proxy.routing.breaker import (
 )
 from repoach.llm_proxy.routing.breaker_persist import persist_state
 
-from ._failover import FirstByteTimeoutError, PeekResult, peek_for_content
+from ._failover import FirstByteTimeoutError, PeekResult, peek_for_content, strip_reserved_events
 from .model_router import ModelRouter, ResolvedModel, compute_credits_gate_skip_models
 from .models.anthropic import MessagesRequest, TokenCountRequest
 from .models.responses import TokenCountResponse
@@ -1036,6 +1036,10 @@ class ClaudeProxyService:
         breaker ref is tripped under that reason; the walk goes on to the
         next ref.  A chain that is exhausted names every skipped ref and the
         reason code in its terminal error, never the message.
+
+        SP-STRIP-RESERVED-EVENTS: every upstream stream is filtered at this
+        boundary --- reserved gateway event types (repoach_metering,
+        budget error types) are dropped and logged, never relayed.
         """
         dispatch_id = f"disp_{uuid.uuid4().hex[:12]}"
         deadline = time.monotonic() + self._settings.dispatch_total_budget_s
@@ -1172,6 +1176,11 @@ class ClaudeProxyService:
                     attempt_request,
                     input_tokens=input_tokens,
                     request_id=request_id,
+                )
+                stream = strip_reserved_events(
+                    stream,
+                    dispatch_id=dispatch_id,
+                    candidate=candidate.provider_model_ref,
                 )
                 peek = await asyncio.wait_for(
                     peek_for_content(
@@ -1525,6 +1534,11 @@ class ClaudeProxyService:
         try:
             stream = provider.stream_response(
                 retry_request, input_tokens=input_tokens, request_id=request_id
+            )
+            stream = strip_reserved_events(
+                stream,
+                dispatch_id=dispatch_id,
+                candidate=candidate.provider_model_ref,
             )
             retry_peek = await asyncio.wait_for(
                 peek_for_content(
