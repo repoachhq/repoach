@@ -56,13 +56,13 @@ from ..llm_proxy.providers.exceptions import (
 )
 from ..llm_proxy.providers.openai_generic import GenericOpenAIProvider
 from .budget import (
-    METERED_PROVIDERS,
     WORKSPACE_HEADER,
     WORKSPACE_ID_VAR,
     BudgetConfig,
     BudgetRefusedError,
     Reservation,
     failed_call_is_billed,
+    is_metered_provider,
     load_budget_config,
     price_spend,
     record_spend,
@@ -246,9 +246,11 @@ class DirectProvider:
                 by variable or command, never by value.
             base_url: See the class attributes.
             budget_root: The project root whose ``[budget]`` the guard
-                reads; set for a metered provider (``anthropic``), whose
-                every call is admitted before it is sent and recorded
-                after (SP-ANTHROPIC-BUDGET-GUARD D1, D2).
+                reads; set for a metered provider (``anthropic``, or any
+                provider whose base URL resolves to a metered host,
+                amendment 0.14), whose every call is admitted before it
+                is sent and recorded after (SP-ANTHROPIC-BUDGET-GUARD
+                D1, D2).
         """
         self.name = name
         self.models = dict(models)
@@ -364,7 +366,7 @@ class DirectProvider:
             BudgetRefusedError: The guard refused the call; the message
                 carries the figures and ``next hop not taken``.
         """
-        if self.name not in METERED_PROVIDERS or self._budget_root is None:
+        if self._budget_root is None or not is_metered_provider(self.name, self._host()):
             return None
         config = load_budget_config(self._budget_root, Path(get_settings().db_path))
         prompt_tokens = request_prompt_tokens(messages_request)

@@ -97,12 +97,19 @@ class FakeRegistry:
 
 
 class CountingProvider(BaseProvider):
-    """Answers every request with one text block and the given usage; counts the requests."""
+    """Answers every request with one text block and the given usage; counts the requests.
+
+    ``base_url`` stands for the transport's API root, so a candidate can
+    be metered by host under a provider name other than ``anthropic`` (0.14).
+    """
 
     SUPPORTS_NATIVE_TOOLS: bool = True
 
-    def __init__(self, text: str, *, input_tokens: int, output_tokens: int) -> None:
+    def __init__(
+        self, text: str, *, input_tokens: int, output_tokens: int, base_url: str = ""
+    ) -> None:
         super().__init__(ProviderConfig(api_key="x"))
+        self._base_url = base_url
         self.text = text
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
@@ -328,6 +335,80 @@ def test_metered_total_keeps_counting_after_the_fallback(
     assert third["metering"]["refusal"] == "budget_exhausted"
     config = load_budget_config(gateway["repo"], gateway["state_db"])
     assert budget_state(config).spent_usd == cost
+
+
+def _ask_with_registry(
+    gateway: dict[str, Any], providers: dict[str, BaseProvider], monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """POST one ``/v1/agent`` turn over the given provider ids and return the JSON body."""
+    app = create_app()
+    with TestClient(app) as client:
+        app.state.provider_registry = FakeRegistry(providers)
+        response = client.post(
+            "/v1/agent",
+            json={
+                "capability": "opus",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "review"}]}],
+                "max_tokens": 1000,
+            },
+            headers={"x-api-key": "test-token"},
+        )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_a_renamed_provider_at_the_anthropic_host_is_refused_when_the_budget_is_exhausted(
+    gateway: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0.14, #340: a generic provider pointed at api.anthropic.com is metered like anthropic/*."""
+    monkeypatch.setenv("REPOACH_BUDGET_USD", "0.001")
+    monkeypatch.setattr(
+        get_settings(), "model_opus", "openai_compatible/claude-opus-5-5,claude_code/opus"
+    )
+    renamed = CountingProvider(
+        "renamed answer",
+        input_tokens=1000,
+        output_tokens=100,
+        base_url="https://api.anthropic.com/v1",
+    )
+    body = _ask_with_registry(
+        gateway, {"openai_compatible": renamed, "claude_code": gateway["tail"]}, monkeypatch
+    )
+    assert renamed.requests == 0
+    assert gateway["tail"].requests == 1
+    assert body["content"][0]["text"] == "subscription answer"
+    assert body["metering"]["refusal"] == "budget_exhausted"
+    assert body["metering"]["served_by"] == "claude_code/opus"
+    assert FALLBACK_LINE.match(body["metering"]["note"]), body["metering"]["note"]
+    fallbacks = [e for e in gateway["events"] if e["event"] == "budget_exhausted_fallback"]
+    assert len(fallbacks) == 1
+    assert fallbacks[0]["served_by"] == "claude_code/opus"
+
+
+def test_a_provider_at_another_host_is_dispatched_without_metering(
+    gateway: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0.14: a provider whose base URL is not a metered host is not metered, whatever its name."""
+    monkeypatch.setenv("REPOACH_BUDGET_USD", "0.001")
+    monkeypatch.setattr(
+        get_settings(), "model_opus", "openai_compatible/claude-opus-5-5,claude_code/opus"
+    )
+    other = CountingProvider(
+        "other answer",
+        input_tokens=1000,
+        output_tokens=100,
+        base_url="https://api.example.com/v1",
+    )
+    body = _ask_with_registry(
+        gateway, {"openai_compatible": other, "claude_code": gateway["tail"]}, monkeypatch
+    )
+    assert other.requests == 1
+    assert gateway["tail"].requests == 0
+    assert body["content"][0]["text"] == "other answer"
+    metering = body.get("metering") or {}
+    assert metering.get("refusal") is None
+    config = load_budget_config(gateway["repo"], gateway["state_db"])
+    assert recent_spend(config) == []
 
 
 class StreamingToolProvider(BaseProvider):
