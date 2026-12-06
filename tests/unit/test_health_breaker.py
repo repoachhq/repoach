@@ -7,7 +7,7 @@ out of the resolved chain, and the service wiring that trips it.
 from __future__ import annotations
 
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -894,3 +894,41 @@ def test_trip_breaker_fails_a_subscription_reason_without_its_error(
 
     with pytest.raises(ValueError, match="SubscriptionLimitError"):
         service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=Exception("other"))
+
+
+def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
+    """hold_statuses groups holds by provider and picks the longest TTL."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    entries = [
+        ("claude_code/opus", "subscription_exhausted", 100.0),
+        ("claude_code/sonnet", "subscription_exhausted", 3600.0),
+        ("groq/x", "timeout", 50.0),
+    ]
+    from repoach.llm_proxy.routing import hold_statuses, status_line
+
+    holds = hold_statuses(entries, now=now)
+
+    expected_until = (now + timedelta(seconds=3600)).isoformat()
+    expected_line = status_line("claude_code", now + timedelta(seconds=3600))
+    assert holds == [
+        {
+            "provider": "claude_code",
+            "reason": SUBSCRIPTION_EXHAUSTED,
+            "until": expected_until,
+            "line": expected_line,
+        }
+    ]
+    # Verify the actual values
+    assert holds[0]["until"] == "2026-01-01T13:00:00+00:00"
+    assert holds[0]["line"] == "claude_code: subscription_exhausted until 13:00 UTC"
+
+
+def test_status_line_formats_wall_clock() -> None:
+    """status_line returns the expected format using wall_clock."""
+    from repoach.llm_proxy.routing import status_line
+
+    # wall_clock rounds to nearest minute (adds 30s before truncating)
+    # Use exactly 13:50:00 so rounding gives 13:50 UTC
+    moment = datetime(2026, 1, 1, 13, 50, 0, tzinfo=UTC)
+    line = status_line("claude_code", moment)
+    assert line == "claude_code: subscription_exhausted until 13:50 UTC"
