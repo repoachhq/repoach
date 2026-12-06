@@ -18,6 +18,7 @@ constraints:
   budget_default_usd: 0
   budget_warn_ratio: 0.8
   prices_read_on: 2026-11-15
+  prompt_estimator_chars_per_token: 3.0   # 0.14, calibrated 2026-12-06 (0.9 shipped 3.2)
 ---
 
 # Every metered Anthropic call is priced, summed against a budget, and refused by name when the budget is reached
@@ -29,6 +30,46 @@ owned by SP-METERING-EVENT-HOME; `routing/budget_gate.py` imports it from
 there instead of from `api/models/agent_v1.py`, so the routing layer no
 longer imports upward. The emitted SSE framing is unchanged. This spec
 declares the new `depends_on` edge.
+
+## Amendment (0.14, 2026-12-06): the prompt estimator is calibrated on the vendor tokenizer
+
+Closes #342, resolves NG6. Measured 2026-12-06 with the vendor tokenizer
+`cl100k_base` (`ENCODER`, `src/repoach/llm_proxy/core/anthropic/tokens.py:8`,
+the same oracle the gateway's `get_token_count` counts with) over 1114
+repository files of the shapes a review sends (`prompts/review/*.md`,
+`src/repoach/**/*.py`, `docs/specs/*.md`, `tests/**/*.py`,
+`.github/workflows/*.yml`, `chains.env`, `README.md`, `pyproject.toml`,
+`repoach.toml`):
+
+- raw characters per `cl100k_base` token: min 3.221, median 3.926 — the 0.9
+  rule of 3.2 left only a 0.7 % margin on the densest file;
+- each file wrapped as one request (system = `prompts/review/architect_0.5.1.md`,
+  one tool, one user message): `ceil(chars / 3.2)` over the gateway's
+  overhead-inclusive `get_token_count` ran at min 1.076, median 1.306;
+- adversarial shapes no character ratio covers: minified JSON 2.13, URL
+  lists 2.39, hex 2.67, base64 1.40, CJK 1.00 characters per token — those
+  stay bounded by the in-flight overshoot rule of 0.10, not by the estimate.
+
+Real `usage.input_tokens` could not be measured on 2026-12-06: the metered
+key answers 400 « Your credit balance is too low » (probed with
+`max_tokens=8` through the direct route, spend table pinned aside), so
+`anthropic_spend` holds zero rows on every ledger of the host
+(`~/.local/share/repoach/github.com/repoachhq/repoach/repoach.db`,
+`data/repoach.db`). The calibration therefore uses `cl100k_base` as the
+oracle; the spend ledger's `input` column stays the real count to check
+against once the key has credit.
+
+Decision (D2 amended): `CHARS_PER_TOKEN` 3.2 → 3.0, `ESTIMATOR_NAME` →
+`ceil(chars / 3.0)`. The rule stays one character ratio living in
+`providers/budget.py` alone (G8): 3.0 keeps `ceil(chars / 3.0)` above the
+`cl100k_base` count on all 1114 corpus files (7 % margin at the densest)
+and above the overhead-inclusive gateway count on the wrapped requests
+(min margin 14.8 %), while costing only 7 % more than 3.2 on ordinary
+prose (median ratio 3.926). The five fixture prompts keep the upper bound
+with a measured margin of at least 10.2 % (densest: `chains.env`, 7 352
+characters, 2 224 tokens, estimate 2 451), pinned by
+`test_estimate_keeps_the_calibrated_margin_over_the_vendor_count_on_the_fixture_prompts`.
+The Tests table and AC13 carry the selectors; NG6 is resolved.
 
 ## Amendment (0.13, 2026-12-05): the guard also meters the Gemini gateway key
 
@@ -250,17 +291,18 @@ configured in USD.
 - D2. A call is judged before dispatch, not after. The estimate is the
   prompt's token count times the model's input price plus
   `max_tokens` times its output price, an upper bound. The prompt count
-  is `request_prompt_tokens(request)` (amendment 0.9): `ceil(chars /
-  3.2)` over the JSON of the request's `system`, `messages` and `tools`,
+  is `request_prompt_tokens(request)` (amendment 0.9, amended 0.14): `ceil(chars /
+  3.0)` over the JSON of the request's `system`, `messages` and `tools`,
   the rule named by `ESTIMATOR_NAME` and computed by
   `estimate_prompt_tokens`. One helper serves both routes; there is no
   `count_tokens` round-trip and no `cl100k_base` count, because the guard
   needs an upper bound and `cl100k_base` counts lower on every fixture
-  (characters, `cl100k_base`, `ceil(chars / 3.2)`): `providers/budget.py`
-  31 319, 7 830, 9 788; `llm_proxy/api/services.py` 60 185, 12 030,
-  18 808; `tests/provider_fakes.py` 12 643, 2 969, 3 951; `chains.env`
-  7 352, 2 224, 2 298; `prompts/review/architect_0.5.1.md` 9 068, 2 227,
-  2 834. `estimate_prompt_tokens` is **the one prompt-token estimator of
+  (characters, `cl100k_base`, `ceil(chars / 3.0)`; amendment 0.9 shipped
+  3.2, amendment 0.14 calibrated to 3.0): `providers/budget.py`
+  31 319, 7 830, 10 440; `llm_proxy/api/services.py` 60 185, 12 030,
+  20 062; `tests/provider_fakes.py` 12 643, 2 969, 4 215; `chains.env`
+  7 352, 2 224, 2 451; `prompts/review/architect_0.5.1.md` 9 068, 2 227,
+  3 023. `estimate_prompt_tokens` is **the one prompt-token estimator of
   repoach**; no other module defines a budget rule. When
   `spent_usd + estimate_usd > budget_usd` the call is refused with
   reason `budget_exhausted`; the gateway's pre-dispatch check skips
@@ -416,14 +458,14 @@ chain of events this family exists to end.
 ## Hard part
 
 The estimate before dispatch has to be an upper bound without a second
-round-trip on every call. What is pinned is that `ceil(chars / 3.2)`
-is at least the `cl100k_base` count on five repository files of the
-shapes a review sends (D2), and the real usage is recorded after each
-call, so an estimate below the real count lets the total overshoot the
-budget (0.10) by at most the real cost of the calls in flight (admitted,
-not yet recorded) when the budget is crossed; one call when calls run
-one at a time; never when real usage stays under the estimate. The
-second hard part is the two homes of the
+round-trip on every call. What is pinned is that `ceil(chars / 3.0)`
+(amendment 0.14; 0.9 shipped 3.2) is at least the `cl100k_base` count
+on five repository files of the shapes a review sends (D2), and the real
+usage is recorded after each call, so an estimate below the real count
+lets the total overshoot the budget (0.10) by at most the real cost of
+the calls in flight (admitted, not yet recorded) when the budget is
+crossed; one call when calls run one at a time; never when real usage
+stays under the estimate. The second hard part is the two homes of the
 table (D1): the module must be identical for both routes and the tests
 must prove that a budget reached through the gateway refuses a direct
 call too when both read the same database file.
@@ -438,7 +480,7 @@ call too when both read the same database file.
 - G6 (amended 0.11): a user-level key with `REPOACH_ANTHROPIC_WORKSPACE_ID` set sends the header on every call; without it the key is sent without the header and `doctor` warns (D6); no log or error carries a key character.
 - G10 (0.11): a provider that cannot boot is skipped by name and the next ref of its chain serves; a chain with no bootable ref fails naming every skipped cause (D12).
 - G7: a budget of 0 refuses every metered call; `repoach doctor` names the setting.
-- G8 (2026-11-16, amended 0.9): `estimate_prompt_tokens`, `request_prompt_tokens` and `ESTIMATOR_NAME` live in `providers/budget.py`; `grep -rn "/ 3.2" src/repoach --include=*.py` finds that file only (pinned by `test_the_estimator_rule_has_one_home`). `review/refuter_evidence.py` keeps its own `ceil(utf8_bytes / 3)` until SP-REVIEW-TOKEN-ESTIMATE lands; the gateway's `cl100k_base` count (`llm_proxy/core/anthropic/tokens.py`) serves its own logging and is never a budget rule.
+- G8 (2026-11-16, amended 0.9, amended 0.14): `estimate_prompt_tokens`, `request_prompt_tokens` and `ESTIMATOR_NAME` live in `providers/budget.py`; `grep -rn "/ 3.0" src/repoach --include=*.py` finds that file only (pinned by `test_the_estimator_rule_has_one_home`). `review/refuter_evidence.py` keeps its own `ceil(utf8_bytes / 3)` until SP-REVIEW-TOKEN-ESTIMATE lands; the gateway's `cl100k_base` count (`llm_proxy/core/anthropic/tokens.py`) serves its own logging and is never a budget rule.
 - G9 (2026-12-01): under `monthly` a call on 2026-11-30 (UTC) is judged against November's spend and a call on 2026-12-01 against December's alone, and 2026-12-31 → 2027-01-01 likewise; the period resolves as D9 says, a conflicting setting is refused by name, and the refusal, `repoach budget`, `doctor`, `/health` and the `/v1/messages` headers name the window.
 
 ## Non-Goals
@@ -448,7 +490,7 @@ call too when both read the same database file.
 - NG3: no reading of the Anthropic console's balance: the budget is the owner's number, the spend is what repoach sent.
 - NG4: no budget for subscription or self-hosted providers (`claude_code`, `ollama`), which the price table already treats as unpriced by design.
 - NG5 (2026-12-01): no currency conversion; the owner's 100 EUR is set as a USD amount in `REPOACH_BUDGET_USD`.
-- NG6 (0.9): no calibration of the 3.2 characters per token against the vendor's own tokenizer; a follow-up.
+- NG6 (0.9, resolved 0.14): no calibration of the 3.2 characters per token against the vendor's own tokenizer; resolved by amendment 0.14 with the calibrated 3.0 ratio.
 
 ## Assumptions
 
@@ -491,9 +533,9 @@ class UnpricedModelError(BudgetRefusedError): ...      # unpriced_model
 class BudgetLedgerUnwritableError(BudgetRefusedError): ...  # budget_ledger_unwritable
 
 def load_budget_config(root: Path, default_db_path: Path) -> BudgetConfig: ...
-ESTIMATOR_NAME = "ceil(chars / 3.2)"              # 0.9, D2: the rule's name
+ESTIMATOR_NAME = "ceil(chars / 3.0)"              # 0.9, D2 (amended 0.14): the rule's name
 UPPER_BOUND_NOTE = "upper bound, call incomplete"  # 0.9, D11: the end of an upper-bound row's price_source
-def estimate_prompt_tokens(text_length: int) -> int: ...   # ceil(text_length / 3.2)
+def estimate_prompt_tokens(text_length: int) -> int: ...   # ceil(text_length / 3.0)
 def request_prompt_tokens(request: Any) -> int: ...        # 0.9, D2: estimate over the JSON of system, messages, tools
 def request_max_tokens(request: Any, *, default: int) -> int: ...   # 0.9: the request's max_tokens, else default
 def failed_call_is_billed(status: int | None, *, output_cap_exceeded: bool = False) -> bool: ...   # 0.9, D11
@@ -578,7 +620,7 @@ estimated call by call, each admitted, each recorded from the real
 | Test | What it pins | Mutation that must turn it red |
 |---|---|---|
 | `tests/unit/test_budget_guard.py::test_call_over_budget_is_refused_before_dispatch_with_the_figures` | a fake transport records zero requests; the error message holds spent, budget, since | admit when `spent + estimate == budget + 0.01` |
-| `::test_estimate_is_an_upper_bound_on_the_fixture_prompts` | `ceil(chars / 3.2)` ≥ the `cl100k_base` count (the oracle) on five repository files: `providers/budget.py`, `llm_proxy/api/services.py`, `tests/provider_fakes.py`, `chains.env`, `prompts/review/architect_0.5.1.md` | change 3.2 to 4 |
+| `::test_estimate_is_an_upper_bound_on_the_fixture_prompts` | `ceil(chars / 3.0)` ≥ the `cl100k_base` count (the oracle) on five repository files: `providers/budget.py`, `llm_proxy/api/services.py`, `tests/provider_fakes.py`, `chains.env`, `prompts/review/architect_0.5.1.md` | change 3.0 to 4 |
 | `::test_real_usage_is_recorded_not_the_estimate` | the row carries the response `usage` | record the estimate |
 | `::test_budget_zero_refuses_every_metered_call` | D4 | default 1 |
 | `::test_warn_once_at_ratio` | one `budget_warn` event per process | warn per call |
@@ -608,10 +650,11 @@ estimated call by call, each admitted, each recorded from the real
 | `tests/unit/test_ci_review.py::TestInProcessProviders::test_gateway_env_forwards_budget_vars_and_env_only` | D10: `gateway_env` forwards every `BUDGET_VARS` value stripped, drops blank ones and forces `REPOACH_BUDGET_ENV_ONLY=1` | copy blank values, or keep the job's own `REPOACH_BUDGET_ENV_ONLY` |
 | `tests/unit/test_budget_guard.py::test_request_prompt_tokens_counts_system_messages_and_tools` | D2 (0.9): adding a system, a message or a tool raises the estimate; the estimate is ≥ the gateway's `get_token_count` on a request built from a fixture file | drop `tools` (or `system`) from the counted parts |
 | `tests/unit/test_budget_guard.py::test_request_max_tokens_falls_back_to_the_default` | the request's `max_tokens`, else the default when it is None or absent | return the default always |
-| `tests/unit/test_budget_guard.py::test_estimator_name_states_the_shipped_rule` | `ESTIMATOR_NAME == "ceil(chars / 3.2)"`; 0 → 0, 32 → 10, 33 → 11, -5 → 0 | round down, or change 3.2 |
-| `tests/unit/test_budget_guard.py::test_the_estimator_rule_has_one_home` | G8: `"/ 3.2"` appears in `providers/budget.py` alone across `src/repoach/**/*.py` | a second copy of the rule in `budget_gate.py` |
+| `tests/unit/test_budget_guard.py::test_estimator_name_states_the_shipped_rule` | `ESTIMATOR_NAME == "ceil(chars / 3.0)"`; 0 → 0, 32 → 11, 33 → 11, -5 → 0 | round down, or change 3.0 |
+| `tests/unit/test_budget_guard.py::test_the_estimator_rule_has_one_home` | G8: `"/ 3.0"` appears in `providers/budget.py` alone across `src/repoach/**/*.py` | a second copy of the rule in `budget_gate.py` |
 | `tests/unit/test_budget_guard.py::test_record_upper_bound_takes_the_reported_counts_over_the_bound` | D11: a reported prompt count replaces the estimate, a reported output above `max_tokens` is kept, `price_source` ends `upper bound, call incomplete` | always take the estimate, or cap the output at `max_tokens` |
 | `tests/unit/test_budget_guard.py::test_failed_call_is_billed_by_status` | D11: None → billed; 400, 401, 404, 429, 499 → not; 500, 529 → billed; 422 with `output_cap_exceeded` → billed | bill every 4xx, or ignore `output_cap_exceeded` |
+| `tests/unit/test_budget_guard.py::test_estimate_keeps_the_calibrated_margin_over_the_vendor_count_on_the_fixture_prompts` | the estimate on the five fixtures reaches at least 107 % of the `cl100k_base` count (0.14, calibrated margin ≥ 10.2 % on `chains.env`) | lower the margin |
 | `tests/unit/test_budget_gate_dispatch.py::test_upstream_4xx_releases_hold_but_5xx_and_output_cap_record_upper_bound` | D11 on the walk: in-band 400/401/404/429 and a raised 400 → no row; in-band 500/529, a raised 503 and a reply past its cap → one upper-bound row; tokens then an in-band 400 → a row with the reported input; every case releases the hold | book an in-band 4xx at the upper bound (the `1081cd2` defect), or skip the release |
 | `tests/unit/test_budget_gate_dispatch.py::test_a_refused_status_from_the_real_transport_books_nothing` | D11 through the real `AnthropicMessagesTransport` against a loopback server answering 400: no row, the hold released | settle a peek with an upstream status through `finish` |
 | `tests/unit/test_budget_gate_dispatch.py::test_a_refused_budget_retry_books_only_the_first_call` | D11 on the budget retry: an empty billed first call, then a retry refused in-band with a 4xx: one row (the first call), no hold left | settle the retry's peek through `finish` |
@@ -700,6 +743,7 @@ flowchart TD
 - [ ] AC10 (0.10): `pytest -q tests/integration/test_budget_exhausted_names_the_refusal.py tests/unit/test_budget_window.py::test_budget_cmd_exits_2_on_unreadable_config tests/unit/test_budget_window.py::test_budget_cmd_prints_no_recent_calls tests/unit/test_chain_status.py::test_chain_status_prints_budget_line_when_health_reports_it tests/unit/test_chain_status.py::test_chain_status_ignores_a_non_dict_budget tests/unit/test_budget_gate_dispatch.py::test_each_refusal_under_refuse_reaches_the_client_as_its_named_error` → green, every test of the integration file under both schedules (`in_flight`, `one_at_a_time`). Today (`c8b2d85`): CI on Python 3.11 failed `test_review_pr_dry_run_counts_the_metered_calls_and_the_tail` at metered 4, tail 0, which the `in_flight` schedule makes deterministic under the old numbers.
 - [ ] AC12 (2026-12-06): `pytest -q tests/unit/test_budget_guard.py tests/unit/test_budget_gate_dispatch.py` → green, including the four 0.14 selectors of the Tests table. Today (0.13): `test_a_renamed_provider_at_the_anthropic_host_is_refused_when_the_budget_is_exhausted` fails, since `openai_compatible/*` pointed at `api.anthropic.com` is not metered by name.
 - [ ] AC11 (0.11): `pytest -q tests/unit/test_budget_gate_dispatch.py::test_an_unbootable_provider_is_skipped_by_name_and_the_next_hop_serves tests/unit/test_budget_gate_dispatch.py::test_a_chain_with_no_bootable_provider_fails_naming_every_skipped_cause tests/unit/test_budget_gate_dispatch.py::test_an_unbootable_provider_message_is_scrubbed_from_the_log_and_kept_out_of_the_body tests/unit/test_anthropic_key_kind.py` → green (the third selector, 0.12). Today (`40a69fe`): the first answers 503 (`ANTHROPIC_API_KEY is not set`) with the tail never called, and `test_user_level_key_without_workspace_id_is_sent_without_the_header_and_doctor_warns` fails on the `ProviderConfigError` of the direct route.
+- [ ] AC13 (0.14): `pytest -q tests/unit/test_budget_guard.py::test_estimate_keeps_the_calibrated_margin_over_the_vendor_count_on_the_fixture_prompts` → green: the calibrated estimator keeps a measured margin over the vendor tokenizer count on the five fixture prompts, and `grep -rn "/ 3.0" src/repoach --include=*.py` finds only `providers/budget.py`. Today (`HEAD`): the test and the grep pass with the 3.0 rule.
 
 ## Open Questions
 - None. Decided by the owner on 2026-11-15:

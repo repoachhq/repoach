@@ -196,6 +196,27 @@ def test_estimate_is_an_upper_bound_on_the_fixture_prompts() -> None:
         assert estimate_prompt_tokens(len(text)) >= counted, path.name
 
 
+CALIBRATION_MARGIN = 107
+"""Percent of the ``cl100k_base`` count the estimate must reach on every fixture (0.14).
+
+Calibrated 2026-12-06: the densest of the five fixtures (``chains.env``,
+7 352 chars, 2 224 tokens, 3.306 chars/token) leaves the shipped rule a
+10.2 % margin at 3.0 chars/token, so 107 % pins that margin without
+touching the densest shapes of the corpus.
+"""
+
+
+def test_estimate_keeps_the_calibrated_margin_over_the_vendor_count_on_the_fixture_prompts() -> (
+    None
+):
+    """0.14: the calibrated rule stays an upper bound with a measured margin, not bare parity."""
+    for path in FIXTURE_PROMPTS:
+        text = path.read_text(encoding="utf-8")
+        counted = len(ENCODER.encode(text))
+        floor = -(-counted * CALIBRATION_MARGIN // 100)
+        assert estimate_prompt_tokens(len(text)) >= floor, path.name
+
+
 def _fixture_request(**fields: Any) -> MessagesRequest:
     text = (REPO_ROOT / "chains.env").read_text(encoding="utf-8")
     return MessagesRequest(
@@ -232,8 +253,8 @@ def test_request_max_tokens_falls_back_to_the_default() -> None:
 
 
 def test_estimator_name_states_the_shipped_rule() -> None:
-    assert ESTIMATOR_NAME == "ceil(chars / 3.2)"
-    assert [estimate_prompt_tokens(n) for n in (0, 32, 33, -5)] == [0, 10, 11, 0]
+    assert ESTIMATOR_NAME == "ceil(chars / 3.0)"
+    assert [estimate_prompt_tokens(n) for n in (0, 32, 33, -5)] == [0, 11, 11, 0]
 
 
 def test_the_estimator_rule_has_one_home() -> None:
@@ -242,7 +263,7 @@ def test_the_estimator_rule_has_one_home() -> None:
     homes = sorted(
         str(path.relative_to(package))
         for path in package.rglob("*.py")
-        if "/ 3.2" in path.read_text(encoding="utf-8")
+        if "/ 3.0" in path.read_text(encoding="utf-8")
     )
     assert homes == ["providers/budget.py"]
 
