@@ -79,21 +79,21 @@ def test_missing_toolchain_install_hints_pins_every_language_family(
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
     expected = {
-        Language.PYTHON: (
-            ("ruff", "python -m pip install ruff"),
-            ("pytest", "python -m pip install pytest"),
-        ),
-        Language.GO: (("go", "https://go.dev/doc/install"),),
-        Language.RUST: (("cargo", "https://rustup.rs/"),),
-        Language.VERILOG: (("verilator", "https://verilator.org/guide/latest/install.html"),),
-        Language.C: (("gcc", "https://gcc.gnu.org/install/"),),
-        Language.SHELL: (
-            ("bash", "https://www.gnu.org/software/bash/"),
-            ("shellcheck", "https://github.com/koalaman/shellcheck#installing"),
-        ),
+        Language.PYTHON: {
+            "ruff": "python -m pip install ruff",
+            "pytest": "python -m pip install pytest",
+        },
+        Language.GO: {"go": "https://go.dev/doc/install"},
+        Language.RUST: {"cargo": "https://rustup.rs/"},
+        Language.VERILOG: {"verilator": "https://verilator.org/guide/latest/install.html"},
+        Language.C: {"gcc": "https://gcc.gnu.org/install/"},
+        Language.SHELL: {
+            "bash": "https://www.gnu.org/software/bash/",
+            "shellcheck": "https://github.com/koalaman/shellcheck#installing",
+        },
     }
-    for language, pairs in expected.items():
-        assert missing_toolchain_install_hints(language) == pairs
+    for language, hints in expected.items():
+        assert missing_toolchain_install_hints(language) == tuple(hints.items())
     for language in (Language.TYPESCRIPT, Language.JAVASCRIPT, Language.YAML, Language.MARKDOWN):
         assert missing_toolchain_install_hints(language) == ()
 
