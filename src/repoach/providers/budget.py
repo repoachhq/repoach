@@ -86,12 +86,20 @@ from ..project.config import (
     resolve_budget_section,
 )
 from .errors import GatewayError, ProviderConfigError
-from .prices import GEMINI_HOST, price_call, price_row
+from .prices import ANTHROPIC_HOST, GEMINI_HOST, price_call, price_row
 
 _log = get_logger(__name__)
 
 METERED_PROVIDERS: frozenset[str] = frozenset({"anthropic", "gemini"})
 """Providers whose calls the guard prices, admits and sums."""
+
+METERED_HOSTS: frozenset[str] = frozenset({ANTHROPIC_HOST})
+"""API hosts whose spend the guard meters under any provider name (0.14, #340).
+
+The Anthropic account is metered by host: a generic provider configured
+with ``api.anthropic.com`` as its base URL under another name is reserved,
+recorded and refused like ``anthropic/*``.
+"""
 
 CHARS_PER_TOKEN = Decimal("3.2")
 """Characters per prompt token the estimate assumes (above the ``cl100k_base`` count on code and prose)."""
@@ -288,6 +296,18 @@ REFUSAL_ERRORS: dict[str, type[BudgetRefusedError]] = {
 _SCHEMA_READY: set[Path] = set()
 _SCHEMA_LOCK = threading.Lock()
 _WARNED = threading.Event()
+
+
+def is_metered_provider(name: str, host: str) -> bool:
+    """True when the guard meters this provider (D2, 0.14).
+
+    A provider named in :data:`METERED_PROVIDERS` is metered whatever its
+    host; any other provider is metered when its resolved ``host`` is in
+    :data:`METERED_HOSTS`. An empty host never meters by itself, so a
+    subscription or local provider whose transport names no base URL stays
+    unmetered.
+    """
+    return name in METERED_PROVIDERS or host in METERED_HOSTS
 
 
 def reset_budget_process_state() -> None:
@@ -1002,6 +1022,7 @@ def key_kind(key: str) -> KeyKind:
 __all__ = [
     "BUDGET_REFUSALS",
     "ESTIMATOR_NAME",
+    "METERED_HOSTS",
     "METERED_PROVIDERS",
     "REFUSAL_BUDGET_EXHAUSTED",
     "REFUSAL_ERRORS",
@@ -1028,6 +1049,7 @@ __all__ = [
     "exhausted_sentence",
     "failed_call_is_billed",
     "fallback_sentence",
+    "is_metered_provider",
     "key_kind",
     "load_budget_config",
     "price_spend",
