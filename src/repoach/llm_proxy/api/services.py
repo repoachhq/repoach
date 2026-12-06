@@ -699,8 +699,9 @@ class ClaudeProxyService:
         A subscription-class reason (:data:`SUBSCRIPTION_REASONS`) comes
         first: the hold TTL is derived from the ``SubscriptionLimitError``
         passed as ``exc``. If ``exc`` is not a ``SubscriptionLimitError``,
-        a ``ValueError`` is raised — a subscription reason without its
-        error is a programming error (SP-SUBSCRIPTION-HOLD-FOLLOWUPS).
+        the bound ``exc`` is logged with the reason and a ``ValueError`` is
+        raised — a subscription reason without its error is a programming
+        error (SP-SUBSCRIPTION-HOLD-FOLLOWUPS).
 
         Closes the health loop — see :mod:`repoach.llm_proxy.routing.breaker`.
         """
@@ -710,6 +711,12 @@ class ClaudeProxyService:
         breaker = get_breaker()
         if reason in SUBSCRIPTION_REASONS:
             if not isinstance(exc, SubscriptionLimitError):
+                logger.warning(
+                    "breaker_subscription_reason_without_error",
+                    reason=reason,
+                    exc_type=type(exc).__name__ if exc is not None else "None",
+                    exc_message=str(exc)[:200] if exc is not None else "",
+                )
                 raise ValueError(
                     f"subscription reason {reason!r} arrived without a SubscriptionLimitError"
                 )
