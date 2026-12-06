@@ -60,10 +60,14 @@ New private helpers in `src/repoach/llm_proxy/api/_failover.py`:
 
 ```python
 def reserved_event_reason(block: str) -> str | None:
-    """Return the reserved type of one complete SSE block, else None.
+    """Classify one complete SSE block against the reserved gateway event types.
 
-    Returns "repoach_metering", "budget_exhausted", "unpriced_model",
-    or "budget_ledger_unwritable" if the block is reserved; None otherwise.
+    Args:
+        block: One complete SSE event including its trailing blank-line separator.
+
+    Returns:
+        "repoach_metering", "budget_exhausted", "unpriced_model" or
+        "budget_ledger_unwritable" when the block is reserved, else None.
     """
 
 async def strip_reserved_events(
@@ -72,15 +76,34 @@ async def strip_reserved_events(
     dispatch_id: str,
     candidate: str,
 ) -> AsyncIterator[str]:
-    """Reassemble SSE events from `stream`, drop reserved ones, log each drop.
+    """Reassemble SSE events from ``stream``, drop reserved ones, log each drop.
 
-    Yields only non-reserved events, preserving their exact original bytes.
+    Args:
+        stream: Raw upstream chunks; a chunk boundary may fall anywhere,
+            including inside an event or its blank-line separator.
+        dispatch_id: Dispatch identifier recorded on every drop log line.
+        candidate: Provider model ref of the filtered hop, recorded on
+            every drop log line.
+
+    Yields:
+        The non-reserved events, byte-for-byte identical to the upstream
+        bytes, separator included. A trailing block left when the stream
+        ends without a separator is classified too and flushed (or
+        dropped) at stream end.
+
+    Raises:
+        SseReassemblyOverflowError: The stream sent no event separator
+            within :data:`_MAX_REASSEMBLY_BUFFER_CHARS`; the candidate is
+            failed instead of buffered without bound.
     """
 ```
 
-`src/repoach/llm_proxy/api/models/agent_v1.py` gains a constant:
+`src/repoach/llm_proxy/api/models/reserved.py` (a dependency-free leaf both the
+transport helpers and the agent schema import) holds the reserved vocabulary:
 
 ```python
+METERING_EVENT = "repoach_metering"
+
 GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(
     {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}
 )
@@ -92,7 +115,7 @@ the walk drops the event instead of relaying it (SP-STRIP-RESERVED-EVENTS)."""
 `src/repoach/llm_proxy/api/agent_dispatcher.py` aliases it:
 
 ```python
-from .models.agent_v1 import GATEWAY_ERROR_TYPES, METERING_EVENT
+from .models.reserved import GATEWAY_ERROR_TYPES, METERING_EVENT
 BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
 ```
 
