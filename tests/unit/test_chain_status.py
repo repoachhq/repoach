@@ -435,6 +435,46 @@ def test_cli_proxy_url_explicit_wins_over_settings_port(
     assert not any(":9321" in url for url in requested_urls)
 
 
+def test_cli_degradation_matrix_anthropic_head_unreachable_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC7: anthropic heads + blanked
+    REPOACH_ANTHROPIC_API_KEY + unreachable proxy → exit 0 with explicit
+    degradation lines (no traceback).
+    """
+    db = tmp_path / "nonexistent"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "chain-status",
+            "--proxy-url",
+            "http://127.0.0.1:19999",
+            "--db-path",
+            str(db),
+        ],
+        env={
+            **os.environ,
+            "REPOACH_OPENROUTER_API_KEY": "",
+            "REPOACH_ANTHROPIC_API_KEY": "",
+            "MODEL_OPUS": "anthropic/claude-opus-5-5,claude_code/opus",
+            "MODEL_SONNET": "anthropic/claude-sonnet-5-5,claude_code/sonnet",
+            "MODEL_HAIKU": "anthropic/claude-haiku-5-5,claude_code/haiku",
+        },
+    )
+    assert result.exit_code == 0, f"expected exit 0, got {result.exit_code}; stderr={result.stderr}"
+    assert "proxy: unreachable" in result.stdout
+    # Each tier shows the anthropic head as UNMONITORED (non-NIM)
+    # and the proxy as unreachable, with no traceback
+    assert "no probes recorded" in result.stdout
+    assert "Traceback" not in result.stderr
+    # Check that all three tiers render with explicit UNMONITORED degradation
+    for tier in ("opus", "sonnet", "haiku"):
+        assert tier in result.stdout
+        assert "UNMONITORED" in result.stdout
+        assert "anthropic/claude-" in result.stdout
+
+
 _REPO = Path(__file__).resolve().parents[2]
 _SETTINGS = _REPO / ".claude" / "settings.json"
 
