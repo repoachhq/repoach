@@ -7,6 +7,7 @@ out of the resolved chain, and the service wiring that trips it.
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -24,8 +25,11 @@ from repoach.llm_proxy.config import settings as settings_module
 from repoach.llm_proxy.config.settings import (
     Settings,
 )
+from repoach.llm_proxy.providers.claude_code.usage_limit import UsageLimit
+from repoach.llm_proxy.providers.exceptions import SubscriptionLimitError
 from repoach.llm_proxy.routing import get_breaker, reset_breaker
 from repoach.llm_proxy.routing.breaker import (
+    SUBSCRIPTION_EXHAUSTED,
     BreakerState,
     escalated_ttl,
     ttl_for_reason,
@@ -841,3 +845,52 @@ def test_get_credits_client_returns_async_client() -> None:
     """The dependency returns an httpx.AsyncClient."""
     client = get_credits_client()
     assert isinstance(client, httpx.AsyncClient)
+
+
+def test_trip_breaker_derives_the_hold_from_the_subscription_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When _trip_breaker is called with a subscription reason and a
+    SubscriptionLimitError, it uses exc.ttl_s for the hold TTL."""
+    monkeypatch.setenv("REPOACH_BREAKER_ENABLED", "true")
+    service = _service(monkeypatch, enabled=True)
+    cand = _candidate()
+    now = time.monotonic()
+
+    limit = UsageLimit(
+        resets_at=datetime(2026, 1, 1, 13, 50, tzinfo=UTC),
+        ttl_s=6600.0,
+        until=datetime(2026, 1, 1, 13, 50, tzinfo=UTC),
+        defaulted=False,
+        capped=False,
+        message="limit",
+    )
+    exc = SubscriptionLimitError(
+        "subscription limit reached",
+        limit=limit,
+        until="until 13:50 UTC (the CLI's own answer)",
+    )
+
+    service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=exc)
+
+    ref = _ref(cand.provider_model_ref)
+    entry = next(e for e in get_breaker().snapshot(now) if e.ref == ref)
+    assert entry.reason == SUBSCRIPTION_EXHAUSTED
+    assert entry.ttl_remaining_s == pytest.approx(6600.0, abs=1.0)
+    # consecutive_failures should NOT increment for holds (holds are not strikes)
+    assert entry.consecutive_failures == 0
+
+
+def test_trip_breaker_fails_a_subscription_reason_without_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subscription reason without a SubscriptionLimitError raises ValueError."""
+    monkeypatch.setenv("REPOACH_BREAKER_ENABLED", "true")
+    service = _service(monkeypatch, enabled=True)
+    cand = _candidate()
+
+    with pytest.raises(ValueError, match="SubscriptionLimitError"):
+        service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=None)
+
+    with pytest.raises(ValueError, match="SubscriptionLimitError"):
+        service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=Exception("other"))

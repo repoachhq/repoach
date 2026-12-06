@@ -667,7 +667,7 @@ class ClaudeProxyService:
         reason: str,
         *,
         chain: list[ResolvedModel] | None = None,
-        hold_s: float | None = None,
+        exc: BaseException | None = None,
     ) -> None:
         """Mark a failed candidate down so the next request skips it.
 
@@ -697,9 +697,10 @@ class ClaudeProxyService:
            TTL is the quarantine one.
 
         A subscription-class reason (:data:`SUBSCRIPTION_REASONS`) comes
-        first: every configured ref of the provider is held for
-        ``hold_s``, the time the answer named, with no strike counted
-        (SP-SUBSCRIPTION-LIMIT-IS-NAMED).
+        first: the hold TTL is derived from the ``SubscriptionLimitError``
+        passed as ``exc``. If ``exc`` is not a ``SubscriptionLimitError``,
+        a ``ValueError`` is raised — a subscription reason without its
+        error is a programming error (SP-SUBSCRIPTION-HOLD-FOLLOWUPS).
 
         Closes the health loop — see :mod:`repoach.llm_proxy.routing.breaker`.
         """
@@ -707,16 +708,19 @@ class ClaudeProxyService:
             return
         ref = ModelRef.parse(candidate.provider_model_ref)
         breaker = get_breaker()
+        if reason in SUBSCRIPTION_REASONS:
+            if not isinstance(exc, SubscriptionLimitError):
+                raise ValueError(
+                    f"subscription reason {reason!r} arrived without a SubscriptionLimitError"
+                )
+            self._hold_provider(ref, reason, exc.ttl_s)
+            return
         reason_ttl = ttl_for_reason(
             reason,
             default_ttl_s=self._settings.breaker_ttl_s,
             terminal_ttl_s=self._settings.breaker_ttl_terminal_s,
             quarantine_ttl_s=self._settings.breaker_ttl_quarantine_s,
-            subscription_ttl_s=hold_s,
         )
-        if reason in SUBSCRIPTION_REASONS:
-            self._hold_provider(ref, reason, reason_ttl)
-            return
         if reason in ACCOUNT_FAULT_REASONS and chain is not None:
             propagated_reason = f"{reason}_propagated"
             sibling_refs = {
@@ -1289,9 +1293,7 @@ class ClaudeProxyService:
                     latency_s=attempt_latency_s,
                     breaker_strike=strikes,
                 )
-                hold_s: float | None = None
                 if isinstance(exc, SubscriptionLimitError):
-                    hold_s = exc.ttl_s
                     subscription_cause = exc.sentence(
                         provider=candidate.provider_id, tail=GATEWAY_SUBSCRIPTION_TAIL
                     )
@@ -1300,7 +1302,7 @@ class ClaudeProxyService:
                         candidate,
                         primary_reason,
                         chain=chain,
-                        hold_s=hold_s,
+                        exc=exc,
                     )
                 continue
 
