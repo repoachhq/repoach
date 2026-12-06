@@ -39,7 +39,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
 from repoach.core.paths import project_root
-from repoach.llm_proxy.api.models.agent_v1 import METERING_EVENT
+from repoach.llm_proxy.metering import METERING_EVENT
 from repoach.llm_proxy.providers.anthropic_messages import ANTHROPIC_DEFAULT_MAX_TOKENS
 from repoach.llm_proxy.routing.refs import ModelRef
 from repoach.providers.budget import (
