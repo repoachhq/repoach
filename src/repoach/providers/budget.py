@@ -101,15 +101,23 @@ with ``api.anthropic.com`` as its base URL under another name is reserved,
 recorded and refused like ``anthropic/*``.
 """
 
-CHARS_PER_TOKEN = Decimal("3.2")
-"""Characters per prompt token the estimate assumes (above the ``cl100k_base`` count on code and prose)."""
+CHARS_PER_TOKEN = Decimal("3.0")
+"""Characters per prompt token the estimate assumes (calibrated 2026-12-06, amendment 0.14).
 
-ESTIMATOR_NAME = "ceil(chars / 3.2)"
+The ``cl100k_base`` count runs at 3.221 characters per token at the densest
+of 1114 repository files of the shapes a review sends (minified-text
+shapes such as base64 or CJK go lower and no character ratio covers them),
+so 3.0 keeps the estimate an upper bound with a 7 % margin on that corpus.
+"""
+
+ESTIMATOR_NAME = "ceil(chars / 3.0)"
 """The name of the one prompt-token estimator of repoach (D2), computed by :func:`estimate_prompt_tokens`.
 
-The guard needs an upper bound, so the rule is a character ratio pinned
-above the ``cl100k_base`` count on five repository files; no
-``count_tokens`` round-trip is made.
+The guard needs an upper bound, so the rule is a character ratio calibrated
+on 2026-12-06 against the vendor tokenizer (``cl100k_base``, the oracle of
+:func:`~repoach.llm_proxy.core.anthropic.tokens.get_token_count`) over 1114
+repository files plus the five fixture prompts; no ``count_tokens``
+round-trip is made.
 """
 
 DEFAULT_WARN_RATIO = 0.8
