@@ -891,11 +891,21 @@ _TOOLCHAIN_INSTALL_HINTS: dict[Language, tuple[tuple[str, str], ...]] = {
     ),
     Language.GO: (("go", "https://go.dev/doc/install"),),
     Language.RUST: (("cargo", "https://rustup.rs/"),),
+    Language.VERILOG: (("verilator", "https://verilator.org/guide/latest/install.html"),),
+    Language.C: (("gcc", "https://gcc.gnu.org/install/"),),
+    Language.SHELL: (
+        ("bash", "https://www.gnu.org/software/bash/"),
+        ("shellcheck", "https://github.com/koalaman/shellcheck#installing"),
+    ),
 }
 
 
 def missing_toolchain_install_hints(language: Language) -> tuple[tuple[str, str], ...]:
-    """Return the missing executable and install instructions for standard tools.
+    """Return the missing executable and install instructions for a language's tools.
+
+    The hint table :data:`_TOOLCHAIN_INSTALL_HINTS` is keyed by language,
+    the same way :data:`~repoach.gates.languages.LANGUAGE_TABLE` is, and
+    covers every language whose verifiers invoke an external binary.
 
     Args:
         language: The language whose standard toolchain executables are
