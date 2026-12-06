@@ -97,7 +97,7 @@ class ChainHeldError(HTTPException):
 
     Carries the D4 sentence in ``hold_message`` so the dispatcher maps it without
     parsing the HTTP detail dict; on the wire it is the same 502 with
-    ``{"error": "subscription_exhausted", "message": ...}".
+    ``{"error": "subscription_exhausted", "message": ...}``.
     """
 
     def __init__(self, *, message: str, headers: dict[str, str] | None = None) -> None:
