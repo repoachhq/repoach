@@ -95,9 +95,15 @@ the provider is healthy."""
 class ChainHeldError(HTTPException):
     """A chain whose configured tail is held for a subscription limit (pre-dispatch).
 
-    Carries the D4 sentence in ``hold_message`` so the dispatcher maps it without
-    parsing the HTTP detail dict; on the wire it is the same 502 with
+    Carries the sentence defined by SP-SUBSCRIPTION-LIMIT-IS-NAMED D4 in
+    ``hold_message`` so the dispatcher maps it without parsing the HTTP detail
+    dict; on the wire it is the same 502 with
     ``{"error": "subscription_exhausted", "message": ...}``.
+
+    Args:
+        message: The hold sentence (SP-SUBSCRIPTION-LIMIT-IS-NAMED D4) placed
+            in both the wire detail and ``hold_message``.
+        headers: Optional response headers, e.g. ``{"Retry-After": ...}``.
     """
 
     def __init__(self, *, message: str, headers: dict[str, str] | None = None) -> None:
