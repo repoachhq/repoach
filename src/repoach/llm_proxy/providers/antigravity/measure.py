@@ -28,7 +28,7 @@ AGY_MEASURE_STDERR_TAIL_CHARS = 4000
 """Maximum characters of stderr tail kept in the measurement."""
 
 AGY_MEASURE_STDOUT_TAIL_CHARS = 4000
-"""Maximum characters of stdout tail kept in the measurement (only when no result event)."""
+"""Maximum characters of the non-event stdout tail kept (only when no result event)."""
 
 
 @dataclass(frozen=True)
@@ -54,6 +54,29 @@ class AgyFailureMeasurement:
         }
 
 
+def _parse_json_object(line: str) -> dict[str, Any] | None:
+    """Return *line* parsed as a JSON object, or None (same rule as the client's line parser)."""
+    stripped = line.strip()
+    if not stripped.startswith("{"):
+        return None
+    obj: dict[str, Any] | None = None
+    try:
+        obj = json.loads(stripped)
+    except ValueError as exc:
+        logger.debug("MEASURE_STDOUT_LINE_NOT_JSON: {}", exc)
+    return obj if isinstance(obj, dict) else None
+
+
+def _non_event_text(stdout: str) -> str:
+    """Return *stdout* with every line that parses as a JSON event removed.
+
+    Intermediate ``agy`` stream events (message/tool chunks) carry model
+    output and prompt echoes; only free-form lines — the raw failure text —
+    belong in ``stdout_tail`` (G5/A2: no prompt/response text logged).
+    """
+    return "\n".join(line for line in stdout.splitlines() if _parse_json_object(line) is None)
+
+
 def measure_agy_failure(
     *,
     returncode: int | None,
@@ -66,6 +89,20 @@ def measure_agy_failure(
 
     The log line is emitted at WARNING level with the
     ANTIGRAVITY_FAILURE_MEASURE tag so it can be grepped from proxy logs.
+
+    Args:
+        returncode: The CLI's exit status, or None when unknown.
+        stdout: Everything the turn printed on stdout.
+        stderr: Everything the turn printed on stderr.
+        result_payload: The parsed ``result`` event, or None when the turn
+            emitted none.
+        req_tag: The ``request_id=`` log suffix, or empty.
+
+    Returns:
+        The :class:`AgyFailureMeasurement`. ``stdout_tail`` holds the tail
+        of the non-event stdout lines, and only when *result_payload* is
+        None: once a result event exists, its error/status already capture
+        the failure and no response text is logged.
     """
     stdout_lines = len(stdout.splitlines()) if stdout else 0
 
@@ -82,11 +119,12 @@ def measure_agy_failure(
     stderr_tail = stderr[-AGY_MEASURE_STDERR_TAIL_CHARS:] if stderr else ""
 
     # stdout_tail: only when NO result event was parsed — stdout may contain
-    # the raw failure text. When a result event exists, its error/status
-    # already capture the failure, and we avoid logging response text.
+    # the raw failure text, but never streamed JSON events (model output,
+    # prompt echoes); those lines are dropped by _non_event_text.
     stdout_tail = ""
     if result_payload is None:
-        stdout_tail = stdout[-AGY_MEASURE_STDOUT_TAIL_CHARS:] if stdout else ""
+        non_event = _non_event_text(stdout) if stdout else ""
+        stdout_tail = non_event[-AGY_MEASURE_STDOUT_TAIL_CHARS:] if non_event else ""
 
     measurement = AgyFailureMeasurement(
         returncode=returncode,

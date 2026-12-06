@@ -1626,7 +1626,10 @@ async def test_antigravity_failure_measure_captures_stderr_and_stdout_without_re
     """AC2: non-zero exit without result event captures both stderr and stdout tails."""
     provider = _provider(fake_agy)
     fake_agy.configure(
-        lines=[{"event": "init", "init": {"conversation_id": "c1"}}],
+        lines=[
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            "agy: session expired, run agy login",
+        ],
         stderr="fatal: keyring is locked\n",
         exit_code=3,
     )
@@ -1649,8 +1652,9 @@ async def test_antigravity_failure_measure_captures_stderr_and_stdout_without_re
     assert measure_data["status"] is None
     assert measure_data["error"] is None
     assert "keyring is locked" in measure_data["stderr_tail"]
-    assert measure_data["stdout_tail"]
-    assert measure_data["stdout_lines"] >= 1
+    assert "session expired" in measure_data["stdout_tail"]
+    assert "conversation_id" not in measure_data["stdout_tail"]
+    assert measure_data["stdout_lines"] == 2
     assert exc.raw_error == measure_data
     assert type(exc) is ProviderError
 
@@ -1685,6 +1689,41 @@ async def test_antigravity_failure_measure_logs_non_success_status_on_zero_exit(
     assert measure_data["error"] is None
     assert measure_data["stdout_tail"] == ""
     assert measure_data["stdout_lines"] >= 1
+    assert exc.raw_error == measure_data
+    assert type(exc) is ProviderError
+
+
+async def test_antigravity_failure_measure_attached_on_zero_exit_without_result_event(
+    fake_agy: FakeAgy,
+) -> None:
+    """Zero exit without result event attaches the full measurement as raw_error."""
+    provider = _provider(fake_agy)
+    fake_agy.configure(
+        lines=[
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            "unexpected end of stream",
+        ],
+        stderr="broken pipe\n",
+        exit_code=0,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_4")
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    measure_data = json.loads(rest[rest.find("{") :])
+    assert measure_data["returncode"] == 0
+    assert measure_data["status"] is None
+    assert measure_data["error"] is None
+    assert "broken pipe" in measure_data["stderr_tail"]
+    assert "unexpected end of stream" in measure_data["stdout_tail"]
+    assert "conversation_id" not in measure_data["stdout_tail"]
+    assert measure_data["stdout_lines"] == 2
     assert exc.raw_error == measure_data
     assert type(exc) is ProviderError
 
@@ -1744,6 +1783,27 @@ def test_measure_agy_failure_caps_error_and_tails() -> None:
     assert len(m2.stderr_tail) == AGY_MEASURE_STDERR_TAIL_CHARS
     assert len(m2.stdout_tail) == AGY_MEASURE_STDOUT_TAIL_CHARS
     assert m2.stdout_lines == 1
+
+
+def test_measure_agy_failure_stdout_tail_skips_json_event_lines() -> None:
+    """stdout_tail keeps only lines that do not parse as JSON events (G5/A2)."""
+    from repoach.llm_proxy.providers.antigravity.measure import measure_agy_failure
+
+    stdout = (
+        json.dumps({"event": "message", "message": {"content": "model output echo"}})
+        + "\nraw failure banner\n"
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool"}})
+    )
+    m = measure_agy_failure(
+        returncode=1, stdout=stdout, stderr="", result_payload=None, req_tag="req_f"
+    )
+    assert m.stdout_tail == "raw failure banner"
+    assert "model output echo" not in m.stdout_tail
+    assert m.stdout_lines == 3
+    m_with_payload = measure_agy_failure(
+        returncode=0, stdout=stdout, stderr="", result_payload={"status": "ERROR"}, req_tag="req_f2"
+    )
+    assert m_with_payload.stdout_tail == ""
 
 
 async def test_antigravity_failure_measure_keeps_error_classes_unchanged(

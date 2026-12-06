@@ -289,7 +289,7 @@ def agy_result_error(
         request_id: Optional request id appended to the message.
         prefix: Text put before the ``agy`` error text.
         measurement: Optional structured failure measurement to attach as
-            ``raw_error".
+            ``raw_error``.
     """
     text = str(payload.get("error") or f"agy returned status={payload.get('status')!r}")
     message = append_request_id(f"{prefix}{text[:CLI_ERROR_TEXT_MAX_CHARS]}", request_id)
@@ -318,7 +318,7 @@ def agy_exit_error(
         stderr: What it printed on stderr.
         request_id: Optional request id appended to the message.
         measurement: Optional structured failure measurement to attach as
-            ``raw_error".
+            ``raw_error``.
     """
     prefix = f"agy CLI exited {returncode}: "
     payload = extract_agy_result(stdout)
@@ -599,7 +599,8 @@ class AntigravityProvider(BaseProvider):
                 timeout=self._subprocess_timeout,
             )
             payload = extract_agy_result(stdout)
-            if proc.returncode != 0 or payload is None or payload.get("status") != "SUCCESS":
+            failed = proc.returncode != 0 or payload is None or payload.get("status") != "SUCCESS"
+            if failed:
                 measurement = measure_agy_failure(
                     returncode=proc.returncode,
                     stdout=stdout,
@@ -607,18 +608,17 @@ class AntigravityProvider(BaseProvider):
                     result_payload=payload,
                     req_tag=req_tag,
                 )
-            if proc.returncode != 0:
-                raise agy_exit_error(
-                    proc.returncode, stdout, stderr, request_id, measurement=measurement
-                )
-            if payload is None:
-                raise ProviderError(
-                    append_request_id(
-                        f"agy CLI emitted no result event: {stdout.strip()[:200]}", request_id
-                    ),
-                    raw_error=measurement.as_dict(),
-                )
-            if payload.get("status") != "SUCCESS":
+                if proc.returncode != 0:
+                    raise agy_exit_error(
+                        proc.returncode, stdout, stderr, request_id, measurement=measurement
+                    )
+                if payload is None:
+                    raise ProviderError(
+                        append_request_id(
+                            f"agy CLI emitted no result event: {stdout.strip()[:200]}", request_id
+                        ),
+                        raw_error=measurement.as_dict(),
+                    )
                 raise agy_result_error(payload, request_id, measurement=measurement)
             return payload
         finally:
