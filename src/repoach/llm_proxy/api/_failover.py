@@ -59,6 +59,9 @@ from dataclasses import dataclass
 
 from loguru import logger
 
+from ..metering import METERING_EVENT
+from .models.reserved import GATEWAY_ERROR_TYPES
+
 
 class FirstByteTimeoutError(Exception):
     """Raised when a stream's first SSE chunk misses its deadline.
@@ -515,3 +518,142 @@ async def peek_for_content(
         upstream_status_code=upstream_status_code,
         upstream_error_type=upstream_error_type,
     )
+
+
+# --- SP-STRIP-RESERVED-EVENTS ---------------------------------------------------
+
+_SSE_LINE_ENDING = re.compile(r"\r\n|\r|\n")
+"""One SSE line terminator: CRLF, LF, or CR — the only line breaks the SSE spec defines."""
+
+_RESERVED_EVENT_SEPARATOR = re.compile(r"(?>(?:\r\n|\r|\n)){2,}")
+"""An SSE event separator: a blank line, i.e. two or more consecutive line terminators
+(any mix of CRLF, LF, CR). The atomic group keeps a CRLF a single terminator, so one
+``\\r\\n`` is never misread as two."""
+
+_MAX_REASSEMBLY_BUFFER_CHARS = 1_048_576
+"""Cap on the unterminated reassembly buffer (1 MiB).
+
+A stream that never emits a separator would otherwise grow the reassembly buffer
+without bound, and the separator scan is O(buffer) per chunk. When the cap is
+reached the candidate is failed instead of buffered further.
+"""
+
+
+class SseReassemblyOverflowError(Exception):
+    """Raised when an upstream stream sends no SSE event separator within the
+    reassembly cap.
+
+    A stream that never emits a blank line would otherwise grow the reassembly
+    buffer without bound (and the separator scan is O(buffer) per chunk). The
+    walk treats this raise like any other upstream failure and moves on to the
+    next chain candidate.
+    """
+
+
+def reserved_event_reason(block: str) -> str | None:
+    """Classify one complete SSE block against the reserved gateway event types.
+
+    Args:
+        block: One complete SSE event including its trailing blank-line separator.
+
+    Returns:
+        "repoach_metering", "budget_exhausted", "unpriced_model" or
+        "budget_ledger_unwritable" when the block is reserved, else None.
+    """
+    event_name: str | None = None
+    data_lines: list[str] = []
+    for line in _SSE_LINE_ENDING.split(block):
+        if line.startswith("event:"):
+            event_name = line[len("event:") :].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[len("data:") :].strip())
+    payload: dict | None = None
+    raw_data = "\n".join(data_lines)
+    if raw_data and raw_data != "[DONE]":
+        try:
+            parsed = json.loads(raw_data)
+        # repoach: allow-silent-except reason="invalid JSON falls back to None"
+        except json.JSONDecodeError:
+            parsed = None
+        payload = parsed if isinstance(parsed, dict) else None
+    data_type = payload.get("type") if payload is not None else None
+    if event_name == METERING_EVENT or data_type == METERING_EVENT:
+        return METERING_EVENT
+    if event_name == "error" or data_type == "error":
+        error_payload = payload.get("error") if payload is not None else None
+        if isinstance(error_payload, dict):
+            error_type = error_payload.get("type")
+            if isinstance(error_type, str) and error_type in GATEWAY_ERROR_TYPES:
+                return error_type
+    return None
+
+
+async def strip_reserved_events(
+    stream: AsyncIterator[str],
+    *,
+    dispatch_id: str,
+    candidate: str,
+) -> AsyncIterator[str]:
+    """Reassemble SSE events from ``stream``, drop reserved ones, log each drop.
+
+    Args:
+        stream: Raw upstream chunks; a chunk boundary may fall anywhere,
+            including inside an event or its blank-line separator.
+        dispatch_id: Dispatch identifier recorded on every drop log line.
+        candidate: Provider model ref of the filtered hop, recorded on
+            every drop log line.
+
+    Yields:
+        The non-reserved events, byte-for-byte identical to the upstream
+        bytes, separator included. A trailing block left when the stream
+        ends without a separator is classified too and flushed (or
+        dropped) at stream end.
+
+    Raises:
+        SseReassemblyOverflowError: The stream sent no event separator
+            within :data:`_MAX_REASSEMBLY_BUFFER_CHARS`; the candidate is
+            failed instead of buffered without bound.
+    """
+    buffer = ""
+    async for chunk in stream:
+        buffer += chunk
+        while True:
+            match = _RESERVED_EVENT_SEPARATOR.search(buffer)
+            if match is None:
+                break
+            evt = buffer[: match.end()]
+            buffer = buffer[match.end() :]
+            reason = reserved_event_reason(evt)
+            if reason is None:
+                yield evt
+            else:
+                logger.warning(
+                    "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
+                    dispatch_id,
+                    candidate,
+                    reason,
+                    len(evt),
+                )
+        if len(buffer) > _MAX_REASSEMBLY_BUFFER_CHARS:
+            logger.warning(
+                "UPSTREAM_SSE_BUFFER_OVERFLOW dispatch_id={} candidate={} buffered_chars={}",
+                dispatch_id,
+                candidate,
+                len(buffer),
+            )
+            raise SseReassemblyOverflowError(
+                f"no SSE event separator within {_MAX_REASSEMBLY_BUFFER_CHARS} chars "
+                f"(dispatch_id={dispatch_id} candidate={candidate})"
+            )
+    if buffer:
+        reason = reserved_event_reason(buffer)
+        if reason is None:
+            yield buffer
+        else:
+            logger.warning(
+                "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
+                dispatch_id,
+                candidate,
+                reason,
+                len(buffer),
+            )

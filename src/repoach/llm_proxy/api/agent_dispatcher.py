@@ -57,6 +57,7 @@ from .models.anthropic import (
 from .models.anthropic import (
     Tool as AnthropicTool,
 )
+from .models.reserved import GATEWAY_ERROR_TYPES
 from .services import ClaudeProxyService
 
 _CAPABILITY_TO_ANTHROPIC_MODEL: dict[str, str] = {
@@ -71,10 +72,8 @@ The gateway returned an empty ``end_turn`` for it on #288 (``AGENT_DISPATCH
 stop_reason=end_turn tokens=0 n_text_blocks=0``); the reviewer then asked
 again, at $2.16 a try. An ``error`` response with this code tells it not to."""
 
-BUDGET_ERROR_CODES: frozenset[str] = frozenset(
-    {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}
-)
-"""Terminal stream error types of a metered hop refused under ``on_exhausted = refuse``."""
+BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
+"""Terminal stream error types of a metered hop refused under ``on_exhausted = refuse`` (reserved: the walk never relays them from an upstream stream, SP-STRIP-RESERVED-EVENTS)."""
 
 ANTHROPIC_TO_AGENT_STOP: dict[str, StopReason] = {
     "end_turn": "end_turn",

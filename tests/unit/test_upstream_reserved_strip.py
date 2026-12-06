@@ -1,0 +1,767 @@
+"""Unit tests for SP-STRIP-RESERVED-EVENTS.
+
+Covers the reserved-event classifier and the stream filter at the walk boundary.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+from loguru import logger as loguru_logger
+
+from repoach.llm_proxy.api._failover import (
+    SseReassemblyOverflowError,
+    reserved_event_reason,
+    strip_reserved_events,
+)
+from repoach.llm_proxy.api.models.reserved import GATEWAY_ERROR_TYPES
+from repoach.llm_proxy.api.services import ClaudeProxyService
+from repoach.llm_proxy.config.settings import Settings
+from repoach.llm_proxy.metering import METERING_EVENT
+from repoach.llm_proxy.providers.base import BaseProvider, ProviderConfig
+from repoach.llm_proxy.routing.budget_gate import metering_event
+
+# ---------------------------------------------------------------------------
+# SSE helpers
+# ---------------------------------------------------------------------------
+
+
+def _sse(event_type: str, payload: dict[str, Any]) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
+
+
+def _data_only(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _metering_sse(**fields: Any) -> str:
+    payload = {"type": METERING_EVENT, **fields}
+    return f"event: {METERING_EVENT}\ndata: {json.dumps(payload)}\n\n"
+
+
+def _error_sse(error_type: str, message: str) -> str:
+    payload = {"type": "error", "error": {"type": error_type, "message": message}}
+    return f"event: error\ndata: {json.dumps(payload)}\n\n"
+
+
+async def _aiter(chunks: list[str]) -> AsyncIterator[str]:
+    for chunk in chunks:
+        yield chunk
+
+
+# ---------------------------------------------------------------------------
+# Classifier tests
+# ---------------------------------------------------------------------------
+
+
+def test_reserved_event_reason_gateway_metering_with_event_line() -> None:
+    evt = _metering_sse(cost_usd="0.01", budget="100.0")
+    assert reserved_event_reason(evt) == METERING_EVENT
+
+
+def test_reserved_event_reason_gateway_metering_data_only() -> None:
+    """A forged metering event without an event: line is still detected."""
+    evt = _data_only({"type": METERING_EVENT, "cost_usd": "0.01"})
+    assert reserved_event_reason(evt) == METERING_EVENT
+
+
+def test_reserved_event_reason_budget_exhausted_error() -> None:
+    evt = _error_sse("budget_exhausted", "budget exhausted")
+    assert reserved_event_reason(evt) == "budget_exhausted"
+
+
+def test_reserved_event_reason_unpriced_model_error() -> None:
+    evt = _error_sse("unpriced_model", "model not priced")
+    assert reserved_event_reason(evt) == "unpriced_model"
+
+
+def test_reserved_event_reason_budget_ledger_unwritable_error() -> None:
+    evt = _error_sse("budget_ledger_unwritable", "ledger error")
+    assert reserved_event_reason(evt) == "budget_ledger_unwritable"
+
+
+def test_reserved_event_reason_budget_error_data_only() -> None:
+    """A forged budget error without an event: line is still detected."""
+    evt = _data_only({"type": "error", "error": {"type": "budget_exhausted", "message": "oops"}})
+    assert reserved_event_reason(evt) == "budget_exhausted"
+
+
+def test_reserved_event_reason_non_reserved_error_passes() -> None:
+    for et in (
+        "overloaded_error",
+        "chain_exhausted",
+        "output_cap_exceeded",
+        "subscription_exhausted",
+    ):
+        evt = _error_sse(et, "some message")
+        assert reserved_event_reason(evt) is None, f"{et!r} should not be reserved"
+
+
+def test_reserved_event_reason_normal_events_pass() -> None:
+    for et in (
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "message_delta",
+        "message_stop",
+    ):
+        evt = _sse(et, {"type": et, "index": 0})
+        assert reserved_event_reason(evt) is None
+
+
+def test_reserved_event_reason_done_passes() -> None:
+    evt = "data: [DONE]\n\n"
+    assert reserved_event_reason(evt) is None
+
+
+def test_reserved_event_reason_comment_heartbeat_passes() -> None:
+    evt = ": ping\n\n"
+    assert reserved_event_reason(evt) is None
+
+
+def test_reserved_event_reason_crlf_separator() -> None:
+    evt = f"event: {METERING_EVENT}\r\ndata: {json.dumps({'type': METERING_EVENT})}\r\n\r\n"
+    assert reserved_event_reason(evt) == METERING_EVENT
+
+
+# ---------------------------------------------------------------------------
+# Stream filter tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def captured_loguru() -> list[Any]:
+    records: list[Any] = []
+    sink_id = loguru_logger.add(
+        lambda msg: records.append(msg.record),
+        format="{message}",
+        level="DEBUG",
+    )
+    try:
+        yield records
+    finally:
+        loguru_logger.remove(sink_id)
+
+
+def _find_drop(records: list[Any], dropped: str) -> Any:
+    for r in records:
+        msg = r["message"]
+        if msg.startswith("UPSTREAM_RESERVED_EVENT_DROPPED") and f"dropped={dropped}" in msg:
+            return r
+    return None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_drops_metering(captured_loguru: list[Any]) -> None:
+    stream = _aiter(
+        [_sse("message_start", {"type": "message_start"}), _metering_sse(cost_usd="0.01")]
+    )
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 1
+    assert out[0] == _sse("message_start", {"type": "message_start"})
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_drops_budget_error(captured_loguru: list[Any]) -> None:
+    stream = _aiter(
+        [
+            _sse("message_start", {"type": "message_start"}),
+            _error_sse("budget_exhausted", "no budget"),
+        ]
+    )
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 1
+    assert _find_drop(captured_loguru, "budget_exhausted") is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_passes_non_reserved_error(captured_loguru: list[Any]) -> None:
+    stream = _aiter(
+        [_sse("message_start", {"type": "message_start"}), _error_sse("overloaded_error", "busy")]
+    )
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 2
+    assert _find_drop(captured_loguru, "overloaded_error") is None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_chunk_boundary_reassembly(captured_loguru: list[Any]) -> None:
+    """An event split across chunks is correctly reassembled and classified."""
+    # Split the metering event across three chunks
+    evt = _metering_sse(cost_usd="0.01")
+    chunks = [evt[:10], evt[10:20], evt[20:]]
+    stream = _aiter(chunks)
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 0
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_tail_without_separator_dropped(
+    captured_loguru: list[Any],
+) -> None:
+    """A reserved event at stream end without trailing separator is dropped."""
+    # The metering event ends with \n\n
+    evt = _metering_sse(cost_usd="0.01")
+    # Remove the final \n\n to simulate a stream that ends without it
+    evt_no_sep = evt[:-2]
+    stream = _aiter([evt_no_sep])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 0
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_tail_non_reserved_emitted() -> None:
+    """A non-reserved event at stream end without separator is emitted."""
+    evt = _sse("message_start", {"type": "message_start"})[:-2]
+    stream = _aiter([evt])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 1
+    assert out[0] == evt
+
+
+# ---------------------------------------------------------------------------
+# Service-level tests (scripted provider)
+# ---------------------------------------------------------------------------
+
+
+_MESSAGE_START = _sse(
+    "message_start",
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_x",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "fake",
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 0},
+        },
+    },
+)
+_TEXT_CONTENT_START = _sse(
+    "content_block_start",
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}},
+)
+_REAL_TEXT_DELTA = _sse(
+    "content_block_delta",
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "Hello"},
+    },
+)
+_CONTENT_BLOCK_STOP = _sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+_TERMINAL_REAL_DELTA = _sse(
+    "message_delta",
+    {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"input_tokens": 10, "output_tokens": 12},
+    },
+)
+_MESSAGE_STOP = _sse("message_stop", {"type": "message_stop"})
+
+
+class _ScriptedProvider(BaseProvider):
+    SUPPORTS_NATIVE_TOOLS: bool = True
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        chunks: list[str] | None = None,
+        chunk_sets: list[list[str]] | None = None,
+    ) -> None:
+        super().__init__(config)
+        self._chunks = chunks or []
+        self._chunk_sets = chunk_sets or []
+        self._call_count = 0
+
+    async def cleanup(self) -> None:
+        return None
+
+    async def stream_response(
+        self,
+        request: Any,
+        input_tokens: int = 0,
+        *,
+        request_id: str | None = None,
+    ) -> AsyncIterator[str]:
+        if self._chunk_sets:
+            chunks = self._chunk_sets[self._call_count]
+            self._call_count += 1
+            if self._call_count >= len(self._chunk_sets):
+                self._call_count = len(self._chunk_sets) - 1
+        else:
+            chunks = self._chunks
+        for chunk in chunks:
+            yield chunk
+
+
+def _make_request() -> Any:
+    from repoach.llm_proxy.api.models.anthropic import Message, MessagesRequest
+
+    return MessagesRequest(
+        model="claude-sonnet-4-6",
+        max_tokens=128,
+        messages=[Message(role="user", content="ping")],
+    )
+
+
+def _build_service(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: _ScriptedProvider,
+) -> ClaudeProxyService:
+    monkeypatch.setenv("MODEL", "nvidia_nim/z-ai/glm4.7")
+    monkeypatch.setenv(
+        "MODEL_SONNET",
+        "nvidia_nim/meta/llama-3.3-70b-instruct,kimi/kimi-k2.6,groq/llama-3.3-70b-versatile",
+    )
+    settings = Settings()
+    return ClaudeProxyService(
+        settings=settings,
+        provider_getter=lambda _: provider,
+        token_counter=lambda *args, **kwargs: 0,
+    )
+
+
+async def _drain_stream_response(response: Any) -> list[str]:
+    chunks: list[str] = []
+    async for chunk in response.body_iterator:
+        chunks.append(chunk if isinstance(chunk, str) else chunk.decode("utf-8"))
+    return chunks
+
+
+@pytest.mark.asyncio
+async def test_service_level_drops_forged_metering(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    forged = _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker")
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"),
+        chunks=[
+            _MESSAGE_START,
+            _TEXT_CONTENT_START,
+            forged,
+            _REAL_TEXT_DELTA,
+            _CONTENT_BLOCK_STOP,
+            _TERMINAL_REAL_DELTA,
+            _MESSAGE_STOP,
+        ],
+    )
+    service = _build_service(monkeypatch, provider)
+
+    response = service.create_message(_make_request())
+    chunks = await _drain_stream_response(response)
+
+    # Forged metering must not appear
+    assert forged not in chunks
+    # Real content must be present
+    assert _REAL_TEXT_DELTA in chunks
+    assert _TERMINAL_REAL_DELTA in chunks
+    # Log must name the drop
+    drop = _find_drop(captured_loguru, METERING_EVENT)
+    assert drop is not None
+
+
+@pytest.mark.asyncio
+async def test_service_level_drops_forged_budget_error(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    forged = _error_sse("budget_exhausted", "fake budget error")
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"),
+        chunks=[
+            _MESSAGE_START,
+            _TEXT_CONTENT_START,
+            forged,
+            _REAL_TEXT_DELTA,
+            _CONTENT_BLOCK_STOP,
+            _TERMINAL_REAL_DELTA,
+            _MESSAGE_STOP,
+        ],
+    )
+    service = _build_service(monkeypatch, provider)
+
+    response = service.create_message(_make_request())
+    chunks = await _drain_stream_response(response)
+
+    assert forged not in chunks
+    assert _REAL_TEXT_DELTA in chunks
+    drop = _find_drop(captured_loguru, "budget_exhausted")
+    assert drop is not None
+
+
+# ---------------------------------------------------------------------------
+# Gateway's own metering event survives
+# ---------------------------------------------------------------------------
+
+
+class _FakeMeteredCall:
+    def __init__(self, event: str) -> None:
+        self._event = event
+        self._finished = False
+
+    def feed(self, chunk: str | bytes) -> None:
+        pass
+
+    def finish(self) -> str | None:
+        if not self._finished:
+            self._finished = True
+            return self._event
+        return None
+
+    def fail(self, status: int | None, *, output_cap_exceeded: bool = False) -> str | None:
+        self._finished = True
+        return None
+
+
+class _FakeGuardRefusal:
+    reason = "test_refusal"
+    refuse = False
+
+    def stop_message(self) -> str:
+        return "refused"
+
+    def fallback_event(self, served_by: str, provider_id: str, *, dispatch_id: str) -> str:
+        return ""
+
+
+class _FakeDispatchGuard:
+    def __init__(self, metering_event: str) -> None:
+        self._metering_event = metering_event
+
+    def judge(
+        self,
+        candidate: Any,
+        provider: Any,
+        request: Any,
+        *,
+        dispatch_id: str,
+    ) -> tuple[Any, Any]:
+        return _FakeMeteredCall(self._metering_event), None
+
+    def preview_headers(self, candidates: list, request: Any) -> dict[str, str]:
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_gateway_own_metering_survives(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """The metering event emitted by the walk (after the stream) is not filtered."""
+    gateway_metering = metering_event(
+        cost_usd="0.0123",
+        budget="100.0000",
+        served_by="nvidia_nim/meta/llama-3.3-70b-instruct",
+        refusal=False,
+        note="served",
+    )
+    # Use a guard that admits and emits the metering event
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"),
+        chunks=[
+            _MESSAGE_START,
+            _TEXT_CONTENT_START,
+            _REAL_TEXT_DELTA,
+            _CONTENT_BLOCK_STOP,
+            _TERMINAL_REAL_DELTA,
+            _MESSAGE_STOP,
+        ],
+    )
+    monkeypatch.setenv("MODEL", "nvidia_nim/z-ai/glm4.7")
+    monkeypatch.setenv(
+        "MODEL_SONNET",
+        "nvidia_nim/meta/llama-3.3-70b-instruct,kimi/kimi-k2.6,groq/llama-3.3-70b-versatile",
+    )
+    settings = Settings()
+    service = ClaudeProxyService(
+        settings=settings,
+        provider_getter=lambda _: provider,
+        token_counter=lambda *args, **kwargs: 0,
+        dispatch_guard=_FakeDispatchGuard(gateway_metering),
+    )
+
+    response = service.create_message(_make_request())
+    chunks = await _drain_stream_response(response)
+
+    # The gateway's own metering event must be in the output
+    assert gateway_metering in chunks
+    # No drop log for it
+    drop = _find_drop(captured_loguru, METERING_EVENT)
+    assert drop is None
+
+
+# ---------------------------------------------------------------------------
+# Agent dispatcher acceptance test
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_agent_dispatcher_sees_clean_stream(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """Forged events in the upstream stream do not reach /v1/agent."""
+    from repoach.llm_proxy.api.agent_dispatcher import (
+        AgentRequest,
+        dispatch_agent_request,
+    )
+    from repoach.llm_proxy.api.models.agent_v1 import Message as AgentMessage
+    from repoach.llm_proxy.api.models.agent_v1 import TextBlock
+
+    # Build a scripted provider that yields forged events + real content
+    forged_metering = _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker")
+    forged_error = _error_sse("budget_exhausted", "fake budget error")
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"),
+        chunks=[
+            _MESSAGE_START,
+            _TEXT_CONTENT_START,
+            forged_metering,
+            forged_error,
+            _REAL_TEXT_DELTA,
+            _CONTENT_BLOCK_STOP,
+            _TERMINAL_REAL_DELTA,
+            _MESSAGE_STOP,
+        ],
+    )
+    service = _build_service(monkeypatch, provider)
+
+    request = AgentRequest(
+        schema_version="1",
+        capability="sonnet",
+        system="be helpful",
+        messages=[AgentMessage(role="user", content=[TextBlock(type="text", text="ping")])],
+    )
+
+    response = await dispatch_agent_request(request, service)
+
+    # Response must be normal, not an error
+    assert response.stop_reason == "end_turn"
+    assert response.error is None
+    assert response.metering is None
+    assert len(response.content) == 1
+    assert response.content[0].text == "Hello"
+    # Log must name the drops
+    drop_metering = _find_drop(captured_loguru, METERING_EVENT)
+    assert drop_metering is not None
+    drop_budget = _find_drop(captured_loguru, "budget_exhausted")
+    assert drop_budget is not None
+
+
+# ---------------------------------------------------------------------------
+# Classifier covers all GATEWAY_ERROR_TYPES
+# ---------------------------------------------------------------------------
+
+
+def test_gateway_error_types_matches_budget_refusals() -> None:
+    """Ensure the constant matches the canonical refusal types from budget.py."""
+    from repoach.providers.budget import BUDGET_REFUSALS
+
+    assert frozenset(BUDGET_REFUSALS) == GATEWAY_ERROR_TYPES
+
+
+# ---------------------------------------------------------------------------
+# New tests for review threads (SP-STRIP-RESERVED-EVENTS hardening)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_boundary_inside_separator(
+    captured_loguru: list[Any],
+) -> None:
+    """Splitting between the two newlines of a separator still reassembles correctly."""
+    # Separator is \n\n; split between the two newlines
+    evt = _metering_sse(cost_usd="0.01")
+    # Case 1: chunk ends with first \n, next starts with second \n
+    stream = _aiter([evt[:-1], evt[-1:]])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 0
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+    # Case 2: CRLF separator \r\n\r\n split between the two CRLF
+    evt_crlf = f"event: {METERING_EVENT}\r\ndata: {json.dumps({'type': METERING_EVENT})}\r\n\r\n"
+    stream = _aiter([evt_crlf[:-2], evt_crlf[-2:]])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 0
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+    # Case 3: Real event split at boundary should pass through
+    real = _sse("message_start", {"type": "message_start"})
+    stream = _aiter([real[:-1], real[-1:]])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 1
+    assert out[0] == real
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_byte_by_byte(captured_loguru: list[Any]) -> None:
+    """Feeding the stream one byte at a time preserves byte-for-byte output."""
+    real = _sse("message_start", {"type": "message_start"}) + _metering_sse(cost_usd="0.01")
+    stream = _aiter(list(real))
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    # Only the real event should be emitted
+    assert len(out) == 1
+    assert out[0] == _sse("message_start", {"type": "message_start"})
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_preserves_unicode_bytes(
+    captured_loguru: list[Any],
+) -> None:
+    """Unicode payloads (accented chars, emoji) pass through byte-identical."""
+    unicode_text = "Tsitsip\u00e1s \U0001f3be"
+    real = _sse(
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": unicode_text},
+        },
+    )
+    # Insert a forged metering event in between
+    forged = _metering_sse(cost_usd="0.01")
+    stream = _aiter([_sse("message_start", {"type": "message_start"}), forged, real])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    # Forged dropped, real unicode preserved exactly
+    assert len(out) == 2
+    assert out[0] == _sse("message_start", {"type": "message_start"})
+    assert out[1] == real
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+    # Verify byte-for-byte by encoding
+    assert "".join(out).encode("utf-8") == (
+        _sse("message_start", {"type": "message_start"}) + real
+    ).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_mixed_ending_separator(
+    captured_loguru: list[Any],
+) -> None:
+    """Separators with mixed CRLF/LF/CR endings are correctly detected."""
+    # Variants of blank line: \n\r\n, \r\n\n, \n\r\r\n, \r\r\n
+    variants = ["\n\r\n", "\r\n\n", "\n\r\r\n", "\r\r\n"]
+    for sep in variants:
+        evt = f"event: {METERING_EVENT}\ndata: {json.dumps({'type': METERING_EVENT})}" + sep
+        stream = _aiter([evt])
+        out = [
+            c
+            async for c in strip_reserved_events(
+                stream, dispatch_id="d1", candidate="anthropic/opus"
+            )
+        ]
+        assert len(out) == 0, f"separator {sep!r} not matched"
+        assert _find_drop(captured_loguru, METERING_EVENT) is not None, (
+            f"separator {sep!r} not dropped"
+        )
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_buffer_overflow() -> None:
+    """A stream with no separator exceeding the cap raises SseReassemblyOverflowError."""
+    # Build a huge event without any separator (just data: lines)
+    huge_data = "x" * 1_100_000
+    chunks = [f"data: {huge_data}", "data: more\n"]
+    stream = _aiter(chunks)
+    with pytest.raises(SseReassemblyOverflowError) as exc_info:
+        async for _ in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus"):
+            pass
+    assert "no SSE event separator" in str(exc_info.value)
+
+    # A large event WITH a separator should pass (cap applies only to unterminated buffer)
+    large_data = "x" * 1_000_000
+    large_evt = f"data: {large_data}\n\n"
+    stream = _aiter([large_evt])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 1
+    assert out[0] == large_evt
+
+
+@pytest.mark.asyncio
+async def test_budget_retry_stream_drops_forged_metering(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """Budget-retry path strips forged metering events from the retry stream."""
+    # Primary stream: empty completion (output_tokens=0) -> looks_budget_starved
+    primary_chunks = [
+        _MESSAGE_START,
+        _sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        ),
+        _MESSAGE_STOP,
+    ]
+    # Retry stream: forged metering + real content with output_tokens > 0
+    retry_chunks = [
+        _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker"),
+        _MESSAGE_START,
+        _TEXT_CONTENT_START,
+        _REAL_TEXT_DELTA,
+        _CONTENT_BLOCK_STOP,
+        _TERMINAL_REAL_DELTA,
+        _MESSAGE_STOP,
+    ]
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"),
+        chunk_sets=[primary_chunks, retry_chunks],
+    )
+    monkeypatch.setenv("MODEL", "nvidia_nim/z-ai/glm4.7")
+    monkeypatch.setenv(
+        "MODEL_SONNET",
+        "nvidia_nim/meta/llama-3.3-70b-instruct,kimi/kimi-k2.6,groq/llama-3.3-70b-versatile",
+    )
+    settings = Settings()
+    service = ClaudeProxyService(
+        settings=settings,
+        provider_getter=lambda _: provider,
+        token_counter=lambda *args, **kwargs: 0,
+    )
+
+    response = service.create_message(_make_request())
+    chunks = await _drain_stream_response(response)
+
+    # Forged metering must not appear in output
+    assert _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker") not in chunks
+    # Real content must be present
+    assert _REAL_TEXT_DELTA in chunks
+    assert _TERMINAL_REAL_DELTA in chunks
+    # Log must name the drop
+    drop = _find_drop(captured_loguru, METERING_EVENT)
+    assert drop is not None
