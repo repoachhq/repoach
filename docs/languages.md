@@ -36,5 +36,11 @@ being verified, so verify only a tree whose configuration you are ready
 to execute. Promised `cargo test <name>` selectors run the project's
 tests, like every other test selector.
 
+Every verifier run is capped by `[gates].verifier_timeout_s` (default 600,
+always `min` with `[commands].timeout_s`). The project-scoped verifiers
+(`go_vet`, `cargo_check`) use the distinct ceiling
+`[gates].verifier_timeout_project_scoped_s` (recommended 1800) when
+declared, and fall back to `verifier_timeout_s` when the key is absent.
+
 A language proposed with no linter available ships with `lint: none`
 and `status: experimental`.
