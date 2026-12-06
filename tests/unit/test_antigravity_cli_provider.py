@@ -1579,6 +1579,215 @@ async def test_antigravity_probe_workdir_failure_matches_a_turn_failure(
     assert "mode 0755, not 0700" in str(turn_exc)
 
 
+async def test_antigravity_failure_measure_logs_result_error_on_nonzero_exit(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC1: non-zero exit with ERROR result logs measurement with full error; raw_error attached."""
+    provider = _provider(fake_agy)
+    long_error = "x" * 3000
+    fake_agy.configure(
+        lines=[_result_event(status="ERROR", response="", error=long_error)],
+        exit_code=1,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_1")
+    finally:
+        logger.remove(sink_id)
+
+    # One ANTIGRAVITY_FAILURE_MEASURE line emitted
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    import json
+
+    # Format: "ANTIGRAVITY_FAILURE_MEASURE:request_id=req_1 {json}"
+    # Split after the tag, then find the JSON start
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    json_start = rest.find("{")
+    measure_json = rest[json_start:]
+    measure_data = json.loads(measure_json)
+    assert measure_data["returncode"] == 1
+    assert measure_data["status"] == "ERROR"
+    assert measure_data["error"] == long_error
+    assert measure_data["stdout_tail"] == ""
+    assert measure_data["stdout_lines"] >= 1
+
+    assert exc.raw_error == measure_data
+    assert len(str(exc)) > 2000
+    assert long_error[: cli_common.CLI_ERROR_TEXT_MAX_CHARS] in str(exc)
+    assert type(exc) is ProviderError
+    assert not isinstance(exc, SubscriptionLimitError)
+
+
+async def test_antigravity_failure_measure_captures_stderr_and_stdout_without_result_event(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC2: non-zero exit without result event captures both stderr and stdout tails."""
+    provider = _provider(fake_agy)
+    fake_agy.configure(
+        lines=[{"event": "init", "init": {"conversation_id": "c1"}}],
+        stderr="fatal: keyring is locked\n",
+        exit_code=3,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_2")
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    import json
+
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    json_start = rest.find("{")
+    measure_json = rest[json_start:]
+    measure_data = json.loads(measure_json)
+    assert measure_data["returncode"] == 3
+    assert measure_data["status"] is None
+    assert measure_data["error"] is None
+    assert "keyring is locked" in measure_data["stderr_tail"]
+    assert measure_data["stdout_tail"]
+    assert measure_data["stdout_lines"] >= 1
+    assert exc.raw_error == measure_data
+    assert type(exc) is ProviderError
+
+
+async def test_antigravity_failure_measure_logs_non_success_status_on_zero_exit(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC3: zero exit with non-SUCCESS status logs measurement with status, no stdout_tail."""
+    provider = _provider(fake_agy)
+    event = _result_event(status="SUCCESS", response="partial")
+    event["result"]["status"] = "WAITING"
+    fake_agy.configure(lines=[event], exit_code=0)
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_3")
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    import json
+
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    json_start = rest.find("{")
+    measure_json = rest[json_start:]
+    measure_data = json.loads(measure_json)
+    assert measure_data["returncode"] == 0
+    assert measure_data["status"] == "WAITING"
+    # No explicit error field in the result payload -> error is None
+    # The provider constructs "agy returned status='WAITING'" for the error message
+    assert measure_data["error"] is None
+    assert measure_data["stdout_tail"] == ""
+    assert measure_data["stdout_lines"] >= 1
+    assert exc.raw_error == measure_data
+    assert type(exc) is ProviderError
+
+
+async def test_antigravity_success_turn_emits_no_failure_measure(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC4: successful turn emits no ANTIGRAVITY_FAILURE_MEASURE line."""
+    provider = _provider(fake_agy)
+    fake_agy.configure(lines=[_result_event(response="PONG")], exit_code=0)
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        chunks = await collect_stream(provider, make_request())
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 0, f"Expected no failure measure lines, got: {measure_lines}"
+    assert _text_deltas(chunks) == ["PONG"]
+
+
+def test_measure_agy_failure_caps_error_and_tails() -> None:
+    """AC5: measure_agy_failure caps error at 8000, stderr/stdout tails at 4000."""
+    from repoach.llm_proxy.providers.antigravity.measure import (
+        AGY_MEASURE_ERROR_MAX_CHARS,
+        AGY_MEASURE_STDERR_TAIL_CHARS,
+        AGY_MEASURE_STDOUT_TAIL_CHARS,
+        measure_agy_failure,
+    )
+
+    # Error longer than cap
+    long_error = "E" * (AGY_MEASURE_ERROR_MAX_CHARS + 100)
+    long_stderr = "S" * (AGY_MEASURE_STDERR_TAIL_CHARS + 100)
+    long_stdout = "O" * (AGY_MEASURE_STDOUT_TAIL_CHARS + 100)
+    payload = {"status": "ERROR", "error": long_error}
+    m = measure_agy_failure(
+        returncode=1,
+        stdout=long_stdout,
+        stderr=long_stderr,
+        result_payload=payload,
+        req_tag="req_test",
+    )
+    assert len(m.error) == AGY_MEASURE_ERROR_MAX_CHARS
+    assert len(m.stderr_tail) == AGY_MEASURE_STDERR_TAIL_CHARS
+    assert m.stdout_tail == ""
+    assert m.stdout_lines == 1
+
+    m2 = measure_agy_failure(
+        returncode=2,
+        stdout=long_stdout,
+        stderr=long_stderr,
+        result_payload=None,
+        req_tag="req_test2",
+    )
+    assert m2.error is None
+    assert len(m2.stderr_tail) == AGY_MEASURE_STDERR_TAIL_CHARS
+    assert len(m2.stdout_tail) == AGY_MEASURE_STDOUT_TAIL_CHARS
+    assert m2.stdout_lines == 1
+
+
+async def test_antigravity_failure_measure_keeps_error_classes_unchanged(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC6: quota/auth texts raise plain ProviderError with raw_error; max_output_tokens raises OutputCapExceededError."""
+    provider = _provider(fake_agy)
+
+    # Quota-style error -> plain ProviderError with raw_error
+    for text in (
+        "RESOURCE_EXHAUSTED: quota exceeded for gemini-3.8-flash-medium, retry after 3h",
+        "authentication required: run agy login",
+    ):
+        fake_agy.configure(
+            lines=[_result_event(status="ERROR", response="", error=text)], exit_code=1
+        )
+        messages: list[str] = []
+        sink_id = logger.add(
+            lambda m, msgs=messages: msgs.append(m.record["message"]), level="WARNING"
+        )
+        try:
+            _, exc = await _collect_until_error(provider, make_request())
+        finally:
+            logger.remove(sink_id)
+        assert type(exc) is ProviderError
+        assert not isinstance(exc, SubscriptionLimitError)
+        assert exc.raw_error is not None
+        assert exc.raw_error["error"] == text
+
+    # Output cap error -> OutputCapExceededError with raw_error
+    fake_agy.configure(
+        lines=[_result_event(status="ERROR", response="", error="max_output_tokens")],
+        exit_code=1,
+    )
+    messages = []
+    sink_id = logger.add(lambda m, msgs=messages: msgs.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request())
+    finally:
+        logger.remove(sink_id)
+    assert isinstance(exc, OutputCapExceededError)
+    assert exc.raw_error is not None
+
+
 def test_antigravity_modules_import_no_private_name_from_another_module() -> None:
     """No agy module or agy test module binds another module's underscore function or class.
 
