@@ -54,7 +54,7 @@ from .model_router import ModelRouter, ResolvedModel, compute_credits_gate_skip_
 from .models.anthropic import MessagesRequest, TokenCountRequest
 from .models.responses import TokenCountResponse
 
-__all__ = ["ClaudeProxyService", "compute_credits_gate_skip_models"]
+__all__ = ["ChainHeldError", "ClaudeProxyService", "compute_credits_gate_skip_models"]
 
 OUTPUT_CAP_REASON = "output_cap_exceeded"
 """The failover reason of a reply that outgrew its output cap (SP-REVIEW-SURVIVES-TRANSPORT-FAILURES D6)."""
@@ -90,6 +90,23 @@ the chains fell back to providers without credits. A rejected request
 still fails over, since the next candidate may accept the same request,
 but it strikes nothing: the same request would be rejected again, and
 the provider is healthy."""
+
+
+class ChainHeldError(HTTPException):
+    """A chain whose configured tail is held for a subscription limit (pre-dispatch).
+
+    Carries the D4 sentence in ``hold_message`` so the dispatcher maps it without
+    parsing the HTTP detail dict; on the wire it is the same 502 with
+    ``{"error": "subscription_exhausted", "message": ...}".
+    """
+
+    def __init__(self, *, message: str, headers: dict[str, str] | None = None) -> None:
+        super().__init__(
+            status_code=502,
+            detail={"error": SUBSCRIPTION_EXHAUSTED, "message": message},
+            headers=headers,
+        )
+        self.hold_message = message
 
 
 TokenCounter = Callable[[list[Any], str | list[Any] | None, list[Any] | None], int]
@@ -499,9 +516,8 @@ class ClaudeProxyService:
                     preflight=True,
                 )
                 if subscription is not None:
-                    raise HTTPException(
-                        status_code=502,
-                        detail={"error": SUBSCRIPTION_EXHAUSTED, "message": subscription},
+                    raise ChainHeldError(
+                        message=subscription,
                         headers=self._retry_after_header(chain),
                     )
                 raise HTTPException(
