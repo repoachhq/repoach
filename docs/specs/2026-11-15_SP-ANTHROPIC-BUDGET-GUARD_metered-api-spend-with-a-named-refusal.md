@@ -1,17 +1,17 @@
 ---
 id: SP-ANTHROPIC-BUDGET-GUARD
 title: Every metered Anthropic call is priced, summed against a configured budget, and refused by name when the budget is reached
-version: 0.13
+version: 0.14
 status: approved
 author: agent
 created: 2026-11-15
-updated: 2026-12-05
+updated: 2026-12-06
 
 owns:
   code: [src/repoach/providers/budget.py, src/repoach/providers/prices.py, src/repoach/llm_proxy/routing/budget_gate.py, src/repoach/cli/budget_cmds.py, tests/unit/test_budget_guard.py, tests/unit/test_budget_window.py, tests/unit/test_budget_gate_dispatch.py, tests/unit/test_budget_gemini.py, tests/unit/test_prices_current_models.py, tests/unit/test_anthropic_key_kind.py, tests/integration/test_budget_exhausted_names_the_refusal.py]
   resources: [db:table:anthropic_spend, format:budget-refusal-line]
 
-depends_on: [SP-USAGE-LEDGER, SP-PROVIDER-DIRECT-ANTHROPIC, SP-UNIVERSAL-PROVIDERS, SP-BREAKER-PROVIDER-SCOPE, SP-FAILOVER-SKIPS-BLOCKED-PROVIDER, SP-CREDITS-CHECK, SP-CHAIN-STATUS-DIGEST, SP-REVIEW-TRANSPORT-ERROR-VERDICT, SP-PROXY-STATE-PERSIST, SP-UNIVERSAL-INSTALL, SP-DB-PATH-XDG, SP-PROVIDER-INIT-DEDUP, SP-PROXY-FIRST-BYTE-DEADLINE, SP-ORCH-DOCSTRING, SP-RETRY-BACKOFF-DEDUP, SP-BUDGET-RETRY-FIXES, SP-PROVIDER-TRANSPORT-SPI, SP-DIRECT-ANTIGRAVITY-ROUTE]
+depends_on: [SP-USAGE-LEDGER, SP-PROVIDER-DIRECT-ANTHROPIC, SP-UNIVERSAL-PROVIDERS, SP-BREAKER-PROVIDER-SCOPE, SP-FAILOVER-SKIPS-BLOCKED-PROVIDER, SP-CREDITS-CHECK, SP-CHAIN-STATUS-DIGEST, SP-REVIEW-TRANSPORT-ERROR-VERDICT, SP-PROXY-STATE-PERSIST, SP-UNIVERSAL-INSTALL, SP-DB-PATH-XDG, SP-PROVIDER-INIT-DEDUP, SP-PROXY-FIRST-BYTE-DEADLINE, SP-ORCH-DOCSTRING, SP-RETRY-BACKOFF-DEDUP, SP-BUDGET-RETRY-FIXES, SP-PROVIDER-TRANSPORT-SPI, SP-DIRECT-ANTIGRAVITY-ROUTE, SP-METERING-EVENT-HOME]
 provides_to: []
 
 constraints:
@@ -21,6 +21,14 @@ constraints:
 ---
 
 # Every metered Anthropic call is priced, summed against a budget, and refused by name when the budget is reached
+
+## Amendment (0.14, 2026-12-06): METERING_EVENT moves below api and routing
+
+#344: `METERING_EVENT` now lives in `src/repoach/llm_proxy/metering.py`,
+owned by SP-METERING-EVENT-HOME; `routing/budget_gate.py` imports it from
+there instead of from `api/models/agent_v1.py`, so the routing layer no
+longer imports upward. The emitted SSE framing is unchanged. This spec
+declares the new `depends_on` edge.
 
 ## Amendment (0.13, 2026-12-05): the guard also meters the Gemini gateway key
 
@@ -637,7 +645,7 @@ estimated call by call, each admitted, each recorded from the real
 - `get_proxy_service` is the composition root; `/health` builds the budget object in `routes.py`, like `credits`.
 - The registry reads the workspace id with `configured_env_value`, not through `Settings`.
 - The spend table lives in `breaker_probe_seed_db`; `REPOACH_BUDGET_DB_PATH` moves it.
-- Deferred: #344 (`METERING_EVENT`, refusal code names), #345 (walk accumulator), #346 (reserved events, `Decimal` parse).
+- Deferred: #344 (refusal code names), #345 (walk accumulator), #346 (reserved events, `Decimal` parse).
 
 ## Diagram
 ```mermaid
