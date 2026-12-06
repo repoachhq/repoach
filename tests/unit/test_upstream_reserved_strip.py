@@ -751,31 +751,34 @@ async def test_strip_reserved_events_byte_by_byte(captured_loguru: list[Any]) ->
 async def test_strip_reserved_events_preserves_unicode_bytes(
     captured_loguru: list[Any],
 ) -> None:
-    """Unicode payloads (accented chars, emoji) pass through byte-identical."""
-    unicode_text = "Tsitsip\u00e1s \U0001f3be"
-    real = _sse(
-        "content_block_delta",
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": unicode_text},
-        },
-    )
-    # Insert a forged metering event in between
-    forged = _metering_sse(cost_usd="0.01")
-    stream = _aiter([_sse("message_start", {"type": "message_start"}), forged, real])
+    """Raw (unescaped) unicode payloads pass through byte-identical.
+
+    The payloads are serialised with ``ensure_ascii=False`` so the stream
+    carries the accented character and the emoji as real non-ASCII code
+    points, not ``\\uXXXX`` escapes. The drop log's ``bytes=`` field counts
+    the forged event's UTF-8 bytes, not its characters.
+    """
+    unicode_text = "Tsitsip\u00e1s, S. \U0001f3be \u2028 \x85"
+    real_payload = {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": unicode_text},
+    }
+    real = f"event: content_block_delta\ndata: {json.dumps(real_payload, ensure_ascii=False)}\n\n"
+    forged_payload = {"type": METERING_EVENT, "served_by": "\u00e9\U0001f3be"}
+    forged = f"event: {METERING_EVENT}\ndata: {json.dumps(forged_payload, ensure_ascii=False)}\n\n"
+    start = _sse("message_start", {"type": "message_start"})
+    stream = _aiter([start, forged, real])
     out = [
         c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
     ]
-    # Forged dropped, real unicode preserved exactly
-    assert len(out) == 2
-    assert out[0] == _sse("message_start", {"type": "message_start"})
-    assert out[1] == real
-    assert _find_drop(captured_loguru, METERING_EVENT) is not None
-    # Verify byte-for-byte by encoding
-    assert "".join(out).encode("utf-8") == (
-        _sse("message_start", {"type": "message_start"}) + real
-    ).encode("utf-8")
+    assert unicode_text in real
+    assert out == [start, real]
+    assert "".join(out).encode("utf-8") == (start + real).encode("utf-8")
+    drop = _find_drop(captured_loguru, METERING_EVENT)
+    assert drop is not None
+    assert len(forged.encode()) != len(forged)
+    assert f"bytes={len(forged.encode())}" in drop["message"]
 
 
 @pytest.mark.asyncio

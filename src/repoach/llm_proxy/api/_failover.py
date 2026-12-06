@@ -740,7 +740,7 @@ def _keep_block(block: str, *, dispatch_id: str, candidate: str) -> bool:
         dispatch_id,
         candidate,
         verdict.reason,
-        len(block),
+        len(block.encode()),
     )
     return False
 
