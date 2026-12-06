@@ -15,7 +15,15 @@ from pathlib import Path
 import pytest
 
 from repoach.core import config
-from repoach.forge import ForgeError, ForgeUnavailableError, MergeMethod, select_forge
+from repoach.forge import (
+    ARCHIVE_MARKER,
+    MERGE_ATTEMPTS_MARKER,
+    ForgeError,
+    ForgeUnavailableError,
+    MergeMethod,
+    marker_author,
+    select_forge,
+)
 from repoach.forge.github import GitHubForge
 from repoach.forge.gitlab import GitLabForge
 from repoach.forge.select import infer_forge_from_url, merge_preferences
@@ -27,6 +35,7 @@ def _fresh_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv("REPOACH_FORGE", raising=False)
     monkeypatch.delenv("REPOACH_REVIEW_BOT_LOGIN", raising=False)
     monkeypatch.delenv("REVIEW_BOT_LOGIN", raising=False)
+    monkeypatch.delenv("REPOACH_MERGE_ACTOR", raising=False)
     config._settings = None
     yield
     config._settings = None
@@ -157,6 +166,59 @@ def test_explicit_env_bot_login_applies_to_gitlab(
     config._settings = None
     root = _repo(tmp_path, "git@gitlab.com:o/r.git")
     assert select_forge(cwd=root).bot_username == "token-user"
+
+
+def test_factory_injects_the_merge_actor_into_the_github_forge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SP-FORGE-MARKER-TRUST D2: ``REPOACH_MERGE_ACTOR`` is resolved here, injected there."""
+    _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
+    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "repoach-merge[bot]")
+    config._settings = None
+    root = _repo(tmp_path, "https://github.com/o/r.git")
+
+    forge = select_forge(cwd=root)
+
+    assert isinstance(forge, GitHubForge)
+    assert forge.bot_username == "github-actions[bot]"
+    assert forge._is_marker_author({"user": {"login": "repoach-merge[bot]"}}, MERGE_ATTEMPTS_MARKER)
+    assert not forge._is_marker_author({"user": {"login": "repoach-merge[bot]"}}, ARCHIVE_MARKER)
+    assert not forge._is_marker_author({"user": {"login": "stranger"}}, MERGE_ATTEMPTS_MARKER)
+
+
+def test_merge_username_override_wins_over_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``merge_username`` argument outranks ``REPOACH_MERGE_ACTOR``, like ``bot_username``."""
+    _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
+    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "env-merge[bot]")
+    config._settings = None
+    root = _repo(tmp_path, "https://github.com/o/r.git")
+
+    forge = select_forge(cwd=root, merge_username="flag-merge[bot]")
+
+    assert forge._is_marker_author({"user": {"login": "flag-merge[bot]"}}, MERGE_ATTEMPTS_MARKER)
+    assert not forge._is_marker_author({"user": {"login": "env-merge[bot]"}}, MERGE_ATTEMPTS_MARKER)
+
+
+def test_factory_injects_the_merge_actor_into_the_gitlab_forge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The GitLab adapter receives the same injected merge identity (parity with GitHub)."""
+    _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
+    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "repoach-merge[bot]")
+    config._settings = None
+    root = _repo(tmp_path, "git@gitlab.com:o/r.git")
+
+    forge = select_forge(cwd=root)
+
+    assert isinstance(forge, GitLabForge)
+    assert marker_author(
+        forge.bot_username, "repoach-merge[bot]", MERGE_ATTEMPTS_MARKER, forge._role_logins
+    )
+    assert not marker_author(
+        forge.bot_username, "repoach-merge[bot]", ARCHIVE_MARKER, forge._role_logins
+    )
 
 
 @pytest.mark.parametrize(
