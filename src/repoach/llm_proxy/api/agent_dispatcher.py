@@ -25,9 +25,9 @@ from fastapi import HTTPException
 from loguru import logger
 
 from ...llm.capability import CAPABILITY_TO_ALIAS
+from ..metering import METERING_EVENT
 from ..routing.breaker import SUBSCRIPTION_EXHAUSTED
 from .models.agent_v1 import (
-    METERING_EVENT,
     AgentError,
     AgentRequest,
     AgentResponse,
