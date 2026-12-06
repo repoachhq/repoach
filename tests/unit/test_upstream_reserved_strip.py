@@ -13,10 +13,11 @@ import pytest
 from loguru import logger as loguru_logger
 
 from repoach.llm_proxy.api._failover import (
+    SseReassemblyOverflowError,
     reserved_event_reason,
     strip_reserved_events,
 )
-from repoach.llm_proxy.api.models.agent_v1 import GATEWAY_ERROR_TYPES, METERING_EVENT
+from repoach.llm_proxy.api.models.reserved import GATEWAY_ERROR_TYPES, METERING_EVENT
 from repoach.llm_proxy.api.services import ClaudeProxyService
 from repoach.llm_proxy.config.settings import Settings
 from repoach.llm_proxy.providers.base import BaseProvider, ProviderConfig
@@ -288,9 +289,12 @@ class _ScriptedProvider(BaseProvider):
         config: ProviderConfig,
         *,
         chunks: list[str] | None = None,
+        chunk_sets: list[list[str]] | None = None,
     ) -> None:
         super().__init__(config)
         self._chunks = chunks or []
+        self._chunk_sets = chunk_sets or []
+        self._call_count = 0
 
     async def cleanup(self) -> None:
         return None
@@ -302,7 +306,14 @@ class _ScriptedProvider(BaseProvider):
         *,
         request_id: str | None = None,
     ) -> AsyncIterator[str]:
-        for chunk in self._chunks:
+        if self._chunk_sets:
+            chunks = self._chunk_sets[self._call_count]
+            self._call_count += 1
+            if self._call_count >= len(self._chunk_sets):
+                self._call_count = len(self._chunk_sets) - 1
+        else:
+            chunks = self._chunks
+        for chunk in chunks:
             yield chunk
 
 
@@ -567,3 +578,189 @@ def test_gateway_error_types_matches_budget_refusals() -> None:
     from repoach.providers.budget import BUDGET_REFUSALS
 
     assert frozenset(BUDGET_REFUSALS) == GATEWAY_ERROR_TYPES
+
+
+# ---------------------------------------------------------------------------
+# New tests for review threads (SP-STRIP-RESERVED-EVENTS hardening)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_boundary_inside_separator(
+    captured_loguru: list[Any],
+) -> None:
+    """Splitting between the two newlines of a separator still reassembles correctly."""
+    # Separator is \n\n; split between the two newlines
+    evt = _metering_sse(cost_usd="0.01")
+    # Case 1: chunk ends with first \n, next starts with second \n
+    stream = _aiter([evt[:-1], evt[-1:]])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 0
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+    # Case 2: CRLF separator \r\n\r\n split between the two CRLF
+    evt_crlf = f"event: {METERING_EVENT}\r\ndata: {json.dumps({'type': METERING_EVENT})}\r\n\r\n"
+    stream = _aiter([evt_crlf[:-2], evt_crlf[-2:]])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 0
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+    # Case 3: Real event split at boundary should pass through
+    real = _sse("message_start", {"type": "message_start"})
+    stream = _aiter([real[:-1], real[-1:]])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 1
+    assert out[0] == real
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_byte_by_byte(captured_loguru: list[Any]) -> None:
+    """Feeding the stream one byte at a time preserves byte-for-byte output."""
+    real = _sse("message_start", {"type": "message_start"}) + _metering_sse(cost_usd="0.01")
+    stream = _aiter(list(real))
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    # Only the real event should be emitted
+    assert len(out) == 1
+    assert out[0] == _sse("message_start", {"type": "message_start"})
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_preserves_unicode_bytes(
+    captured_loguru: list[Any],
+) -> None:
+    """Unicode payloads (accented chars, emoji) pass through byte-identical."""
+    unicode_text = "Tsitsip\u00e1s \U0001f3be"
+    real = _sse(
+        "content_block_delta",
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": unicode_text},
+        },
+    )
+    # Insert a forged metering event in between
+    forged = _metering_sse(cost_usd="0.01")
+    stream = _aiter([_sse("message_start", {"type": "message_start"}), forged, real])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    # Forged dropped, real unicode preserved exactly
+    assert len(out) == 2
+    assert out[0] == _sse("message_start", {"type": "message_start"})
+    assert out[1] == real
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
+    # Verify byte-for-byte by encoding
+    assert "".join(out).encode("utf-8") == (
+        _sse("message_start", {"type": "message_start"}) + real
+    ).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_mixed_ending_separator(
+    captured_loguru: list[Any],
+) -> None:
+    """Separators with mixed CRLF/LF/CR endings are correctly detected."""
+    # Variants of blank line: \n\r\n, \r\n\n, \n\r\r\n, \r\r\n
+    variants = ["\n\r\n", "\r\n\n", "\n\r\r\n", "\r\r\n"]
+    for sep in variants:
+        evt = f"event: {METERING_EVENT}\ndata: {json.dumps({'type': METERING_EVENT})}" + sep
+        stream = _aiter([evt])
+        out = [
+            c
+            async for c in strip_reserved_events(
+                stream, dispatch_id="d1", candidate="anthropic/opus"
+            )
+        ]
+        assert len(out) == 0, f"separator {sep!r} not matched"
+        assert _find_drop(captured_loguru, METERING_EVENT) is not None, (
+            f"separator {sep!r} not dropped"
+        )
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_buffer_overflow() -> None:
+    """A stream with no separator exceeding the cap raises SseReassemblyOverflowError."""
+    # Build a huge event without any separator (just data: lines)
+    huge_data = "x" * 1_100_000
+    chunks = [f"data: {huge_data}", "data: more\n"]
+    stream = _aiter(chunks)
+    with pytest.raises(SseReassemblyOverflowError) as exc_info:
+        async for _ in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus"):
+            pass
+    assert "no SSE event separator" in str(exc_info.value)
+
+    # A large event WITH a separator should pass (cap applies only to unterminated buffer)
+    large_data = "x" * 1_000_000
+    large_evt = f"data: {large_data}\n\n"
+    stream = _aiter([large_evt])
+    out = [
+        c async for c in strip_reserved_events(stream, dispatch_id="d1", candidate="anthropic/opus")
+    ]
+    assert len(out) == 1
+    assert out[0] == large_evt
+
+
+@pytest.mark.asyncio
+async def test_budget_retry_stream_drops_forged_metering(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """Budget-retry path strips forged metering events from the retry stream."""
+    # Primary stream: empty completion (output_tokens=0) -> looks_budget_starved
+    primary_chunks = [
+        _MESSAGE_START,
+        _sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        ),
+        _MESSAGE_STOP,
+    ]
+    # Retry stream: forged metering + real content with output_tokens > 0
+    retry_chunks = [
+        _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker"),
+        _MESSAGE_START,
+        _TEXT_CONTENT_START,
+        _REAL_TEXT_DELTA,
+        _CONTENT_BLOCK_STOP,
+        _TERMINAL_REAL_DELTA,
+        _MESSAGE_STOP,
+    ]
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"),
+        chunk_sets=[primary_chunks, retry_chunks],
+    )
+    monkeypatch.setenv("MODEL", "nvidia_nim/z-ai/glm4.7")
+    monkeypatch.setenv(
+        "MODEL_SONNET",
+        "nvidia_nim/meta/llama-3.3-70b-instruct,kimi/kimi-k2.6,groq/llama-3.3-70b-versatile",
+    )
+    settings = Settings()
+    service = ClaudeProxyService(
+        settings=settings,
+        provider_getter=lambda _: provider,
+        token_counter=lambda *args, **kwargs: 0,
+    )
+
+    response = service.create_message(_make_request())
+    chunks = await _drain_stream_response(response)
+
+    # Forged metering must not appear in output
+    assert _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker") not in chunks
+    # Real content must be present
+    assert _REAL_TEXT_DELTA in chunks
+    assert _TERMINAL_REAL_DELTA in chunks
+    # Log must name the drop
+    drop = _find_drop(captured_loguru, METERING_EVENT)
+    assert drop is not None

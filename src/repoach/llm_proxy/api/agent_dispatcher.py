@@ -27,8 +27,6 @@ from loguru import logger
 from ...llm.capability import CAPABILITY_TO_ALIAS
 from ..routing.breaker import SUBSCRIPTION_EXHAUSTED
 from .models.agent_v1 import (
-    GATEWAY_ERROR_TYPES,
-    METERING_EVENT,
     AgentError,
     AgentRequest,
     AgentResponse,
@@ -58,6 +56,7 @@ from .models.anthropic import (
 from .models.anthropic import (
     Tool as AnthropicTool,
 )
+from .models.reserved import GATEWAY_ERROR_TYPES, METERING_EVENT
 from .services import ClaudeProxyService
 
 _CAPABILITY_TO_ANTHROPIC_MODEL: dict[str, str] = {

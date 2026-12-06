@@ -166,22 +166,6 @@ class AgentError(BaseModel):
     trace_summary: str | None = None
 
 
-METERING_EVENT = "repoach_metering"
-"""The SSE event the gateway's budget guard adds to a stream; :class:`Metering` is its payload."""
-
-
-def _is_gateway_error_type(code: str) -> bool:
-    return code in GATEWAY_ERROR_TYPES
-
-
-GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(
-    {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}
-)
-"""Reserved ``error`` types the gateway itself emits on a stream (a metered hop
-refused under ``on_exhausted = refuse``). An upstream carrying them is forged:
-the walk drops the event instead of relaying it (SP-STRIP-RESERVED-EVENTS)."""
-
-
 class Metering(BaseModel):
     """What the budget guard said about one turn (SP-ANTHROPIC-BUDGET-GUARD G3, G5).
 
