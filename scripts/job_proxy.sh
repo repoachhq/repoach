@@ -29,11 +29,18 @@
 # as KEY=VALUE lines on stdout, and exits 0, 1 (timeout or spawned proxy
 # dead) or 3 (foreign proxy).
 #
+# JOB_PROXY_PROVIDER_ENV (optional): path to a KEY=VALUE file holding the
+# provider API keys.  When set, ``start`` loads its entries into the spawned
+# proxy's environment ONLY, so those keys reach the proxy child and no
+# other process of the step.  The file is parsed line by line (never
+# sourced), so it is data, not code.  When unset, the proxy inherits the
+# caller's environment unchanged.
+#
 # The script uses bash, coreutils, awk, curl and the Python standard
 # library only; it imports nothing from repoach.
 #
 # Tunables (env): JOB_PROXY_HOST (127.0.0.1), JOB_PROXY_DIR (logs),
-# JOB_PROXY_TIMEOUT_S (20), PYTHON (python).
+# JOB_PROXY_TIMEOUT_S (20), PYTHON (python), JOB_PROXY_PROVIDER_ENV (unset).
 set -euo pipefail
 
 host="${JOB_PROXY_HOST:-127.0.0.1}"
@@ -120,7 +127,12 @@ prove() {
 
 start() {
     mkdir -p "$dir"
-    local port instance base_url pid rc message deadline rand
+    local port instance base_url pid rc message deadline rand provider_env
+    provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
+    if [ -n "$provider_env" ] && [ ! -r "$provider_env" ]; then
+        err "JOB_PROXY_PROVIDER_ENV is set but not readable: $provider_env"
+        return 1
+    fi
     port="$("$py" -c 'import socket, sys
 s = socket.socket()
 s.bind((sys.argv[1], 0))
@@ -129,10 +141,24 @@ s.close()' "$host")"
     rand="$("$py" -c 'import secrets; print(secrets.token_hex(8))')"
     instance="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}-$$-${rand}"
     base_url="http://${host}:${port}"
+    proxy_module="repoach.llm_proxy"
 
-    REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-        REPOACH_PROXY_INSTANCE="$instance" \
-        nohup "$py" -m repoach.llm_proxy > "$log" 2>&1 &
+    if [ -n "$provider_env" ]; then
+        (
+            trap '' HUP
+            while IFS= read -r line || [ -n "$line" ]; do
+                case "$line" in ''|'#'*) continue ;; esac
+                export "${line?}"
+            done < "$provider_env"
+            export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                REPOACH_PROXY_INSTANCE="$instance"
+            exec "$py" -m "$proxy_module"
+        ) > "$log" 2>&1 &
+    else
+        REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+            REPOACH_PROXY_INSTANCE="$instance" \
+            nohup "$py" -m "$proxy_module" > "$log" 2>&1 &
+    fi
     pid=$!
     echo "$pid" > "$pidfile"
 

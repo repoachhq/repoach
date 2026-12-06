@@ -288,11 +288,18 @@ jobs:
           # as KEY=VALUE lines on stdout, and exits 0, 1 (timeout or spawned proxy
           # dead) or 3 (foreign proxy).
           #
+          # JOB_PROXY_PROVIDER_ENV (optional): path to a KEY=VALUE file holding the
+          # provider API keys.  When set, ``start`` loads its entries into the spawned
+          # proxy's environment ONLY, so those keys reach the proxy child and no
+          # other process of the step.  The file is parsed line by line (never
+          # sourced), so it is data, not code.  When unset, the proxy inherits the
+          # caller's environment unchanged.
+          #
           # The script uses bash, coreutils, awk, curl and the Python standard
           # library only; it imports nothing from repoach.
           #
           # Tunables (env): JOB_PROXY_HOST (127.0.0.1), JOB_PROXY_DIR (logs),
-          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python).
+          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python), JOB_PROXY_PROVIDER_ENV (unset).
           set -euo pipefail
 
           host="${JOB_PROXY_HOST:-127.0.0.1}"
@@ -379,7 +386,12 @@ jobs:
 
           start() {
               mkdir -p "$dir"
-              local port instance base_url pid rc message deadline rand
+              local port instance base_url pid rc message deadline rand provider_env
+              provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
+              if [ -n "$provider_env" ] && [ ! -r "$provider_env" ]; then
+                  err "JOB_PROXY_PROVIDER_ENV is set but not readable: $provider_env"
+                  return 1
+              fi
               port="$("$py" -c 'import socket, sys
           s = socket.socket()
           s.bind((sys.argv[1], 0))
@@ -388,10 +400,24 @@ jobs:
               rand="$("$py" -c 'import secrets; print(secrets.token_hex(8))')"
               instance="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}-$$-${rand}"
               base_url="http://${host}:${port}"
+              proxy_module="repoach.llm_proxy"
 
-              REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                  REPOACH_PROXY_INSTANCE="$instance" \
-                  nohup "$py" -m repoach.llm_proxy > "$log" 2>&1 &
+              if [ -n "$provider_env" ]; then
+                  (
+                      trap '' HUP
+                      while IFS= read -r line || [ -n "$line" ]; do
+                          case "$line" in ''|'#'*) continue ;; esac
+                          export "${line?}"
+                      done < "$provider_env"
+                      export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                          REPOACH_PROXY_INSTANCE="$instance"
+                      exec "$py" -m "$proxy_module"
+                  ) > "$log" 2>&1 &
+              else
+                  REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                      REPOACH_PROXY_INSTANCE="$instance" \
+                      nohup "$py" -m "$proxy_module" > "$log" 2>&1 &
+              fi
               pid=$!
               echo "$pid" > "$pidfile"
 
@@ -482,24 +508,13 @@ jobs:
         # is now proxy-only.  Boot the proxy in the background and
         # block until /health responds, then run the review CLI
         # against it.  All provider API keys (NIM, OpenRouter,
-        # DeepSeek, Kimi, Groq, Cerebras, Anthropic) are consumed by the proxy
-        # — agent_loop never touches them directly.
+        # DeepSeek, Kimi, Groq, Cerebras, Anthropic) are consumed by
+        # the proxy child only — the run block hands them over through
+        # a 0600 env file (JOB_PROXY_PROVIDER_ENV), never through a
+        # step env (SP-CI-PROVIDER-KEYS-PROXY-ONLY).
         env:
-          # Provider credentials — consumed by the proxy.
-          REPOACH_NVIDIA_NIM_API_KEY: ${{ secrets.NVIDIA_NIM_API_KEY }}
-          REPOACH_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          REPOACH_DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          REPOACH_KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
-          REPOACH_GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          REPOACH_CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-          REPOACH_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Capability chains.  These are not secret — they reference
-          # public model names — so we can declare them inline.
-          # Match the production .env used on the developer box.
-          # SP-LLM-SINGLE-SOURCE-OF-TRUTH (2026-05-05): chains live in
-          # the version-controlled ``chains.env`` at the repo root.
-          # The startup step below sources it so the same definition
-          # flows into both local and CI.
+          # No provider API keys here — they reach only the proxy child
+          # via JOB_PROXY_PROVIDER_ENV (see the run block).
           # Proxy auth — random per-run token shared between the
           # sidecar and the agent process.
           REPOACH_ANTHROPIC_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -527,10 +542,36 @@ jobs:
           mkdir -p logs
           # Source the canonical chain definitions — same file local
           # devs use; no inlined duplicates.
+          # Provider credentials go ONLY to the proxy child: write them
+          # to a 0600 file under $RUNNER_TEMP and let the helper inject
+          # them into the spawned proxy's env (JOB_PROXY_PROVIDER_ENV).
+          # No step env carries them, so the agent CLI steps that handle
+          # PR content can never inherit them.
+          keys="$RUNNER_TEMP/job_proxy_provider.env"
+          umask 077
+          {
+            printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
+          } > "$keys"
+          # Source the canonical chain definitions — same file local
+          # devs use; no inlined duplicates.
           set -a
           source chains.env
           set +a
-          bash "$RUNNER_TEMP/job_proxy.sh" start
+          set +e
+          JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
+          rc=$?
+          set -e
+          rm -f "$keys"
+          if [ "$rc" -ne 0 ]; then
+            echo "job proxy start failed with exit $rc" >&2
+            exit "$rc"
+          fi
           echo "proxy_ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Run review-bot team
@@ -873,11 +914,18 @@ jobs:
           # as KEY=VALUE lines on stdout, and exits 0, 1 (timeout or spawned proxy
           # dead) or 3 (foreign proxy).
           #
+          # JOB_PROXY_PROVIDER_ENV (optional): path to a KEY=VALUE file holding the
+          # provider API keys.  When set, ``start`` loads its entries into the spawned
+          # proxy's environment ONLY, so those keys reach the proxy child and no
+          # other process of the step.  The file is parsed line by line (never
+          # sourced), so it is data, not code.  When unset, the proxy inherits the
+          # caller's environment unchanged.
+          #
           # The script uses bash, coreutils, awk, curl and the Python standard
           # library only; it imports nothing from repoach.
           #
           # Tunables (env): JOB_PROXY_HOST (127.0.0.1), JOB_PROXY_DIR (logs),
-          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python).
+          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python), JOB_PROXY_PROVIDER_ENV (unset).
           set -euo pipefail
 
           host="${JOB_PROXY_HOST:-127.0.0.1}"
@@ -964,7 +1012,12 @@ jobs:
 
           start() {
               mkdir -p "$dir"
-              local port instance base_url pid rc message deadline rand
+              local port instance base_url pid rc message deadline rand provider_env
+              provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
+              if [ -n "$provider_env" ] && [ ! -r "$provider_env" ]; then
+                  err "JOB_PROXY_PROVIDER_ENV is set but not readable: $provider_env"
+                  return 1
+              fi
               port="$("$py" -c 'import socket, sys
           s = socket.socket()
           s.bind((sys.argv[1], 0))
@@ -973,10 +1026,24 @@ jobs:
               rand="$("$py" -c 'import secrets; print(secrets.token_hex(8))')"
               instance="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}-$$-${rand}"
               base_url="http://${host}:${port}"
+              proxy_module="repoach.llm_proxy"
 
-              REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                  REPOACH_PROXY_INSTANCE="$instance" \
-                  nohup "$py" -m repoach.llm_proxy > "$log" 2>&1 &
+              if [ -n "$provider_env" ]; then
+                  (
+                      trap '' HUP
+                      while IFS= read -r line || [ -n "$line" ]; do
+                          case "$line" in ''|'#'*) continue ;; esac
+                          export "${line?}"
+                      done < "$provider_env"
+                      export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                          REPOACH_PROXY_INSTANCE="$instance"
+                      exec "$py" -m "$proxy_module"
+                  ) > "$log" 2>&1 &
+              else
+                  REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                      REPOACH_PROXY_INSTANCE="$instance" \
+                      nohup "$py" -m "$proxy_module" > "$log" 2>&1 &
+              fi
               pid=$!
               echo "$pid" > "$pidfile"
 
@@ -1066,13 +1133,6 @@ jobs:
         # sidecar pattern as the review job — Coder is a proxy-only
         # client now.
         env:
-          REPOACH_NVIDIA_NIM_API_KEY: ${{ secrets.NVIDIA_NIM_API_KEY }}
-          REPOACH_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          REPOACH_DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          REPOACH_KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
-          REPOACH_GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          REPOACH_CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-          REPOACH_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           # SP-LLM-SINGLE-SOURCE-OF-TRUTH (2026-05-05): chains live in
           # the version-controlled ``chains.env`` at the repo root.
           # The startup step below sources it so the same definition
@@ -1087,10 +1147,36 @@ jobs:
         run: |
           set -e
           mkdir -p logs
+          # Provider credentials go ONLY to the proxy child: write them
+          # to a 0600 file under $RUNNER_TEMP and let the helper inject
+          # them into the spawned proxy's env (JOB_PROXY_PROVIDER_ENV).
+          # No step env carries them, so the agent CLI steps that handle
+          # PR content can never inherit them.
+          keys="$RUNNER_TEMP/job_proxy_provider.env"
+          umask 077
+          {
+            printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
+            printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
+          } > "$keys"
+          # Source the canonical chain definitions — same file local
+          # devs use; no inlined duplicates.
           set -a
           source chains.env
           set +a
-          bash "$RUNNER_TEMP/job_proxy.sh" start
+          set +e
+          JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
+          rc=$?
+          set -e
+          rm -f "$keys"
+          if [ "$rc" -ne 0 ]; then
+            echo "job proxy start failed with exit $rc" >&2
+            exit "$rc"
+          fi
 
       - name: Run Coder auto-fix
         id: coder
