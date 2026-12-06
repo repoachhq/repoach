@@ -1,11 +1,11 @@
 ---
 id: SP-STRIP-RESERVED-EVENTS
 title: Reserved gateway event types are stripped from upstream streams at the walk boundary
-version: 0.1
+version: 0.2
 status: draft
 author: agent
 created: 2026-12-06
-updated: 2026-12-06
+updated: 2026-12-07
 
 owns:
   code: [tests/unit/test_upstream_reserved_strip.py]
@@ -50,13 +50,13 @@ An upstream provider can forge `repoach_metering` SSE events and `error` events 
 
 ## Assumptions
 
-- A1: the raw upstream stream uses `\n\n` or `\r\n\r\n` as the event separator (both produced by `SSEBuilder` and the native Anthropic transport).
+- A1: an event ends at a blank line, i.e. two or more consecutive SSE line terminators in any mix of CRLF, LF and CR (`_RESERVED_EVENT_SEPARATOR`, `(?>(?:\r\n|\r|\n)){2,}`; a CRLF counts as one terminator). `SSEBuilder` and the native Anthropic transport produce `\n\n`; `\r\n\r\n` and mixed forms such as `\n\r\n` are legal SSE and are matched too.
 - A2: the filter runs on every upstream `stream_response` call — both the primary attempt and the budget retry.
 - A3: the classifier works on a complete SSE block (event name + all data lines). Chunks may split a block; the filter buffers until a separator is found.
 
 ## Interface
 
-New private helpers in `src/repoach/llm_proxy/api/_failover.py`:
+New helpers in `src/repoach/llm_proxy/api/_failover.py`, imported by `services.py` and the tests (see Amendments v0.2 for the fail-closed rule, the stream close and the first-byte deadline contract):
 
 ```python
 def reserved_event_reason(block: str) -> str | None:
@@ -98,8 +98,9 @@ async def strip_reserved_events(
     """
 ```
 
-`src/repoach/llm_proxy/api/models/reserved.py` (a dependency-free leaf both the
-transport helpers and the agent schema import) holds the reserved `error` types.
+`src/repoach/llm_proxy/api/models/reserved.py` (a dependency-free leaf that the
+transport helpers `_failover.py` and the agent dispatcher `agent_dispatcher.py`
+import at top level) holds the reserved `error` types.
 The metering event name is not redefined there: `METERING_EVENT` keeps its single
 home in `src/repoach/llm_proxy/metering.py` (SP-METERING-EVENT-HOME), from which
 `_failover.py`, `agent_dispatcher.py` and `budget_gate.py` import it at top level:
@@ -128,6 +129,7 @@ BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-AGENT-THINKING-CONTROL (modifies `agent_dispatcher.py`).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-ANTHROPIC-BUDGET-GUARD (metering event vocabulary, budget refusal types).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-METERING-EVENT-HOME (imports `METERING_EVENT` from `llm_proxy/metering.py`).
+- Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-PROVIDER-INIT-DEDUP (owns `providers/anthropic_messages.py`, the raw-relay transport whose pass-through lets a forged event reach the walk).
 - New test file `tests/unit/test_upstream_reserved_strip.py` owned by this spec.
 
 ## Diagram
@@ -152,7 +154,51 @@ flowchart TD
 - [ ] AC5: events split across chunk boundaries are correctly reassembled and classified. Selector: `tests/unit/test_upstream_reserved_strip.py::test_chunk_boundary_reassembly`
 - [ ] AC6: `/v1/agent` dispatch with a provider stream carrying forged `repoach_metering` + forged `error budget_exhausted` + real content returns a normal `AgentResponse` with `stop_reason="end_turn"`, `error=None`, `metering=None`, and the real content. Selector: `tests/unit/test_upstream_reserved_strip.py::test_agent_dispatcher_sees_clean_stream`
 - [ ] AC7: existing unit tests in `test_proxy_chain_failover.py`, `test_budget_gate_dispatch.py`, `test_capability_gateway_dispatcher.py` pass unchanged.
+- [ ] AC8: a block the classifier cannot decode into one JSON object fails closed: it is dropped when a single `data:` line decodes on its own to a reserved event, or when the block text carries a reserved marker; otherwise it passes. Bad JSON with `event: error`, an array payload, a non-object `error` and a non-string `error.type` pass. Selector: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_malformed_payloads`
+- [ ] AC9: an upstream that never sends a separator, over several small chunks, overflows the reassembly cap and the walk fails over to the next candidate, which serves the response. Selector: `tests/unit/test_upstream_reserved_strip.py::test_walk_fails_over_on_sse_reassembly_overflow`
+- [ ] AC10: closing the filter, or its overflow raise, closes the upstream stream. Selector: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_closes_upstream_stream`
 
 ## Open Questions
 
 - (none — issue #346 scope is clear)
+
+## Amendments (v0.2, 2026-12-07: review round 3 on PR #385)
+
+- **Fail closed on undecodable blocks.** v0.1 joined the `data:` lines with
+  `\n` and treated a block whose JSON did not decode as non-reserved. A
+  forged block `data: {"type":"message_start"}\ndata: {"type":"repoach_metering"}`
+  does not decode as one value, so it was relayed, while a consumer that
+  reads each `data:` line on its own would accept the forged event. Now:
+  1. `event: repoach_metering` is reserved whatever the data says.
+  2. The joined payload is classified as before when it decodes to an object.
+  3. Each `data:` line is also decoded on its own; any line that decodes to
+     a reserved event makes the block reserved.
+  4. When the joined payload does not decode to an object and the block
+     text contains a reserved marker (`repoach_metering` or one of
+     `GATEWAY_ERROR_TYPES`), the block is reserved under that marker.
+  A dropped block is logged by the G4 warning. Every block whose payload
+  does not decode to an object also logs, at debug level,
+  `UPSTREAM_SSE_MALFORMED_DATA dispatch_id=... candidate=... error=...`, so a
+  malformed forged event leaves an audit trace. `event: error` with bad JSON
+  and no reserved marker still passes: it carries no reserved type.
+- **Separator scan is incremental.** A buffer with no separator holds at most
+  one trailing terminator (two characters), so after a chunk arrives the
+  search resumes three characters before the old end of the buffer instead of
+  at index 0. Tiny separator-free chunks up to the 1 MiB cap cost linear, not
+  quadratic, scanning.
+- **The filter closes the upstream stream.** `strip_reserved_events` awaits
+  `aclose()` on the upstream stream in a `finally`, so closing the filter
+  (as `peek_for_content` does on a terminal error), its overflow raise, or a
+  cancel releases the provider generator at once instead of at GC.
+- **The `bytes=` field of G4 counts UTF-8 bytes** (`len(evt.encode())`), not
+  characters.
+- **First-byte deadline contract.** The filter sits before
+  `peek_for_content`, so `first_byte_deadline_s` measures the arrival of the
+  first complete, kept SSE event, not the first raw upstream chunk. This is
+  intended: the deadline exists to fail an upstream that produces no usable
+  output; an upstream that trickles bytes without completing an event, or
+  leads with a forged event, is exactly that. Legitimate transports emit
+  whole events per chunk, so their timing is unchanged. Measuring the raw
+  stream instead was rejected: moving the deadline out of `peek_for_content`
+  changes its `stream_done` result on an empty stream (and so the
+  budget-starved retry), which is outside this spec.

@@ -12,8 +12,8 @@ routing packages (SP-METERING-EVENT-HOME). This module holds the reserved
 ``error`` types.
 
 This module is a dependency-free leaf on purpose: both the transport
-helpers (:mod:`repoach.llm_proxy.api._failover`) and the agent schema
-(:mod:`repoach.llm_proxy.api.models.agent_v1`) import it at top level
+helpers (:mod:`repoach.llm_proxy.api._failover`) and the agent dispatcher
+(:mod:`repoach.llm_proxy.api.agent_dispatcher`) import it at top level
 without a cycle.
 """
 
