@@ -1,3 +1,4 @@
+---
 id: SP-WALK-ACCUMULATOR
 title: Per-walk accumulator owns the metering events and the first refusal of one chain walk
 version: 0.1
