@@ -88,6 +88,18 @@ def test_ci_smoke_uses_the_helper_and_no_fixed_port() -> None:
     assert not _PORT_LITERAL.search(text)
 
 
+_PROVIDER_KEY_SECRETS = (
+    "NVIDIA_NIM_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "KIMI_API_KEY",
+    "GROQ_API_KEY",
+    "CEREBRAS_API_KEY",
+    "ANTHROPIC_API_KEY",
+)
+_PROVIDER_ENV_KEYS = tuple(f"REPOACH_{name}" for name in _PROVIDER_KEY_SECRETS)
+
+
 def test_helper_exports_port_instance_and_url_and_imports_no_repoach_module() -> None:
     text = HELPER.read_text(encoding="utf-8")
     assert '>> "$GITHUB_ENV"' in text
@@ -95,3 +107,33 @@ def test_helper_exports_port_instance_and_url_and_imports_no_repoach_module() ->
         assert key in text
     assert re.findall(r"repoach\.[a-z_.]+", text) == ["repoach.llm_proxy"]
     assert "/proc/net/tcp" in text and '/proc/"$pid"/fd' in text
+
+
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_sidecar_steps_scope_provider_keys_to_the_proxy_child(job: str) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC1: the seven provider keys are
+    written to a 0600 file and injected into the proxy child only —
+    no step env carries them, and no other step references the secrets."""
+    steps = _steps(_AUTO_REVIEW, job)
+    start = _named(steps, "Start LLM proxy sidecar")
+    for step in steps:
+        if step.get("name") == _MATERIALIZE:
+            continue
+        env = step.get("env") or {}
+        text = _step_text(step)
+        for key in _PROVIDER_ENV_KEYS:
+            assert key not in env, f"{job}/{step.get('name')}: {key} in step env"
+        if step is not steps[start]:
+            for secret in _PROVIDER_KEY_SECRETS:
+                assert f"secrets.{secret}" not in text, (
+                    f"{job}/{step.get('name')}: references secrets.{secret}"
+                )
+    run = steps[start]["run"]
+    assert "umask 077" in run
+    assert 'keys="$RUNNER_TEMP/job_proxy_provider.env"' in run
+    assert 'rm -f "$keys"' in run
+    assert "JOB_PROXY_PROVIDER_ENV=" in run and 'bash "$RUNNER_TEMP/job_proxy.sh" start' in run
+    for name in _PROVIDER_KEY_SECRETS:
+        assert f"secrets.{name}" in run
+    env = steps[start].get("env", {})
+    assert not any(key in env for key in _PROVIDER_ENV_KEYS)
