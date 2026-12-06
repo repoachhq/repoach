@@ -1,11 +1,11 @@
 ---
 id: SP-SUBSCRIPTION-LIMIT-IS-NAMED
 title: A Claude Code usage limit is classified as subscription_exhausted, scoped to the provider, held until the window resets, and named in the review
-version: 0.4
+version: 0.5
 status: approved
 author: agent
 created: 2026-11-15
-updated: 2026-12-02
+updated: 2026-12-06
 
 owns:
   code: [src/repoach/llm_proxy/providers/claude_code/usage_limit.py, tests/unit/test_claude_code_usage_limit.py, tests/fixtures/claude_code/usage_limit.json]
@@ -366,6 +366,15 @@ structure win. What changes in this spec's reading:
 - `/health` carries both `budget` and `holds`; `chain-status` prints
   `proxy: reachable`, then the `budget:` line, then one hold line per
   held provider, then the breaker lines without the held refs.
+
+## Amendments (v0.5, 2026-12-06: SP-SUBSCRIPTION-HOLD-FOLLOWUPS)
+
+`hold_statuses` and `status_line` moved from `providers/claude_code/usage_limit.py`
+to `routing/breaker.py` (next to `wall_clock`). `routes.py` now imports
+them from the routing package. The edge `routes.py -> usage_limit.py` is
+gone; `routes.py` already depended on the routing package. `usage_limit.py`
+keeps only CLI answer parsing (`parse_usage_limit`, `UsageLimit`,
+`until_phrase`, `hold_sentence`, config access). No behavior change.
 
 ## Open Questions
 - None. Decided by the owner on 2026-11-15: Q1 (default hold when the CLI names no time) — 1800 s, capped at 18 000 s; Q2 (the fixture) — recorded, never invented. On 2026-11-17 the owner ruled that repoach serves everyone, so no test, fixture or oracle depends on the owner's account, machine or calendar: the fixture is taken from the CLI transcripts that already exist (D1 amendment), not from a capture at the next limit.
