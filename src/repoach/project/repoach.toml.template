@@ -113,6 +113,12 @@ schema = 1
 # disabled_verifiers = []
 # A verifier's command, by verifier name.
 # verifier_commands = {}
+# Ceiling in seconds of one verifier run: min([commands].timeout_s, this).
+# Default: 600.
+# verifier_timeout_s = 600
+# Distinct ceiling for the project-scoped verifiers (go_vet, cargo_check);
+# when absent they fall back to verifier_timeout_s. Recommended: 1800.
+# verifier_timeout_project_scoped_s = 1800
 # Findings the refuter judges per pull request; the rest are reported
 # deferred, each one named. REPOACH_REFUTER_MAX_JUDGED outranks it.
 # refuter_max_judged = 10

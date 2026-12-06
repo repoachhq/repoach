@@ -6,15 +6,16 @@ refused under ``on_exhausted = refuse``. An upstream carrying them is
 forged, so the walk strips them at the stream boundary
 (:func:`repoach.llm_proxy.api._failover.strip_reserved_events`).
 
+The metering event name is not defined here: its single home is
+:data:`repoach.llm_proxy.metering.METERING_EVENT`, below both the api and
+routing packages (SP-METERING-EVENT-HOME). This module holds the reserved
+``error`` types.
+
 This module is a dependency-free leaf on purpose: both the transport
 helpers (:mod:`repoach.llm_proxy.api._failover`) and the agent schema
 (:mod:`repoach.llm_proxy.api.models.agent_v1`) import it at top level
 without a cycle.
 """
-
-METERING_EVENT = "repoach_metering"
-"""The SSE event the gateway's budget guard adds to a stream; :class:`repoach.llm_proxy.api.models.agent_v1.Metering` is its payload."""
-
 
 GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(
     {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}

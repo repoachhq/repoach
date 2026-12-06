@@ -59,7 +59,8 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-from .models.reserved import GATEWAY_ERROR_TYPES, METERING_EVENT
+from ..metering import METERING_EVENT
+from .models.reserved import GATEWAY_ERROR_TYPES
 
 
 class FirstByteTimeoutError(Exception):

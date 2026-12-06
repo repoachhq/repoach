@@ -687,12 +687,20 @@ class GatesSection(_Section):
     ``refuter_context_ceiling`` is the most the context of one finding
     may grow to (:data:`REFUTER_CONTEXT_CEILING_DEFAULT`);
     ``REPOACH_REFUTER_CONTEXT_CEILING`` outranks it.
+    ``verifier_timeout_s`` caps one per-file verifier run in seconds and
+    ``verifier_timeout_project_scoped_s`` the project-scoped ones
+    (SP-PROJECT-SCOPED-TIMEOUT); both None (undeclared) let
+    :class:`repoach.gates.config.GatesConfig` apply its defaults, and an
+    absent ``verifier_timeout_project_scoped_s`` falls back to
+    ``verifier_timeout_s`` there.
     """
 
     docstring_exempt: list[str] | None = None
     advisory_verifiers: list[str] = Field(default_factory=list)
     disabled_verifiers: list[str] = Field(default_factory=list)
     verifier_commands: dict[str, str] = Field(default_factory=dict)
+    verifier_timeout_s: int | None = Field(default=None, gt=0)
+    verifier_timeout_project_scoped_s: int | None = Field(default=None, gt=0)
     refuter_max_judged: int = Field(default=DEFAULT_REFUTER_MAX_JUDGED, gt=0)
     refuter_context_tokens: int = Field(
         default=REFUTER_CONTEXT_TOKENS_FLOOR, ge=REFUTER_CONTEXT_TOKENS_FLOOR
@@ -702,17 +710,22 @@ class GatesSection(_Section):
     )
 
     @field_validator(
-        "refuter_max_judged", "refuter_context_tokens", "refuter_context_ceiling", mode="before"
+        "refuter_max_judged",
+        "refuter_context_tokens",
+        "refuter_context_ceiling",
+        "verifier_timeout_s",
+        "verifier_timeout_project_scoped_s",
+        mode="before",
     )
     @classmethod
     def _no_bool_cap(cls, value: object) -> object:
-        """Refuse ``true`` / ``false`` for a refuter size (an int, not a switch).
+        """Refuse ``true`` / ``false`` for a gates size (an int, not a switch).
 
         Raises:
             ValueError: The value is a boolean.
         """
         if isinstance(value, bool):
-            raise ValueError("gates refuter sizes must be positive integers, not booleans")
+            raise ValueError("gates sizes must be positive integers, not booleans")
         return value
 
 

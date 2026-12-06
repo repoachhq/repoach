@@ -17,9 +17,10 @@ from repoach.llm_proxy.api._failover import (
     reserved_event_reason,
     strip_reserved_events,
 )
-from repoach.llm_proxy.api.models.reserved import GATEWAY_ERROR_TYPES, METERING_EVENT
+from repoach.llm_proxy.api.models.reserved import GATEWAY_ERROR_TYPES
 from repoach.llm_proxy.api.services import ClaudeProxyService
 from repoach.llm_proxy.config.settings import Settings
+from repoach.llm_proxy.metering import METERING_EVENT
 from repoach.llm_proxy.providers.base import BaseProvider, ProviderConfig
 from repoach.llm_proxy.routing.budget_gate import metering_event
 
