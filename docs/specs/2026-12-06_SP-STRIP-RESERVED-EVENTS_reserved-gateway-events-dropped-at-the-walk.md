@@ -185,7 +185,11 @@ flowchart TD
   one trailing terminator (two characters), so after a chunk arrives the
   search resumes three characters before the old end of the buffer instead of
   at index 0. Tiny separator-free chunks up to the 1 MiB cap cost linear, not
-  quadratic, scanning.
+  quadratic, scanning. A separator match that ends the buffer on a CR waits
+  for the next chunk (or stream end) before the cut, since that CR may be the
+  first half of a CRLF; cutting early would leave the LF at the head of the
+  next event. `test_strip_reserved_events_mixed_ending_separator` runs every
+  separator form whole and byte by byte and asserts the kept bytes exactly.
 - **The filter closes the upstream stream.** `strip_reserved_events` awaits
   `aclose()` on the upstream stream in a `finally`, so closing the filter
   (as `peek_for_content` does on a terminal error), its overflow raise, or a

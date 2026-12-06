@@ -779,25 +779,29 @@ async def test_strip_reserved_events_preserves_unicode_bytes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("byte_by_byte", [False, True], ids=["one-chunk", "byte-by-byte"])
+@pytest.mark.parametrize("sep", ["\n\r\n", "\r\n\n", "\n\r\r\n", "\r\r\n", "\r\n\r\n"])
 async def test_strip_reserved_events_mixed_ending_separator(
-    captured_loguru: list[Any],
+    captured_loguru: list[Any], sep: str, byte_by_byte: bool
 ) -> None:
-    """Separators with mixed CRLF/LF/CR endings are correctly detected."""
-    # Variants of blank line: \n\r\n, \r\n\n, \n\r\r\n, \r\r\n
-    variants = ["\n\r\n", "\r\n\n", "\n\r\r\n", "\r\r\n"]
-    for sep in variants:
-        evt = f"event: {METERING_EVENT}\ndata: {json.dumps({'type': METERING_EVENT})}" + sep
-        stream = _aiter([evt])
-        out = [
-            c
-            async for c in strip_reserved_events(
-                stream, dispatch_id="d1", candidate="anthropic/opus"
-            )
-        ]
-        assert len(out) == 0, f"separator {sep!r} not matched"
-        assert _find_drop(captured_loguru, METERING_EVENT) is not None, (
-            f"separator {sep!r} not dropped"
+    """Separators with mixed CRLF/LF/CR endings are detected, whole or split per byte.
+
+    The byte-by-byte form makes every separator straddle chunk boundaries, so
+    it checks that the incremental scan resumes early enough to see a separator
+    completed by the next chunk.
+    """
+    real = f"event: message_start\ndata: {json.dumps({'type': 'message_start'})}{sep}"
+    forged = f"event: {METERING_EVENT}\ndata: {json.dumps({'type': METERING_EVENT})}{sep}"
+    text = forged + real
+    chunks = list(text) if byte_by_byte else [text]
+    out = [
+        c
+        async for c in strip_reserved_events(
+            _aiter(chunks), dispatch_id="d1", candidate="anthropic/opus"
         )
+    ]
+    assert "".join(out) == real
+    assert _find_drop(captured_loguru, METERING_EVENT) is not None
 
 
 @pytest.mark.asyncio

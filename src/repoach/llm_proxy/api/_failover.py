@@ -528,12 +528,42 @@ _RESERVED_EVENT_SEPARATOR = re.compile(r"(?>(?:\r\n|\r|\n)){2,}")
 (any mix of CRLF, LF, CR). The atomic group keeps a CRLF a single terminator, so one
 ``\\r\\n`` is never misread as two."""
 
+_SEPARATOR_LOOKBACK_CHARS = 3
+"""How far before the old end of the buffer the separator scan resumes.
+
+A buffer left after a scan either holds no separator, and then ends with at
+most one line terminator (two characters for a CRLF), or ends with a separator
+held back by :func:`_separator_may_continue`. Three characters before the old
+end therefore still holds two terminators of any separator the next chunk
+completes, and the match end, which is all the cut uses, is the same.
+Resuming there, not at index 0, keeps the scan linear in the stream length
+when an upstream sends tiny chunks.
+"""
+
+
+def _separator_may_continue(buffer: str, end: int) -> bool:
+    """Say whether a separator match must wait for the next chunk.
+
+    A match that ends the buffer on a CR may be the first half of a CRLF the
+    next chunk completes. Cutting there would leave that LF at the head of
+    the next event, so the cut waits for more bytes, or for stream end.
+
+    Args:
+        buffer: The reassembly buffer.
+        end: End offset of the separator match.
+
+    Returns:
+        True when the match ends the buffer with a CR.
+    """
+    return end == len(buffer) and buffer.endswith("\r")
+
+
 _MAX_REASSEMBLY_BUFFER_CHARS = 1_048_576
 """Cap on the unterminated reassembly buffer (1 MiB).
 
 A stream that never emits a separator would otherwise grow the reassembly buffer
-without bound, and the separator scan is O(buffer) per chunk. When the cap is
-reached the candidate is failed instead of buffered further.
+without bound. When the cap is reached the candidate is failed instead of
+buffered further.
 """
 
 
@@ -542,8 +572,7 @@ class SseReassemblyOverflowError(Exception):
     reassembly cap.
 
     A stream that never emits a blank line would otherwise grow the reassembly
-    buffer without bound (and the separator scan is O(buffer) per chunk). The
-    walk treats this raise like any other upstream failure and moves on to the
+    buffer without bound. The walk treats this raise like any other upstream failure and moves on to the
     next chain candidate.
     """
 
@@ -744,13 +773,15 @@ async def strip_reserved_events(
     """
     buffer = ""
     async for chunk in stream:
+        scan_from = max(0, len(buffer) - _SEPARATOR_LOOKBACK_CHARS)
         buffer += chunk
         while True:
-            match = _RESERVED_EVENT_SEPARATOR.search(buffer)
-            if match is None:
+            match = _RESERVED_EVENT_SEPARATOR.search(buffer, scan_from)
+            if match is None or _separator_may_continue(buffer, match.end()):
                 break
             evt = buffer[: match.end()]
             buffer = buffer[match.end() :]
+            scan_from = 0
             if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate):
                 yield evt
         if len(buffer) > _MAX_REASSEMBLY_BUFFER_CHARS:
