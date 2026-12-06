@@ -33,8 +33,10 @@ _FORGER_LOGIN = "pr-author"
 class _CannedGitHubForge(GitHubForge):
     """``GitHubForge`` whose ``_run`` returns a single canned :class:`GhResult`."""
 
-    def __init__(self, canned: GhResult, *, bot_login: str | None = None) -> None:
-        super().__init__(bot_login=bot_login)
+    def __init__(
+        self, canned: GhResult, *, bot_login: str = _BOT_LOGIN, merge_login: str = ""
+    ) -> None:
+        super().__init__(bot_login=bot_login, merge_login=merge_login)
         self._canned = canned
 
     def _run(self, args: list[str]) -> GhResult:
@@ -113,15 +115,36 @@ def test_missing_bot_identity_fails_closed() -> None:
     assert cli._fetch_archive_comment_with_status(42) == ArchiveFetch(body=None, api_error=None)
 
 
-def test_defaults_bot_login_from_settings_when_omitted() -> None:
-    from repoach.core.config import get_settings
+def test_constructor_reads_no_global_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SP-FORGE-MARKER-TRUST D2: the adapter takes both logins from the caller only.
 
-    settings_login = get_settings().review_bot_login
+    ``REPOACH_REVIEW_BOT_LOGIN`` / ``REPOACH_MERGE_ACTOR`` in the
+    environment must not reach a forge built with explicit logins, and
+    building the forge must not call ``get_settings`` at all.
+    """
+
+    def _boom() -> None:
+        raise AssertionError("GitHubForge.__init__ must not read global settings")
+
+    monkeypatch.setenv("REPOACH_REVIEW_BOT_LOGIN", "env-bot")
+    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "env-merge[bot]")
+    monkeypatch.setattr("repoach.forge.github.get_settings", _boom)
     cli = _CannedGitHubForge(
-        _comments_result([{"id": 7, "body": _MARKER, "user": {"login": settings_login}}])
+        _comments_result(
+            [
+                {"id": 7, "body": _MARKER, "user": {"login": _BOT_LOGIN}},
+                {"id": 8, "body": _MARKER, "user": {"login": "env-bot"}},
+                {
+                    "id": 9,
+                    "body": f"{MERGE_ATTEMPTS_MARKER}\nx",
+                    "user": {"login": "env-merge[bot]"},
+                },
+            ]
+        )
     )
 
     assert cli._find_archive_comment(42) == 7
+    assert cli._marked_raw(42, MERGE_ATTEMPTS_MARKER)[0] == []
 
 
 class _PagedUpsertGhCli(GitHubForge):
@@ -409,16 +432,25 @@ def test_upsert_attempt_keeps_oldest_when_bot_and_merge_identity_both_commented(
     ]
 
 
-def test_merge_login_defaults_to_the_settings_merge_actor(
+def test_merge_login_is_injected_not_read_from_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9: ``merge_login=None`` reads ``merge_actor``."""
+    """SP-FORGE-MARKER-TRUST D2/D3: an unset ``merge_login`` trusts nobody new.
+
+    ``REPOACH_MERGE_ACTOR`` in the environment is the factory's business
+    (:func:`~repoach.forge.select.select_forge`); the adapter built
+    without a merge login ignores it entirely, and the injected one is
+    trusted for the merge-attempts marker only.
+    """
     monkeypatch.setenv("REPOACH_MERGE_ACTOR", _MERGE_LOGIN)
-    monkeypatch.setenv("REPOACH_REVIEW_BOT_LOGIN", _BOT_LOGIN)
     monkeypatch.setattr(config, "_settings", config.Settings(_env_file=None))
     canned = _comments_result(_two_identity_comments())
 
-    forge = _CannedGitHubForge(canned)
+    forge = _CannedGitHubForge(canned, merge_login="")
 
-    assert [c["id"] for c in forge._marked_raw(42, MERGE_ATTEMPTS_MARKER)[0]] == [4, 5]
+    assert [c["id"] for c in forge._marked_raw(42, MERGE_ATTEMPTS_MARKER)[0]] == [4]
     assert [c["id"] for c in forge._marked_raw(42, _MARKER)[0]] == [7]
+
+    injected = _CannedGitHubForge(canned, merge_login=_MERGE_LOGIN)
+    assert [c["id"] for c in injected._marked_raw(42, MERGE_ATTEMPTS_MARKER)[0]] == [4, 5]
+    assert [c["id"] for c in injected._marked_raw(42, _MARKER)[0]] == [7]
