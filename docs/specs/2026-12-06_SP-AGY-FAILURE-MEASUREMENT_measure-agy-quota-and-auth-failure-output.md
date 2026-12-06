@@ -1,7 +1,7 @@
 ---
 id: SP-AGY-FAILURE-MEASUREMENT
 title: Structured measurement of agy quota and auth failure output
-version: 0.1
+version: 0.2
 status: draft
 author: agent
 created: 2026-12-06
@@ -34,7 +34,7 @@ SP-PROVIDER-ANTIGRAVITY-CLI D2 maps quota and auth failures to a plain `Provider
 ## Goals
 
 - G1: New leaf module `measure.py` owning `AgyFailureMeasurement`, `measure_agy_failure`, and constants; imports only stdlib and `loguru`.
-- G2: One structured log line per failed turn at `WARNING` level under tag `ANTIGRAVITY_FAILURE_MEASURE`, JSON payload with `returncode`, `status`, `error` (full, up to 8000 chars), `stderr_tail` (4000 chars), `stdout_tail` (only when no result event parsed, 4000 chars), `stdout_lines`.
+- G2: One structured log line per failed turn at `WARNING` level under tag `ANTIGRAVITY_FAILURE_MEASURE`, JSON payload with `returncode`, `status`, `error` (full, up to 8000 chars), `stderr_tail` (4000 chars), `stdout_tail` (only when no result event parsed; lines that parse as JSON events are dropped, 4000 chars), `stdout_lines`.
 - G3: Measurement attached as `raw_error` of the raised `ProviderError` on the three terminal failure paths: non-zero exit, missing result event, non-`SUCCESS` status. The message/SSE/error classes are unchanged (D2 mapping untouched).
 - G4: Successful turns emit no measurement.
 - G5: Caps bound log size; no prompt/response text logged (when a result event exists, `stdout` contributes only line count).
@@ -49,7 +49,7 @@ SP-PROVIDER-ANTIGRAVITY-CLI D2 maps quota and auth failures to a plain `Provider
 ## Assumptions
 
 - A1: `agy` failure output fits the caps (error texts are short in practice).
-- A2: Result event's `response` is never logged (prompt echo risk).
+- A2: No prompt/response text is logged: when a result event exists, `stdout` contributes only its line count; otherwise `stdout_tail` keeps only lines that do not parse as JSON events, so intermediate message/tool chunks are dropped.
 - A3: `stderr`/`error` text may contain URLs — same exposure as the existing error message path; caps bound it.
 
 ## Interface
@@ -93,10 +93,10 @@ No measurement is logged or attached.
 `agy_exit_error` delegates to `agy_result_error`. One measurement line is logged with `returncode`, `status`, `error`, `stderr_tail`, `stdout_lines`; `stdout_tail` is empty. The `ProviderError` carries `raw_error=measurement.as_dict()`.
 
 ### Failure: non-zero exit without a result event
-`agy_exit_error` falls back to `stderr`/`stdout` text. One measurement line logged with `status=None`, `error=None`, both `stderr_tail` and `stdout_tail` filled. `ProviderError` carries `raw_error`.
+`agy_exit_error` falls back to `stderr`/`stdout` text. One measurement line logged with `status=None`, `error=None`, both `stderr_tail` and `stdout_tail` filled (`stdout_tail` holds the non-event lines only). `ProviderError` carries `raw_error`.
 
 ### Failure: zero exit without a result event
-`ProviderError` raised directly with measurement carrying `status=None`, `error=None`, `stderr_tail`, `stdout_tail`, `stdout_lines`.
+`ProviderError` raised directly with measurement carrying `status=None`, `error=None`, `stderr_tail`, `stdout_tail` (non-event lines only), `stdout_lines`.
 
 ### Failure: zero exit with non-`SUCCESS` status
 `agy_result_error` raises `ProviderError` (or `OutputCapExceededError` if error text contains `max_output_tokens`). Measurement logged with `returncode=0`, `status`, `error`, `stderr_tail`, `stdout_lines`. `raw_error` attached.
@@ -113,8 +113,8 @@ When the error text contains `max_output_tokens`, `OutputCapExceededError` is ra
 ## Acceptance Criteria
 
 - [ ] AC1: Non-zero exit with `status="ERROR"` → one `ANTIGRAVITY_FAILURE_MEASURE` line with JSON `{"returncode":1,"status":"ERROR","error":"...","stderr_tail":"...","stdout_tail":"","stdout_lines":N}`; `exc.raw_error == measurement dict`; error text longer than `CLI_ERROR_TEXT_MAX_CHARS` (2000) kept whole in `raw_error.error` while `str(exc)` is truncated. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_measure_logs_result_error_on_nonzero_exit`
-- [ ] AC2: Non-zero exit without result event → measurement with `status=None`, `error=None`, both `stderr_tail` and `stdout_tail` filled, `stdout_lines` > 0. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_measure_captures_stderr_and_stdout_without_result_event`
-- [ ] AC3: Zero exit with non-`SUCCESS` status (e.g., `WAITING`) → measurement with `returncode=0`, `status="WAITING"`, `error` from payload, no `stdout_tail`. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_measure_logs_non_success_status_on_zero_exit`
+- [ ] AC2: Non-zero exit without result event → measurement with `status=None`, `error=None`, both `stderr_tail` and `stdout_tail` filled (`stdout_tail` = non-JSON-event lines only, so streamed events never leak), `stdout_lines` > 0. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_measure_captures_stderr_and_stdout_without_result_event`
+- [ ] AC3: Zero exit with non-`SUCCESS` status (e.g., `WAITING`) → measurement with `returncode=0`, `status="WAITING"`, `error` is None when the payload carries none (as for `WAITING`) else the payload's `error` text, no `stdout_tail`. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_measure_logs_non_success_status_on_zero_exit`
 - [ ] AC4: Successful turn (`SUCCESS`, exit 0) → no `ANTIGRAVITY_FAILURE_MEASURE` line emitted. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_success_turn_emits_no_failure_measure`
 - [ ] AC5: Caps enforced — `error` capped at 8000, `stderr_tail`/`stdout_tail` at 4000. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_caps_error_and_tails`
 - [ ] AC6: Error classes unchanged — quota-style and auth-style texts raise plain `ProviderError` (not `SubscriptionLimitError`) with `raw_error` attached; `max_output_tokens` raises `OutputCapExceededError` with `raw_error`. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_measure_keeps_error_classes_unchanged`
