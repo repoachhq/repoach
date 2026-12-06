@@ -7,7 +7,7 @@ import math
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -294,10 +294,33 @@ class _MeteredSlot:
         return call.finish() if call is not None else None
 
 
-def _keep_event(events: list[str], event: str | None) -> None:
-    """Keep a settled call's metering event, so every billed attempt of the walk reaches the client."""
-    if event is not None:
-        events.append(event)
+class _WalkAccumulator:
+    """Per-walk state of one chain walk: the metering events of every settled call
+    and the first guard refusal.
+
+    Replaces the hand-threaded ``metering_events: list[str]``,
+    ``retry_events: list[str]``, ``first_refusal: GuardRefusal | None``,
+    and the ``_keep_event`` free function with a single object that owns
+    the collection, the first-refusal semantics, and the iteration protocol.
+    """
+
+    def __init__(self) -> None:
+        self._events: list[str] = []
+        self.first_refusal: GuardRefusal | None = None
+
+    def keep(self, event: str | None) -> None:
+        """Keep a settled call's metering event; ``None`` is ignored."""
+        if event is not None:
+            self._events.append(event)
+
+    def note_refusal(self, refusal: GuardRefusal) -> None:
+        """Remember the first refusal only; later refusals are already named in the hop breakdown."""
+        if self.first_refusal is None:
+            self.first_refusal = refusal
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate the kept metering events in settlement order."""
+        return iter(self._events)
 
 
 class DispatchGuard(Protocol):
@@ -1043,12 +1066,11 @@ class ClaudeProxyService:
         prior_failures: list[tuple[str, str]] = []
         hop_breakdown: list[dict[str, Any]] = []
         budget_exhausted = False
-        first_refusal: GuardRefusal | None = None
-        metering_events: list[str] = []
+        acc = _WalkAccumulator()
         subscription_cause: str | None = None
         unbootable_causes: list[str] = []
         for attempt_index, candidate in enumerate(chain):
-            _keep_event(metering_events, slot.settle())
+            acc.keep(slot.settle())
             subscription_cause = None
             candidate_ref = ModelRef.parse(candidate.provider_model_ref)
             if get_breaker().is_down(candidate_ref, time.monotonic()):
@@ -1134,15 +1156,14 @@ class ClaudeProxyService:
                         }
                     )
                     if refusal.refuse:
-                        for event in metering_events:
+                        for event in acc:
                             yield event
                         yield format_error_event(
                             refusal.reason,
                             f"{refusal.stop_message()} (dispatch_id={dispatch_id})",
                         )
                         return
-                    if first_refusal is None:
-                        first_refusal = refusal
+                    acc.note_refusal(refusal)
                     continue
 
             request_id = f"req_{uuid.uuid4().hex[:12]}"
@@ -1211,7 +1232,7 @@ class ClaudeProxyService:
             except Exception as exc:
                 attempt_latency_s = round(time.monotonic() - attempt_started, 3)
                 last_error = exc
-                _keep_event(metering_events, _fail_metered(slot.take(), exc))
+                acc.keep(_fail_metered(slot.take(), exc))
                 primary_reason = _classify_failover_reason(exc)
                 strikes = primary_reason not in NO_TRIP_REASONS
                 prior_failures.append((candidate.provider_model_ref, primary_reason))
@@ -1266,8 +1287,8 @@ class ClaudeProxyService:
                     prior_failures=prior_failures,
                     budget_retry=False,
                 )
-                if first_refusal is not None:
-                    yield first_refusal.fallback_event(
+                if acc.first_refusal is not None:
+                    yield acc.first_refusal.fallback_event(
                         candidate.provider_model_ref, candidate.provider_id, dispatch_id=dispatch_id
                     )
                 for buffered_chunk in peek.buffered:
@@ -1278,15 +1299,14 @@ class ClaudeProxyService:
                     if slot.call is not None:
                         slot.call.feed(chunk)
                     yield chunk
-                _keep_event(metering_events, slot.settle())
-                for event in metering_events:
+                acc.keep(slot.settle())
+                for event in acc:
                     yield event
                 return
 
-            _keep_event(metering_events, _settle_peek(slot.take(), peek))
+            acc.keep(_settle_peek(slot.take(), peek))
 
             if self._settings.budget_retry_enabled and peek.looks_budget_starved:
-                retry_events: list[str] = []
                 retry_peek = await self._retry_with_more_budget(
                     candidate=candidate,
                     provider=provider,
@@ -1295,7 +1315,7 @@ class ClaudeProxyService:
                     dispatch_id=dispatch_id,
                     attempt_index=attempt_index,
                     deadline=deadline,
-                    metering_events=retry_events,
+                    acc=acc,
                 )
                 if retry_peek is not None and retry_peek.got_content:
                     retry_latency_s = round(time.monotonic() - attempt_started, 3)
@@ -1311,18 +1331,17 @@ class ClaudeProxyService:
                         prior_failures=prior_failures,
                         budget_retry=True,
                     )
-                    if first_refusal is not None:
-                        yield first_refusal.fallback_event(
+                    if acc.first_refusal is not None:
+                        yield acc.first_refusal.fallback_event(
                             candidate.provider_model_ref,
                             candidate.provider_id,
                             dispatch_id=dispatch_id,
                         )
                     for buffered_chunk in retry_peek.buffered:
                         yield buffered_chunk
-                    for event in (*metering_events, *retry_events):
+                    for event in acc:
                         yield event
                     return
-                metering_events.extend(retry_events)
 
             empty_reason = _classify_empty_peek(peek)
             strikes = empty_reason not in NO_TRIP_REASONS
@@ -1353,8 +1372,8 @@ class ClaudeProxyService:
             if strikes:
                 self._trip_breaker(candidate, empty_reason, chain=chain)
 
-        _keep_event(metering_events, slot.settle())
-        for event in metering_events:
+        acc.keep(slot.settle())
+        for event in acc:
             yield event
         logger.error(
             "proxy_chain_exhausted",
@@ -1425,7 +1444,7 @@ class ClaudeProxyService:
         dispatch_id: str,
         attempt_index: int,
         deadline: float,
-        metering_events: list[str] | None = None,
+        acc: _WalkAccumulator | None = None,
     ) -> PeekResult | None:
         """Re-issue a budget-starved candidate once with a larger ``max_tokens``.
 
@@ -1445,6 +1464,10 @@ class ClaudeProxyService:
         wall clock than the dispatch has left.  When the deadline still has
         headroom, the retry's own ``peek_for_content`` await is clamped to
         the remaining budget the same way the primary attempt is.
+
+        The optional ``acc`` accumulates the retry's metering event into
+        the walk's shared accumulator, so the caller yields all events
+        (primary + retry) via a single iteration.
         """
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1491,8 +1514,8 @@ class ClaudeProxyService:
             enlarged=enlarged,
             metered=metered,
         )
-        if event is not None and metering_events is not None:
-            metering_events.append(event)
+        if acc is not None:
+            acc.keep(event)
         return retry_peek
 
     async def _dispatch_budget_retry(
