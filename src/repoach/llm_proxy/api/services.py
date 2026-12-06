@@ -624,6 +624,22 @@ class ClaudeProxyService:
             f"(held since the CLI's answer); {GATEWAY_SUBSCRIPTION_TAIL}"
         )
 
+    def _exhaustion_cause(
+        self, chain: list[ResolvedModel], original_request: MessagesRequest
+    ) -> str | None:
+        """Return the subscription-hold sentence an exhausted walk ends with, else None.
+
+        When the walk's last candidate is not the configured tail (earlier
+        refs were skipped or failed), a hold on the tail explains the
+        exhaustion; the sentence names it (SP-SUBSCRIPTION-LIMIT-IS-NAMED D4).
+        """
+        if not chain:
+            return None
+        tail = self._model_router.configured_tail(original_request.model)
+        if ModelRef.parse(chain[-1].provider_model_ref) == tail:
+            return None
+        return self._subscription_hold_sentence(tail)
+
     def _hold_provider(self, ref: ModelRef, reason: str, hold_s: float) -> None:
         """Hold every configured ref of ``ref``'s provider for ``hold_s`` (SP-SUBSCRIPTION-LIMIT-IS-NAMED).
 
@@ -1428,10 +1444,8 @@ class ClaudeProxyService:
             exhaustion_message = (
                 f"All {len(chain)} provider candidate(s) returned empty completions."
             )
-        if subscription_cause is None and chain:
-            tail = self._model_router.configured_tail(original_request.model)
-            if ModelRef.parse(chain[-1].provider_model_ref) != tail:
-                subscription_cause = self._subscription_hold_sentence(tail)
+        if subscription_cause is None:
+            subscription_cause = self._exhaustion_cause(chain, original_request)
         if subscription_cause is not None:
             yield format_error_event(
                 SUBSCRIPTION_EXHAUSTED,
