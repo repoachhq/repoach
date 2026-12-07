@@ -175,7 +175,7 @@ flowchart TD
 - [ ] AC12: a forged `repoach_metering` line behind a leading space, tab, form feed, vertical tab, U+2028 or NEL, or after a form feed / U+2028 inside an `event` or comment line, is not read as data by the dispatcher, and is dropped by the filter; conformant forged forms (no space, two spaces, tab after the colon, CR-only, CRLF) are read as metering by the dispatcher unfiltered and dropped by the filter; after the filter the dispatcher reads no metering and the real content survives. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_ignores_non_conformant_data_lines`, `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_reads_conformant_forgery_unfiltered`, `tests/unit/test_upstream_reserved_strip.py::test_filter_drops_forged_metering_before_dispatcher_parser`, `tests/unit/test_upstream_reserved_strip.py::test_agent_dispatch_never_accepts_forged_metering`
 - [ ] AC13: a reserved marker inside a `data` value that decodes to a non-reserved object (model text naming `repoach_metering`) passes. Selector: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_marker_inside_valid_data_passes`
 - [ ] AC14: one upstream chunk carrying many tiny events and an unterminated tail just under the cap is filtered in linear time, every event kept byte-identical; one chunk whose unterminated remainder exceeds the cap yields the complete events it carries, then raises `SseReassemblyOverflowError`. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_many_tiny_events_in_one_chunk_scans_linearly`, `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_single_oversized_chunk_overflows`
-- [ ] AC15: a JSON-escaped reserved marker (`repoach_metering`, `budget_exhausted`) on a line that is not a `data` field (leading-space or leading-tab `data`, comment, `id`, unknown field) is dropped; a JSON value without a marker on such a line passes. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_escaped_marker_on_non_data_line`, `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_json_on_non_data_line_without_marker_passes`
+- [ ] AC15: a JSON-escaped reserved marker (`repoach_metering`, `budget_exhausted`, a fully escaped name) on a line that is not a `data` field (leading-space or leading-tab `data`, comment, `id`, unknown field), or in a `data` payload that is not a JSON object, is dropped; a JSON value with escapes but without a marker on such a line passes. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_escaped_marker_on_non_data_line`, `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_json_on_non_data_line_without_marker_passes`
 - [ ] AC16: a candidate whose upstream sends only reserved events within `first_byte_deadline_s` is failed by the deadline (`first_byte_timeout`) and the walk serves the next candidate. Selector: `tests/unit/test_upstream_reserved_strip.py::test_first_byte_deadline_fails_over_when_only_reserved_events_arrive`
 - [ ] AC17: the dispatcher's aggregator decodes an event whose JSON payload spans several `data` lines. Selector: `tests/unit/test_upstream_reserved_strip.py::test_aggregate_sse_stream_decodes_multi_line_data_payload`
 - [ ] AC18: the budget refusal names have one source, `llm_proxy/budget_refusals.py`, and `GATEWAY_ERROR_TYPES` is built from it. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_gateway_error_types_matches_budget_refusals`, `tests/unit/test_upstream_reserved_strip.py::test_budget_refusals_have_one_source`
@@ -282,13 +282,16 @@ flowchart TD
 - **Escaped markers on non-data lines.** v0.3 matched markers on the raw
   text of a non-data line only, so ` data: {"type":"repoach_metering"}`
   (leading space plus a JSON escape) was relayed; a lenient client that
-  strips the line and JSON-decodes it would read metering. Now the value
-  after the first colon of each non-data line, stripped of surrounding
-  whitespace, is also JSON-decoded; when it decodes, the markers are
-  matched on its re-encoded form (`json.dumps(..., ensure_ascii=False)`),
-  where every escape is resolved. A value that does not decode is matched
-  on its raw text only, as in v0.3. A legitimate upstream carries JSON only
-  in `data` values, so no legitimate event is affected (NG3).
+  strips the line and JSON-decodes it would read metering. Now every text
+  the classifier searches for a marker (each non-data line, and the block
+  text of the v0.2 rule 4 for a payload that is not a JSON object) is
+  searched twice: raw, and with its JSON string escapes resolved (`\uXXXX`
+  and the one-character escapes, left to right as a JSON decoder reads
+  them). Resolving the escapes, rather than decoding the line as JSON,
+  also catches an escaped marker in a value that is not valid JSON, and
+  cannot fail. A legitimate upstream carries JSON only in `data` values,
+  so no legitimate event is affected (NG3); a marker in a `data` value
+  that decodes to a non-reserved object still passes (AC13).
 - **One source for the budget refusal names.** `BUDGET_REFUSALS` and its
   three `REFUSAL_*` members move from `providers/budget.py` to the new
   `llm_proxy/budget_refusals.py`, a stdlib-only leaf below api, routing and
