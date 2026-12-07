@@ -8,7 +8,11 @@ the dedicated env file.
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
+import time
+import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -152,6 +156,31 @@ def test_start_without_provider_env_inherits_caller_keys(tmp_path: Path, start: 
     assert result.returncode == 0, result.stderr
 
     assert _read_env_dump(env).get(SENTINEL_KEY) == SENTINEL_VALUE
+
+
+def test_started_proxy_survives_sighup(tmp_path: Path, start: Start) -> None:
+    """``start`` spawns the proxy with SIGHUP ignored, so a hangup does not end it.
+
+    The test process restores the default disposition first: an inherited
+    "ignore" would let the proxy survive whatever the helper does.
+    """
+    env = _env(tmp_path, "hangup")
+    previous = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    try:
+        result = start(env)
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+    assert result.returncode == 0, result.stderr
+    pid = int((tmp_path / "hangup" / "llm_proxy.pid").read_text(encoding="utf-8"))
+    base_url = dict(line.split("=", 1) for line in result.stdout.splitlines())[
+        "REPOACH_LLM_PROXY_BASE_URL"
+    ]
+
+    os.kill(pid, signal.SIGHUP)
+    time.sleep(1)
+
+    with urllib.request.urlopen(f"{base_url}/health", timeout=5) as response:
+        assert response.status == 200
 
 
 def test_start_provider_env_skips_blank_and_comment_lines(tmp_path: Path, start: Start) -> None:
