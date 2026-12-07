@@ -8,16 +8,19 @@ absent. Resolution order pinned here: ``--forge`` > ``REPOACH_FORGE`` >
 
 from __future__ import annotations
 
+import ast
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+import repoach
 from repoach.core import config
 from repoach.forge import (
     ARCHIVE_MARKER,
     MERGE_ATTEMPTS_MARKER,
+    MERGE_IDENTITY_ROLE,
     Comment,
     ForgeError,
     ForgeUnavailableError,
@@ -199,6 +202,43 @@ def test_merge_username_override_wins_over_the_environment(
 
     assert forge._is_marker_author({"user": {"login": "flag-merge[bot]"}}, MERGE_ATTEMPTS_MARKER)
     assert not forge._is_marker_author({"user": {"login": "env-merge[bot]"}}, MERGE_ATTEMPTS_MARKER)
+
+
+def test_an_empty_merge_username_override_disables_the_environment_actor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``merge_username=""`` is an override, not an absence: ``REPOACH_MERGE_ACTOR`` loses."""
+    _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
+    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "env-merge[bot]")
+    config._settings = None
+    root = _repo(tmp_path, "https://github.com/o/r.git")
+
+    forge = select_forge(cwd=root, merge_username="")
+
+    assert isinstance(forge, GitHubForge)
+    assert forge._role_logins[MERGE_IDENTITY_ROLE] == ""
+    assert not forge._is_marker_author({"user": {"login": "env-merge[bot]"}}, MERGE_ATTEMPTS_MARKER)
+
+
+def test_production_code_builds_forges_only_through_select_forge() -> None:
+    """The constructors default to no trusted login, so only the factory may call them."""
+    package = Path(repoach.__file__).parent
+    callers: set[str] = set()
+    for source in package.rglob("*.py"):
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name):
+                called = func.id
+            elif isinstance(func, ast.Attribute):
+                called = func.attr
+            else:
+                continue
+            if called in {"GitHubForge", "GitLabForge"}:
+                callers.add(source.relative_to(package).as_posix())
+
+    assert callers == {"forge/select.py"}
 
 
 def test_factory_injects_the_merge_actor_into_the_gitlab_forge(
