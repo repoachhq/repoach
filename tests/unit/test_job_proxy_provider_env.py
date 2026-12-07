@@ -244,6 +244,23 @@ def test_start_provider_env_with_malformed_line_fails_closed(
     assert "line 2 is not KEY=VALUE" in result.stderr
 
 
+@pytest.mark.parametrize("line", ["   ", "\t", "\r"], ids=["spaces", "tab", "carriage-return"])
+def test_start_provider_env_rejects_whitespace_only_line(
+    tmp_path: Path, start: Start, line: str
+) -> None:
+    """AC17: a whitespace-only line is not blank, it is malformed and stops the spawn."""
+    env = _env(tmp_path, "whitespace")
+    env["JOB_PROXY_PROVIDER_ENV"] = _keys_file(tmp_path, f"# keys\n{SENTINEL_KEY}=ok\n{line}\n")
+
+    result = start(env)
+    log = (tmp_path / "whitespace" / "llm_proxy.log").read_text(encoding="utf-8")
+
+    assert result.returncode == 1, result.stderr
+    assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
+    assert "line 3 is not KEY=VALUE" in log
+    assert "line 3 is not KEY=VALUE" in result.stderr
+
+
 def test_start_with_unreadable_provider_env_fails_closed(tmp_path: Path, start: Start) -> None:
     """JOB_PROXY_PROVIDER_ENV set but file missing/unreadable → exit 1, nothing spawned."""
     env = _env(tmp_path, "fail_closed")

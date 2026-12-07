@@ -1,7 +1,7 @@
 ---
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
-version: "0.5"
+version: "0.6"
 status: approved
 author: agent
 created: 2026-12-06
@@ -160,7 +160,7 @@ handle untrusted PR diffs.
 - [ ] AC14: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_replaces_a_planted_keys_path` and `::test_sidecar_step_fails_closed_when_the_keys_path_reappears` — in both jobs, a planted 0644 file or symlink receives no key and the file handed to `start` is a fresh 0600 one; a symlink planted again before the write fails the step without calling `start`.
 - [ ] AC15: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_run_blocks_are_identical_apart_from_proxy_ready` — the sidecar `run:` blocks of `review` and `auto_fix` differ only by the `proxy_ready` line.
 - [ ] AC16: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_exports_an_empty_value_as_a_blank_key` — a `KEY=` line reaches the child set to "" and `start` exits 0.
-- [ ] AC17: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_with_malformed_line_fails_closed` — a line with an invalid or empty KEY, or without `=`, gives exit 1, no proxy env dump, the line number in the log and in stderr, and the line's value in none of stdout, stderr and the log.
+- [ ] AC17: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_with_malformed_line_fails_closed` — a line with an invalid or empty KEY, or without `=`, gives exit 1, no proxy env dump, the line number in the log and in stderr, and the line's value in none of stdout, stderr and the log. A whitespace-only line (spaces, tabs or a carriage return) is malformed and fails closed (`::test_start_provider_env_rejects_whitespace_only_line`).
 - [ ] AC18: `tests/unit/test_job_proxy_workflow_wiring.py::test_no_provider_key_in_any_inherited_env_scope` — for both jobs, the workflow-level, job-level and every step `env:`, the materialization step included, name no provider key and read no provider secret.
 
 ## Open Questions
@@ -168,6 +168,10 @@ handle untrusted PR diffs.
 
 ## Changelog
 
+- v0.6 (2026-12-07): amendment, no behavior change: AC17 states and pins
+  that a whitespace-only line of the keys file is malformed. The
+  materialization step writes that file with LF endings only (PR #389
+  review).
 - v0.5 (2026-12-07): a malformed line of the keys file fails `start`
   without printing it: bash's `export` error echoed the whole line, value
   included, into the proxy log (AC17, PR #389 review). AC18 extends G1 to
