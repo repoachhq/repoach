@@ -47,9 +47,11 @@ from repoach.llm_proxy.providers.antigravity import (
 from repoach.llm_proxy.providers.antigravity import workdir as workdir_module
 from repoach.llm_proxy.providers.antigravity.client import AGY_LOG_PREFIX
 from repoach.llm_proxy.providers.antigravity.measure import (
+    AGY_MEASURE_ERROR_MAX_CHARS,
     AGY_MEASURE_STDERR_TAIL_CHARS,
     AGY_MEASURE_STDOUT_TAIL_LINES,
     measure_agy_failure,
+    redact_agy_text,
 )
 from repoach.llm_proxy.providers.antigravity.workdir import AGY_WORKDIR_MARKERS
 from repoach.llm_proxy.providers.base import ProviderConfig
@@ -1622,6 +1624,7 @@ async def test_antigravity_failure_measure_logs_result_error_on_nonzero_exit(
     assert exc.raw_error == measure_data
     assert len(str(exc)) > 2000
     assert long_error[: cli_common.CLI_ERROR_TEXT_MAX_CHARS] in str(exc)
+    assert "x" * (cli_common.CLI_ERROR_TEXT_MAX_CHARS + 1) not in str(exc)
     assert type(exc) is ProviderError
     assert not isinstance(exc, SubscriptionLimitError)
 
@@ -1789,6 +1792,109 @@ def test_measure_agy_failure_caps_error_and_tails() -> None:
     assert len(m2.stderr_tail) == AGY_MEASURE_STDERR_TAIL_CHARS
     assert len(m2.stdout_tail) == AGY_MEASURE_STDOUT_TAIL_CHARS
     assert m2.stdout_lines == 1
+
+
+def test_measure_agy_failure_keeps_error_head_and_stream_tails() -> None:
+    """The error cap keeps the start of the text, the stream caps keep its end."""
+    text = f"HEADMARK {'x' * AGY_MEASURE_ERROR_MAX_CHARS} TAILMARK"
+    with_result = measure_agy_failure(
+        returncode=1,
+        stdout="",
+        stderr=text,
+        result_payload={"status": "ERROR", "error": text},
+        req_tag="",
+    )
+    without_result = measure_agy_failure(
+        returncode=1, stdout=text, stderr="", result_payload=None, req_tag=""
+    )
+    assert with_result.error is not None
+    assert with_result.error.startswith("HEADMARK")
+    assert "TAILMARK" not in with_result.error
+    for tail in (with_result.stderr_tail, without_result.stdout_tail):
+        assert tail.endswith("TAILMARK")
+        assert "HEADMARK" not in tail
+
+
+@pytest.mark.parametrize(
+    ("error_value", "expected"),
+    [
+        ({"code": 429}, '{"code": 429}'),
+        (["quota", 429], '["quota", 429]'),
+        (429, "429"),
+        ({"detail": ["login\n1//0gRefreshTokenValue_abcdefghij"]}, '{"detail": ["login\\n***"]}'),
+        ("", None),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_measure_agy_failure_with_non_string_error(
+    error_value: object, expected: str | None
+) -> None:
+    """A non-string error is recorded as redacted JSON, an empty one as None."""
+    payload = {"status": "ERROR", "error": error_value}
+    m = measure_agy_failure(returncode=1, stdout="", stderr="", result_payload=payload, req_tag="")
+    assert m.error == expected
+    assert str(agy_result_error(payload, None)) == (expected or "agy returned status='ERROR'")
+
+
+def test_measure_agy_failure_caps_a_non_string_error() -> None:
+    """The JSON form of a non-string error obeys the error cap."""
+    payload = {"status": "ERROR", "error": {"detail": "x" * AGY_MEASURE_ERROR_MAX_CHARS}}
+    m = measure_agy_failure(returncode=1, stdout="", stderr="", result_payload=payload, req_tag="")
+    assert m.error is not None
+    assert len(m.error) == AGY_MEASURE_ERROR_MAX_CHARS
+
+
+def test_redact_agy_text_masks_url_fragment() -> None:
+    """An opaque token in a URL fragment is masked by the URL rule alone."""
+    text = "open https://login.example.com/cb#access_token=opaqueValue123 now"
+    assert redact_agy_text(text) == "open https://login.example.com/cb#*** now"
+
+
+def _straddling(cap: int) -> str:
+    """Text whose refresh token starts 10 chars before *cap*, too short to match once cut."""
+    return "x" * (cap - 11) + " 1//" + "t" * 40
+
+
+@pytest.mark.parametrize(
+    ("event_error", "line", "stderr", "exit_code"),
+    [
+        (None, None, _straddling(cli_common.CLI_ERROR_TEXT_MAX_CHARS), 3),
+        (_straddling(cli_common.CLI_ERROR_TEXT_MAX_CHARS), None, "", 0),
+        (None, _straddling(200), "", 0),
+    ],
+    ids=["exit", "result", "no-result"],
+)
+async def test_agy_error_message_redacts_before_truncating(
+    fake_agy: FakeAgy, event_error: str | None, line: str | None, stderr: str, exit_code: int
+) -> None:
+    """A secret straddling a message cap is masked whole before the cut."""
+    lines: list[Any] = [] if line is None else [line]
+    if event_error is not None:
+        lines.append(_result_event(status="ERROR", response="", error=event_error))
+    fake_agy.configure(lines=lines, stderr=stderr, exit_code=exit_code)
+    _, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    assert "***" in str(exc)
+    assert "ttt" not in str(exc)
+
+
+@pytest.mark.parametrize(("exit_code", "status"), [(3, None), (3, "SUCCESS"), (0, None)])
+async def test_agy_error_message_never_carries_stream_events(
+    fake_agy: FakeAgy, exit_code: int, status: str | None
+) -> None:
+    """With stderr empty the message holds the non-event stdout lines, redacted."""
+    lines: list[Any] = [
+        {"event": "message", "message": {"content": "model output echo"}},
+        "agy: login at https://login.example.com/cb#opaqueValue123",
+    ]
+    if status is not None:
+        lines.append(_result_event(status=status, response="model reply"))
+    fake_agy.configure(lines=lines, stderr="", exit_code=exit_code)
+    emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    assert "agy: login at https://login.example.com/cb#***" in str(exc)
+    surfaces = "\n".join([str(exc), *emitted])
+    for leaked in ("model output echo", "model reply", '"event"', "opaqueValue123"):
+        assert leaked not in surfaces
 
 
 def test_measure_agy_failure_stdout_tail_skips_json_event_lines() -> None:

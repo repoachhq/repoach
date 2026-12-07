@@ -2,8 +2,8 @@
 
 D2 of SP-PROVIDER-ANTIGRAVITY-CLI maps quota/auth failures to a plain
 ProviderError until their text is measured (#359). This module captures,
-on every failed turn, the full failure output — exit code, result status,
-untruncated error text, stderr/stdout tails — as one structured log line
+on every failed turn, the failure output — exit code, result status, error
+text (redacted, capped at 8000 chars), stderr/stdout tails — as one log line
 (ANTIGRAVITY_FAILURE_MEASURE) and as the raw_error of the raised
 ProviderError, so a real-account run records what agy actually prints and a
 follow-up spec can map it to named errors (NG5). Every free-text field goes
@@ -67,6 +67,38 @@ def redact_agy_text(text: str) -> str:
     return _BEARER.sub(r"\1***", cleaned)
 
 
+def _redact_leaves(value: object) -> object:
+    """Return the decoded JSON *value* with every string in it, keys included, redacted."""
+    if isinstance(value, str):
+        return redact_agy_text(value)
+    if isinstance(value, dict):
+        return {redact_agy_text(str(key)): _redact_leaves(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_leaves(item) for item in value]
+    return value
+
+
+def redact_agy_error(value: object) -> str | None:
+    """Return the ``error`` of an ``agy`` result as redacted text, or None when empty.
+
+    A string is redacted as it is. Any other value is written as JSON, its
+    strings redacted before they are encoded: encoding turns a newline into
+    a backslash and an ``n``, which would glue a letter onto a token and
+    hide its shape.
+
+    Args:
+        value: The ``error`` field of the ``result`` payload.
+
+    Returns:
+        The redacted, untruncated text, or None for a missing or empty value.
+    """
+    if not value:
+        return None
+    if isinstance(value, str):
+        return redact_agy_text(value)
+    return json.dumps(_redact_leaves(value), ensure_ascii=False)
+
+
 @dataclass(frozen=True)
 class AgyFailureMeasurement:
     """What a failed agy turn actually printed (issue #359 measurement record)."""
@@ -90,7 +122,7 @@ class AgyFailureMeasurement:
         }
 
 
-def _non_event_text(stdout: str) -> str:
+def non_event_text(stdout: str) -> str:
     """Return the last non-event lines of *stdout*.
 
     A line opening with ``{`` is a stream event, whole or cut short by a
@@ -136,13 +168,13 @@ def measure_agy_failure(
     error: str | None = None
     if result_payload is not None:
         status = result_payload.get("status")
-        err_val = result_payload.get("error")
-        if isinstance(err_val, str) and err_val:
-            error = redact_agy_text(err_val)[:AGY_MEASURE_ERROR_MAX_CHARS]
+        shown = redact_agy_error(result_payload.get("error"))
+        if shown is not None:
+            error = shown[:AGY_MEASURE_ERROR_MAX_CHARS]
 
     stdout_tail = ""
     if result_payload is None:
-        stdout_tail = redact_agy_text(_non_event_text(stdout))[-AGY_MEASURE_STDOUT_TAIL_CHARS:]
+        stdout_tail = redact_agy_text(non_event_text(stdout))[-AGY_MEASURE_STDOUT_TAIL_CHARS:]
 
     measurement = AgyFailureMeasurement(
         returncode=returncode,
