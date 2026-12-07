@@ -900,6 +900,17 @@ def test_trip_breaker_fails_a_subscription_reason_without_its_error(
         service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=error)
 
 
+def test_trip_breaker_disabled_ignores_subscription_reason_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disabled breaker returns early: no hold and no ValueError."""
+    service = _service(monkeypatch, enabled=False)
+
+    service._trip_breaker(_candidate(), SUBSCRIPTION_EXHAUSTED, exc=None)
+
+    assert not get_breaker().snapshot(time.monotonic())
+
+
 def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
     """hold_statuses groups holds by provider and picks the longest TTL."""
     now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
