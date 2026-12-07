@@ -882,8 +882,9 @@ def test_trip_breaker_derives_the_hold_from_the_subscription_error(
     assert entry.consecutive_failures == 0
 
 
+@pytest.mark.parametrize("error", [None, Exception("other")], ids=["no_error", "other_error"])
 def test_trip_breaker_fails_a_subscription_reason_without_its_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: Exception | None
 ) -> None:
     """A subscription reason without a SubscriptionLimitError raises ValueError."""
     monkeypatch.setenv("REPOACH_BREAKER_ENABLED", "true")
@@ -891,10 +892,7 @@ def test_trip_breaker_fails_a_subscription_reason_without_its_error(
     cand = _candidate()
 
     with pytest.raises(ValueError, match="SubscriptionLimitError"):
-        service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=None)
-
-    with pytest.raises(ValueError, match="SubscriptionLimitError"):
-        service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=Exception("other"))
+        service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=error)
 
 
 def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
@@ -935,15 +933,10 @@ def test_status_line_formats_wall_clock() -> None:
     assert line == "claude_code: subscription_exhausted until 13:50 UTC"
 
 
-def test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail(
+def _tailed_chain(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The two None branches of _exhaustion_cause, plus its held-tail branch.
-
-    An empty chain and a chain whose last ref IS the configured tail carry no
-    exhaustion sentence; a chain that lost its tail to a subscription hold
-    returns the D4 sentence naming the tail.
-    """
+) -> tuple[ClaudeProxyService, MessagesRequest, list[ResolvedModel], ModelRef]:
+    """Return a service, a request, its sonnet chain and that chain's tail."""
     for key in ("MODEL", "MODEL_SONNET", "REPOACH_PROXY_DEFAULT_MODEL", "REPOACH_MODEL_SONNET"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("MODEL_SONNET", "nvidia_nim/a/b,open_router/c,claude_code/sonnet")
@@ -956,10 +949,24 @@ def test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail(
     chain = service._model_router.resolve_chain("claude-sonnet-4")
     tail = service._model_router.configured_tail("claude-sonnet-4")
     assert ModelRef.parse(chain[-1].provider_model_ref) == tail
+    return service, request, chain, tail
+
+
+def test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty chain, or one ending on the configured tail, has no sentence."""
+    service, request, chain, _tail = _tailed_chain(monkeypatch)
 
     assert service._exhaustion_cause([], request) is None
     assert service._exhaustion_cause(chain, request) is None
 
+
+def test_exhaustion_cause_names_the_held_tail_the_chain_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chain that lost its tail to a subscription hold returns the D4 sentence."""
+    service, request, chain, tail = _tailed_chain(monkeypatch)
     get_breaker().hold(tail, now=time.monotonic(), ttl_s=3600.0, reason=SUBSCRIPTION_EXHAUSTED)
     sentence = service._exhaustion_cause(chain[:-1], request)
     assert sentence is not None

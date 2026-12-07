@@ -27,7 +27,7 @@ PR #347 introduced the `subscription_exhausted` failover reason and its provider
 2. The dispatcher parses an `HTTPException` detail dict to detect a subscription hold; raise a typed `ChainHeldError` from the service and catch that instead.
 3. `_walk_chain` recomputes the configured tail, queries the breaker and formats the exhaustion sentence; extract that into `_exhaustion_cause(chain, request)`.
 4. `_trip_breaker` takes `hold_s` as a caller-supplied parameter; it should derive the TTL from the `SubscriptionLimitError` itself, or fail when a subscription reason arrives without one, instead of silently using the default TTL.
-5. Add `test_dispatcher_maps_subscription_detail_to_agent_error` covering the subscription branch, the `failure.type` branch, and a non-matching `HTTPException` being re-raised.
+5. Add dispatcher tests covering the subscription branch (`test_dispatcher_maps_subscription_detail_to_agent_error`), the `failure.type` branch, and a non-matching `HTTPException` being re-raised.
 
 ## Context
 
@@ -48,7 +48,7 @@ Measured 2026-12-06 on `origin/develop` `f5779d2`.
 - G2: A typed `ChainHeldError(HTTPException)` carries the hold sentence in a `hold_message` attribute; the service raises it on pre-flight exhaustion; the dispatcher catches it by type.
 - G3: `_exhaustion_cause(chain, request) -> str | None` is a dedicated helper; `_walk_chain` calls it.
 - G4: `_trip_breaker(..., exc: BaseException | None = None)` derives the hold TTL from `exc.ttl_s` when `reason in SUBSCRIPTION_REASONS`, or raises `ValueError` if `exc` is not a `SubscriptionLimitError`.
-- G5: `test_dispatcher_maps_subscription_detail_to_agent_error` exercises the three branches and passes.
+- G5: each of the three dispatcher branches has its own passing test, `test_dispatcher_maps_subscription_detail_to_agent_error` being the `ChainHeldError` one.
 
 ## Non-Goals
 
@@ -156,7 +156,7 @@ flowchart LR
 ## Acceptance Criteria
 
 - [ ] AC1: `pytest -q tests/unit/test_health_breaker.py::test_hold_statuses_groups_by_provider_and_names_the_longest tests/unit/test_claude_code_usage_limit.py::test_review_error_line_and_status_line_name_the_time` → green; `grep -rn "hold_statuses\|status_line" src/repoach/llm_proxy/providers/` → 0 hits.
-- [ ] AC2: `pytest -q tests/unit/test_capability_gateway_dispatcher.py::test_dispatcher_maps_subscription_detail_to_agent_error` → green (covers `ChainHeldError` branch, SSE `failure.type` branch, non-matching `HTTPException` re-raised).
+- [ ] AC2: `pytest -q tests/unit/test_capability_gateway_dispatcher.py::test_dispatcher_maps_subscription_detail_to_agent_error tests/unit/test_capability_gateway_dispatcher.py::test_dispatcher_maps_in_band_subscription_error_to_agent_error tests/unit/test_capability_gateway_dispatcher.py::test_dispatcher_reraises_non_matching_http_exception` → green (one test each: `ChainHeldError` branch, SSE `failure.type` branch, non-matching `HTTPException` re-raised).
 - [ ] AC3: `pytest -q tests/unit/test_claude_code_usage_limit.py::test_a_chain_whose_held_tail_was_filtered_names_the_hold` → green (exercises the extracted `_exhaustion_cause` helper).
 - [ ] AC4: `pytest -q tests/unit/test_health_breaker.py::test_trip_breaker_derives_the_hold_from_the_subscription_error tests/unit/test_health_breaker.py::test_trip_breaker_fails_a_subscription_reason_without_its_error` → green.
 - [ ] AC5: `repoach arch check --base origin/develop` → `edge-honesty: ok`.
