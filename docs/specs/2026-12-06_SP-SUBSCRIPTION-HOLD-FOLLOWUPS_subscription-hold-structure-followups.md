@@ -1,6 +1,6 @@
 ---
 id: SP-SUBSCRIPTION-HOLD-FOLLOWUPS
-title: Subscription-hold follow-ups from #347: presentation beside the breaker, a typed held-chain error, narration out of the walk, TTL paired to its error
+title: "Subscription-hold follow-ups from #347: presentation beside the breaker, a typed held-chain error, narration out of the walk, TTL paired to its error"
 version: 0.1
 status: draft
 author: agent
@@ -59,7 +59,7 @@ Measured 2026-12-06 on `origin/develop` `f5779d2`.
 
 ## Assumptions
 
-- A1: the only call site for `_trip_breaker` with a subscription reason is the generic exception handler in `_stream_with_failover`, which always has the `SubscriptionLimitError` available as `exc`.
+- A1: the only call site for `_trip_breaker` with a subscription reason is the generic exception handler in `_walk_chain`, which always has the `SubscriptionLimitError` available as `exc`.
 - A2: `routes.py` already imports from `repoach.llm_proxy.routing` (`RoutingTable`, `Tier`, `get_breaker`); adding `hold_statuses` there introduces no new cross-owner edge.
 - A3: `agent_dispatcher.py` already imports from `.services` (`ClaudeProxyService`); adding `ChainHeldError` to that import introduces no new edge.
 
@@ -77,9 +77,9 @@ def hold_statuses(
 
 # services.py (addition)
 class ChainHeldError(HTTPException):
-    """A chain whose configured tail is held for a subscription limit (pre-dispatch).
+    """A chain exhausted before dispatch whose configured tail is held for a subscription limit.
 
-    Carries the D4 sentence in ``hold_message`` so the dispatcher maps it without
+    Carries the SP-SUBSCRIPTION-LIMIT-IS-NAMED D4 sentence in ``hold_message`` so the dispatcher maps it without
     parsing the HTTP detail dict; on the wire it is the same 502 with
     ``{"error": "subscription_exhausted", "message": ...}``.
     """
@@ -113,25 +113,25 @@ def _exhaustion_cause(
 
 1. A `claude` CLI usage-limit answer arrives. The failover classifies it as `subscription_exhausted`. The exception handler passes the exception through to `self._trip_breaker(candidate, SUBSCRIPTION_EXHAUSTED, chain=chain, exc=exc)`.
 2. `_trip_breaker` sees `reason in SUBSCRIPTION_REASONS`, checks `isinstance(exc, SubscriptionLimitError)`; if not, logs the bound exc with the reason and raises `ValueError`; otherwise calls `self._hold_provider(ref, reason, exc.ttl_s)` and returns early.
-3. On a later request whose chain is entirely held, `create_message` pre-flights, builds the hold sentence via `_subscription_hold_sentence`, and raises `ChainHeldError(message=subscription, headers=retry_after)`. FastAPI renders the same 502 body.
+3. On a later request whose pre-flight finds no dispatchable candidate and whose configured tail is held for a subscription limit, `create_message` builds the hold sentence via `_subscription_hold_sentence` and raises `ChainHeldError(message=subscription, headers=retry_after)`. FastAPI renders the same 502 body.
 4. The agent dispatcher catches `ChainHeldError`, returns `_subscription_response(request, exc.hold_message, started_ms)` with `AgentError.code = subscription_exhausted`.
-5. If the walk exhausts without serving content and the last tried ref was not the configured tail (some refs were held/skipped), `_walk_chain` calls `self._exhaustion_cause(chain, original_request)` and yields the sentence as an in-band SSE `error` event with `type = subscription_exhausted`. The dispatcher's `failure.type` branch maps it to the same `AgentError`.
+5. If the walk exhausts its chain (not on the dispatch budget) and no candidate in it answered a usage limit, `_walk_chain` calls `self._exhaustion_cause(chain, original_request)`. The helper returns a sentence only when the walked chain does not end on the configured tail (e.g. the tail was filtered out as held) and that tail is held for a subscription limit; `_walk_chain` yields it as an in-band SSE `error` event with `type = subscription_exhausted`. The dispatcher's `failure.type` branch maps it to the same `AgentError`.
 6. `/health` calls `hold_statuses(breaker_entries)` from the routing package, which groups by provider and picks the longest remaining TTL, returning `{"provider", "reason", "until", "line"}` where `line` uses `status_line` (which uses `wall_clock`).
 
 ### Edge cases
 
-- If `_trip_breaker` is called with a subscription reason but `exc` is `None` or not a `SubscriptionLimitError`, it raises `ValueError("subscription reason ... arrived without a SubscriptionLimitError")`. This fails the dispatch and surfaces a 500 — a programming error, not a recoverable path.
+- If `_trip_breaker` is called with a subscription reason but `exc` is `None` or not a `SubscriptionLimitError`, it raises `ValueError("subscription reason ... arrived without a SubscriptionLimitError")`. Raised mid-walk, it propagates out of the SSE generator and aborts the stream — a programming error, not a recoverable path.
 
 ### Failure scenarios
 
-- A `SubscriptionLimitError` with `ttl_s` already past (`defaulted=True`) still holds for the default TTL; `hold_provider` receives the capped `ttl_s`.
+- A usage-limit answer whose reset time is already past (`defaulted=True`) still holds for the default TTL; `_hold_provider` receives the capped `ttl_s`.
 - The breaker disabled (`breaker_enabled=false`): `_trip_breaker` returns early, no hold, no exception — pre-flight sees no tripped refs and dispatches normally.
 
 ## Architecture Impact
 
 - Removes cross-owner edge: `api/routes.py` -> `providers/claude_code/usage_limit.py` (the `hold_statuses` import).
 - `api/routes.py` already depends on `repoach.llm_proxy.routing`; importing `hold_statuses` from the same package introduces no new edge.
-- `routing/breaker.py` (owned by SP-PROXY-STATE-PERSIST) gains two pure presentation functions; they use only `Iterable`, `datetime`, `timedelta`, and local symbols (`SUBSCRIPTION_EXHAUSTED`, `wall_clock`, `wall_now`).
+- `routing/breaker.py` (owned by SP-PROXY-STATE-PERSIST) gains two presentation functions; they use only `Iterable`, `datetime`, `timedelta`, and local symbols (`SUBSCRIPTION_EXHAUSTED`, `wall_clock`, `wall_now`).
 - `agent_dispatcher.py` catches a typed exception from `.services` (already imported).
 - No new cycle.
 
@@ -145,11 +145,11 @@ flowchart LR
         SL[status_line]
     end
     API[api/routes.py] -->|import| HS
-    API -->|import| SL
-    Usage[providers/claude_code/usage_limit.py] -.->|no longer imports| Routing[routing/breaker.py]
+    HS -->|calls| SL
+    API -.->|no longer imports| Usage[providers/claude_code/usage_limit.py]
     Svc[api/services.py] -->|raise| CH[ChainHeldError]
     Disp[api/agent_dispatcher.py] -->|catch| CH
-    Svc -->|_trip_breaker(exc=)| Exc[SubscriptionLimitError.ttl_s]
+    Svc -->|"_trip_breaker(exc=)"| Exc[SubscriptionLimitError.ttl_s]
     Walk[_walk_chain] -->|calls| EC[_exhaustion_cause]
 ```
 
