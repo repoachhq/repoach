@@ -321,3 +321,16 @@ def test_sidecar_step_fails_closed_when_the_keys_path_reappears(tmp_path: Path, 
     assert not (runner_temp / "seen_keys").exists()
     assert not (runner_temp / "job_proxy_provider.env").is_symlink()
     assert "proxy_ready=true" not in _step_output(tmp_path)
+
+
+def test_sidecar_run_blocks_are_identical_apart_from_proxy_ready() -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC15: ``review`` and ``auto_fix`` carry
+    the same keys-file lifecycle, so a provider cannot be added to one job
+    only. The single difference is the ``proxy_ready`` output of ``review``."""
+    runs = {}
+    for job in _PROXY_JOBS:
+        steps = _steps(_AUTO_REVIEW, job)
+        runs[job] = steps[_named(steps, "Start LLM proxy sidecar")]["run"].splitlines()
+    ready = 'echo "proxy_ready=true" >> "$GITHUB_OUTPUT"'
+    assert runs["review"].count(ready) == 1
+    assert [line for line in runs["review"] if line != ready] == runs["auto_fix"]
