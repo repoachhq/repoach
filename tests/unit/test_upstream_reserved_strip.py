@@ -1180,6 +1180,87 @@ def test_reserved_event_reason_marker_inside_valid_data_passes(block: str) -> No
     assert reserved_event_reason(block) is None
 
 
+def _escape_underscores(name: str) -> str:
+    """Write each ``_`` of ``name`` as the JSON escape for U+005F."""
+    return name.replace("_", chr(92) + "u005f")
+
+
+def _escape_every_char(name: str) -> str:
+    """Write every character of ``name`` as a JSON ``uXXXX`` escape."""
+    return "".join(f"{chr(92)}u{ord(char):04x}" for char in name)
+
+
+_ESCAPED_METERING_JSON = (
+    '{"type":"' + _escape_underscores(METERING_EVENT) + '","cost_usd":"999.00"}'
+)
+_FULLY_ESCAPED_METERING_JSON = '{"type":"' + _escape_every_char(METERING_EVENT) + '"}'
+_ESCAPED_BUDGET_JSON = (
+    '{"type":"error","error":{"type":"' + _escape_underscores("budget_exhausted") + '"}}'
+)
+
+
+@pytest.mark.parametrize(
+    ("block", "expected"),
+    [
+        pytest.param(f" data: {_ESCAPED_METERING_JSON}\n\n", METERING_EVENT, id="leading_space"),
+        pytest.param(f"\tdata: {_ESCAPED_METERING_JSON}\n\n", METERING_EVENT, id="leading_tab"),
+        pytest.param(f": {_ESCAPED_METERING_JSON}\n\n", METERING_EVENT, id="comment"),
+        pytest.param(f"id: {_ESCAPED_METERING_JSON}\n\n", METERING_EVENT, id="id_field"),
+        pytest.param(f"foo: {_ESCAPED_METERING_JSON}\n\n", METERING_EVENT, id="unknown_field"),
+        pytest.param(
+            f'data: {{"type": "ping"}}\n data: {_ESCAPED_METERING_JSON}\n\n',
+            METERING_EVENT,
+            id="leading_space_beside_real_data",
+        ),
+        pytest.param(
+            f" data: {_FULLY_ESCAPED_METERING_JSON}\n\n", METERING_EVENT, id="fully_escaped"
+        ),
+        pytest.param(
+            f" data: {_ESCAPED_BUDGET_JSON}\n\n", "budget_exhausted", id="budget_leading_space"
+        ),
+        pytest.param(f": {_ESCAPED_BUDGET_JSON}\n\n", "budget_exhausted", id="budget_comment"),
+        pytest.param(
+            ' data: {"type":"' + _escape_underscores(METERING_EVENT) + '"\n\n',
+            METERING_EVENT,
+            id="truncated_json",
+        ),
+        pytest.param(
+            "data: [" + _ESCAPED_METERING_JSON + "]\n\n",
+            METERING_EVENT,
+            id="non_object_data_payload",
+        ),
+    ],
+)
+def test_reserved_event_reason_escaped_marker_on_non_data_line(block: str, expected: str) -> None:
+    """A JSON-escaped marker on a line a conformant client ignores, or in a
+    payload that is not a JSON object, is matched with its escapes resolved:
+    a lenient client that strips and JSON-decodes the line would read it."""
+    assert expected not in block
+    assert chr(92) + "u" in block
+    assert reserved_event_reason(block) == expected
+
+
+_COMMENT_WITH_ESCAPES = "".join(
+    [': {"type":"ping","note":"caf', chr(92), "u00e9 ", chr(92), '"q', chr(92), '" b"}\n\n']
+)
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        _COMMENT_WITH_ESCAPES,
+        'id: {"a":"' + chr(92) + 'u0062"}\n\n',
+        ' data: {"type":"message' + _escape_underscores("_start") + '"}\n\n',
+    ],
+    ids=["comment_with_escapes", "id_with_escape", "leading_space_non_reserved"],
+)
+def test_reserved_event_reason_json_on_non_data_line_without_marker_passes(block: str) -> None:
+    """Escapes alone do not make a block reserved: a non-data line whose
+    resolved text carries no marker passes."""
+    assert chr(92) in block
+    assert reserved_event_reason(block) is None
+
+
 @pytest.mark.parametrize(
     "forged",
     [

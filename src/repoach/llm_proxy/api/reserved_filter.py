@@ -16,6 +16,7 @@ v0.4).
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -136,7 +137,9 @@ def _classify_block(block: str) -> _BlockVerdict:
     (v0.3): an ``event`` value, or a line a conformant client ignores but a
     lenient one may read as data, such as `` data:`` after a leading space,
     tab or form feed, or ``data:`` after a U+2028 inside an ``event`` line.
-    A legitimate upstream carries text only in ``data`` values.
+    Both marker checks also match a JSON-escaped marker such as
+    ``repoach\\u005fmetering`` (v0.4). A legitimate upstream carries text
+    only in ``data`` values.
 
     Args:
         block: One complete SSE event, separator included.
@@ -172,8 +175,43 @@ def _classify_block(block: str) -> _BlockVerdict:
     return _BlockVerdict(reason=None, malformed=malformed)
 
 
+_JSON_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(.))", re.DOTALL)
+"""One JSON string escape: ``\\uXXXX`` or a backslash before one character."""
+
+_JSON_SHORT_ESCAPES: dict[str, str] = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+"""The one-character JSON escapes that do not stand for the character itself."""
+
+
+def _resolve_json_escapes(text: str) -> str:
+    """Resolve the JSON string escapes in ``text``, left to right.
+
+    A JSON decoder reads ``repoach\\u005fmetering`` as ``repoach_metering``;
+    the classifier must see the name the same way. Escapes are resolved with
+    a regex, not :func:`json.loads`, so a value that is not valid JSON is
+    resolved too and nothing can raise.
+
+    Args:
+        text: A block or one of its lines.
+
+    Returns:
+        ``text`` with every escape replaced by the character it stands for.
+    """
+
+    def resolve(match: re.Match[str]) -> str:
+        code, char = match.groups()
+        if code is not None:
+            return chr(int(code, 16))
+        return _JSON_SHORT_ESCAPES.get(char, char)
+
+    return _JSON_ESCAPE.sub(resolve, text)
+
+
 def _first_reserved_marker(text: str) -> str | None:
     """Return the first reserved marker ``text`` contains, metering first.
+
+    ``text`` is searched raw and, when it holds a backslash, with its JSON
+    escapes resolved, so ``repoach\\u005fmetering`` is found
+    (SP-STRIP-RESERVED-EVENTS v0.4).
 
     Args:
         text: A block or one of its lines.
@@ -181,8 +219,9 @@ def _first_reserved_marker(text: str) -> str | None:
     Returns:
         The marker, or None when ``text`` contains none.
     """
+    candidates = (text, _resolve_json_escapes(text)) if "\\" in text else (text,)
     for marker in _RESERVED_MARKERS:
-        if marker in text:
+        if any(marker in candidate for candidate in candidates):
             return marker
     return None
 
