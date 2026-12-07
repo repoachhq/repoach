@@ -1,7 +1,7 @@
 ---
 id: SP-STRIP-RESERVED-EVENTS
 title: Reserved gateway event types are stripped from upstream streams at the walk boundary
-version: 0.4
+version: 0.5
 status: approved
 author: agent
 created: 2026-12-06
@@ -21,6 +21,7 @@ constraints: {}
 
 ## Changelog
 
+- v0.5 (2026-12-07): PR #385 review round 7. One helper opens every filtered provider stream, drop warnings are capped per stream, JSON payloads that overflow the decoder fail closed; see "Amendments (v0.5)". AC19-AC23.
 - v0.4 (2026-12-07): PR #385 review round 6. Status `approved`: the owner approved this spec on 2026-12-06 18:20, before the implementation; the frontmatter had not been updated. `owns.code` names the three modules this spec creates (`llm_proxy/sse.py`, `api/models/reserved.py`, `api/reserved_filter.py`). Behaviour and layout changes are in "Amendments (v0.4)".
 - v0.3 (2026-12-07): one SSE parser for the filter and the dispatcher; see "Amendments (v0.3)".
 - v0.2 (2026-12-07): fail-closed classifier, incremental scan, stream close, first-byte deadline contract; see "Amendments (v0.2)".
@@ -179,6 +180,11 @@ flowchart TD
 - [ ] AC16: a candidate whose upstream sends only reserved events within `first_byte_deadline_s` is failed by the deadline (`first_byte_timeout`) and the walk serves the next candidate. Selector: `tests/unit/test_upstream_reserved_strip.py::test_first_byte_deadline_fails_over_when_only_reserved_events_arrive`
 - [ ] AC17: the dispatcher's aggregator decodes an event whose JSON payload spans several `data` lines. Selector: `tests/unit/test_upstream_reserved_strip.py::test_aggregate_sse_stream_decodes_multi_line_data_payload`
 - [ ] AC18: the budget refusal names have one source, `llm_proxy/budget_refusals.py`, and `GATEWAY_ERROR_TYPES` is built from it. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_gateway_error_types_matches_budget_refusals`, `tests/unit/test_upstream_reserved_strip.py::test_budget_refusals_have_one_source`
+- [ ] AC19: every `provider.stream_response` call in `services.py` sits inside `_open_filtered_stream`, and the primary attempt and the budget retry both open their stream through it. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_services_opens_provider_streams_only_through_the_filter_helper`, `tests/unit/test_upstream_reserved_strip.py::test_primary_and_budget_retry_open_streams_through_the_filter_helper`
+- [ ] AC20: a stream that drops more than 5 reserved blocks logs the first 5 drops at WARNING and one `UPSTREAM_RESERVED_EVENT_DROP_SUMMARY` line when it ends, whether it ends at stream end, by `aclose()`, by a cancel, by an overflow or by an upstream error; a stream with 5 drops or fewer logs no summary. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_caps_drop_warnings_per_stream`, `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_logs_drop_summary_when_stream_ends_early`, `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_logs_no_drop_summary_at_or_below_cap`
+- [ ] AC21: a `data` payload the JSON decoder refuses with a `ValueError` other than a decode error (an integer over the interpreter's digit limit) or a `RecursionError` (deep nesting) raises nothing out of the classifier, the filter or the dispatcher: with a reserved marker it is dropped and logged, without one it is relayed byte-identical and the dispatcher skips it. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_unparseable_hostile_payload_with_marker_is_dropped`, `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_unparseable_hostile_payload_without_marker_is_relayed`
+- [ ] AC22: a stream that ends right after a separator ending on CR (`\r\r`, `\r\n\r`) flushes the held final event at stream end: a kept event byte-identical, a forged one dropped, whole and byte by byte. Selector: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_stream_ending_on_cr_separator`
+- [ ] AC23: a cancel of the consumer closes the upstream stream; an upstream that raises mid-event propagates its error and the partial tail is not relayed. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_closes_upstream_on_cancel`, `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_propagates_upstream_error_without_flushing_partial_tail`
 
 ## Open Questions
 
@@ -302,3 +308,50 @@ flowchart TD
   leaf is neither `reserved.py` nor `metering.py`.
 - **Log format.** The v0.2 debug line carries `reserved=...` between
   `candidate` and `error`, as the code has logged since v0.2.
+
+## Amendments (v0.5, 2026-12-07: review round 7 on PR #385 at 125f4d7)
+
+- **One helper opens every filtered provider stream.** The primary attempt
+  of the walk and the budget retry each called `provider.stream_response`
+  and wrapped the result in `strip_reserved_events` by hand, so a new
+  dispatch path could open a provider stream and skip the trust boundary.
+  `services.py` now has `_open_filtered_stream(provider, request, *,
+  input_tokens, request_id, dispatch_id, candidate)`, which opens the
+  stream and returns it wrapped; both sites call it, and a test reads the
+  module's syntax tree and fails when a `stream_response` call sits
+  anywhere else in `services.py`. No behaviour changes.
+- **Drop warnings are capped per stream.** v0.1 logged one WARNING per
+  dropped block, so an upstream sending many tiny forged blocks (a 21-byte
+  `: repoach_metering` comment becomes a ~150-byte WARNING line) controlled
+  the volume of WARNING logs. Each stream now logs its first
+  `_LOGGED_DROPS_PER_STREAM = 5` drops with the G4 line
+  `UPSTREAM_RESERVED_EVENT_DROPPED ...`, unchanged. Later drops log
+  nothing on their own; when the stream ends, by stream end, `aclose()`,
+  a cancel, the overflow raise or an upstream error, one WARNING line
+  `UPSTREAM_RESERVED_EVENT_DROP_SUMMARY dispatch_id=... candidate=...
+  dropped=<total> logged=5 suppressed=<total - 5> suppressed_bytes=...
+  by_type=<type>:<count>,...` (all drops of the stream per reserved type,
+  sorted by type name) records them. A stream with 5 drops or fewer logs
+  no summary. Detection and the drop itself are unchanged; the
+  `UPSTREAM_SSE_MALFORMED_DATA` debug line is unchanged too (debug level).
+  Five keeps a whole forged sequence of the AC6 kind (metering plus
+  refusal, a few events) fully logged while bounding a flood to six lines
+  per stream.
+- **Payloads that overflow the JSON decoder fail closed.**
+  `sse.decode_json_object` caught `json.JSONDecodeError` only. A `data`
+  payload with an integer over the interpreter's digit limit (4300 digits)
+  makes `json.loads` raise a plain `ValueError`, and deep nesting makes it
+  raise `RecursionError`. Both escaped the classifier, the filter and the
+  dispatcher (measured at 125f4d7: the classifier, the filter and
+  `decode_sse_data` all raised). The filter's raise reaches the walk, which
+  fails the candidate before the peek and ends the relayed stream after
+  it; the dispatcher's raise escapes `_parse_sse_data`. Now
+  `decode_json_object` returns any `ValueError` or `RecursionError` as the
+  decode error, like a `JSONDecodeError`, so the block takes the v0.2 rule
+  4 path: with a reserved marker it is dropped and logged
+  (`UPSTREAM_SSE_MALFORMED_DATA` names the error), without one it is
+  relayed and the dispatcher skips it with its debug line. No exception
+  bypasses the filter.
+- **Tests only.** Separators ending the stream on CR (`\r\r`, `\r\n\r`),
+  the cancel path of the stream close and an upstream error mid-event
+  gain tests (AC22, AC23); the code already behaved as v0.2 states.
