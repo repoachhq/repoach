@@ -16,7 +16,11 @@ default: ``github-actions[bot]`` on GitHub, empty on GitLab — a GitLab
 run must name its bot, or trust no marker.  The merge identity is
 resolved here and injected into both forges: ``REPOACH_MERGE_ACTOR``
 (:attr:`~repoach.core.config.Settings.merge_actor`) by default, empty
-trusting nobody new (SP-FORGE-MARKER-TRUST).
+trusting nobody new (SP-FORGE-MARKER-TRUST).  One value serves both
+forges, so ``REPOACH_MERGE_ACTOR`` must name an account that exists on
+the selected forge and that the operator controls: a GitHub App login
+``name[bot]`` cannot be registered on GitLab, a plain name can, and
+whoever holds it there can write a trusted merge-attempts note.
 """
 
 from __future__ import annotations

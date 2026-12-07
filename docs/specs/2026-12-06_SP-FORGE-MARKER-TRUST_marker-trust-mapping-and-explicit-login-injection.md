@@ -1,11 +1,11 @@
 ---
 id: SP-FORGE-MARKER-TRUST
 title: Forge marker trust mapping and explicit login injection
-version: 0.1
+version: 0.2
 status: draft
 author: coder
 created: 2026-12-06
-updated: 2026-12-06
+updated: 2026-12-07
 owns:
   code: []                            # src/repoach/forge/ remains owned by SP-UNIVERSAL-FORGE
   resources: []
@@ -16,12 +16,31 @@ constraints: {}
 
 # SP-FORGE-MARKER-TRUST: Forge marker trust mapping and explicit login injection
 
+## Amendment (0.2, 2026-12-07)
+
+Review of PR #386.
+
+- D1: Behavior 4 is the rule. ``marker_trust_logins`` returns the empty
+  set when the bot login is empty, before reading any role login. This
+  narrows SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9 in that one case: a
+  merge identity is no longer trusted without a bot login.
+- D2: G2 stands, both forges receive the merge identity. This replaces
+  D9's "the GitLab forge is unchanged". See the Operator note; no
+  per-forge setting is added here.
+- D3: ``GitLabForge._is_marker_author`` is the adapter's one marker trust
+  call site, like GitHub's.
+- D4: ``MARKER_TRUST_ROLES`` is a read-only mapping.
+- D5: the constructors keep their empty defaults; a test holds that
+  production code builds forges only through ``select_forge``.
+- D6: an empty ``merge_username`` override disables
+  ``REPOACH_MERGE_ACTOR``, held by a test.
+
 ## Intent
 
 Move the hard-coded trust rule for the merge-attempts marker from the
 GitHub adapter into a protocol-level mapping, and make both the review-bot
 login and the merge identity login explicit constructor arguments that the
-factory injects, so neither adapter reads global settings directly.
+factory injects, so neither adapter's constructor reads global settings.
 
 ## Context
 
@@ -48,16 +67,19 @@ resolves the merge identity and injects both.
   build a per-role login map at construction time.
 - G3: Neither adapter calls :func:`~repoach.core.config.get_settings` in
   its constructor; trust decisions are driven solely by the injected
-  logins (fail-closed: an empty login admits nobody).
+  logins (fail-closed: an empty bot login admits nobody, an empty role
+  login adds nobody).
 - G4: The factory resolves ``REPOACH_MERGE_ACTOR`` (or a caller override)
   and injects it alongside the bot login into both forges.
 
 ## Non-Goals
 
 - NG1: Changing the branch-default settings reads in
-  :meth:`GitHubForge.open_pull_requests` (line 899, uses
+  :meth:`GitHubForge._pr_create` (reached from
+  :meth:`GitHubForge.create_pull_request`, uses
   :attr:`~repoach.core.config.Settings.release_branch`) or
-  :meth:`GitHubForge.ci_status` (line 1754, uses
+  :meth:`GitHubForge._required_check_names` (reached from
+  :meth:`GitHubForge.ci_status`, uses
   :attr:`~repoach.core.config.Settings.integration_branch`). Those are
   separate concerns.
 - NG2: Modifying the CI workflow gate for the App token mint step
@@ -79,12 +101,14 @@ resolves the merge identity and injects both.
 
 ```python
 MERGE_IDENTITY_ROLE = "merge"
-MARKER_TRUST_ROLES: dict[str, str] = {MERGE_ATTEMPTS_MARKER: MERGE_IDENTITY_ROLE}
+MARKER_TRUST_ROLES: Mapping[str, str] = MappingProxyType(
+    {MERGE_ATTEMPTS_MARKER: MERGE_IDENTITY_ROLE}
+)
 
 def marker_trust_logins(
     bot_username: str, marker: str, role_logins: Mapping[str, str]
 ) -> frozenset[str]:
-    """Every non-empty login admitted for ``marker``."""
+    """Logins admitted for ``marker``; empty when ``bot_username`` is."""
 
 def marker_author(
     bot_username: str, author: str, marker: str, role_logins: Mapping[str, str]
@@ -158,10 +182,10 @@ def select_forge(
 
 1. The caller (factory or test) supplies ``bot_login`` / ``bot_username``
    and ``merge_login`` / ``merge_username`` at construction.
-2. The adapter builds ``self._role_logins = {MERGE_IDENTITY_ROLE:
+2. The constructor builds ``self._role_logins = {MERGE_IDENTITY_ROLE:
    merge_login}`` and never reads :func:`~repoach.core.config.get_settings`.
 3. :meth:`GitHubForge._is_marker_author` and
-   :meth:`GitLabForge._marked_notes` both delegate to
+   :meth:`GitLabForge._is_marker_author` both delegate to
    :func:`~repoach.forge.protocol.marker_author`.
 
 ### Edge cases
@@ -173,6 +197,14 @@ def select_forge(
 - When ``merge_login`` is empty (default or explicit), the merge
   identity is not trusted even if the environment sets
   ``REPOACH_MERGE_ACTOR``.
+
+### Operator note
+
+``REPOACH_MERGE_ACTOR`` is one value injected into whichever forge is
+selected. It must name an account that exists on that forge and that the
+operator controls. A GitHub App login ``name[bot]`` cannot be registered
+on GitLab; a plain name can, and whoever holds it there can write a
+trusted merge-attempts note.
 
 ## Architecture Impact
 
@@ -186,6 +218,9 @@ def select_forge(
 - New cross-module import: ``repoach.forge.select`` imports
   ``repoach.core.config.get_settings`` (already present in
   ``repoach.forge.github``; no new forbidden edge).
+- Only the adapters' constructors stopped reading settings. The factory's
+  ``get_settings`` call is the one such read on the construction path;
+  the method reads of ``repoach.forge.github`` named in NG1 remain.
 
 ## Acceptance Criteria
 
@@ -193,8 +228,13 @@ def select_forge(
   ``MERGE_ATTEMPTS_MARKER`` → ``merge``; ``ARCHIVE_MARKER`` absent.
   → ``tests/unit/test_forge_marker_trust.py::test_only_the_merge_attempts_marker_maps_an_extra_role``
 - [ ] AC2: ``marker_trust_logins`` admits the bot for every marker, adds
-  the role login only for the mapped marker, and fails closed on empty
-  logins. → ``tests/unit/test_forge_marker_trust.py`` (four tests).
+  the role login only for the mapped marker, and admits nobody when the
+  bot login is empty, on both forges. →
+  ``tests/unit/test_forge_marker_trust.py::test_marker_trust_logins_admits_the_bot_for_every_marker``,
+  ``tests/unit/test_forge_marker_trust.py::test_role_login_is_admitted_for_the_mapped_marker_only``,
+  ``tests/unit/test_forge_marker_trust.py::test_marker_trust_logins_fails_closed_on_empty_logins``,
+  ``tests/unit/test_forge_marked_comments.py::test_an_empty_bot_login_trusts_no_marker_on_either_forge``,
+  ``tests/unit/test_forge_github.py::test_merge_attempts_marker_ignores_comments_without_author``
 - [ ] AC3: ``marker_author`` never matches an empty author or a
   stranger; matches the merge identity only for the mapped marker.
   → ``tests/unit/test_forge_marker_trust.py::test_marker_author_never_matches_an_empty_author``
@@ -215,6 +255,16 @@ def select_forge(
   merge-attempts marker only; with empty merge login they admit nobody
   new. →
   ``tests/unit/test_forge_marked_comments.py::test_the_merge_attempts_marker_trusts_the_injected_merge_identity``
+- [ ] AC9: A GitLab note without an author is never trusted. →
+  ``tests/unit/test_forge_marked_comments.py::test_gitlab_note_without_author_never_trusted``
+- [ ] AC10: ``MARKER_TRUST_ROLES`` refuses assignment. →
+  ``tests/unit/test_forge_marker_trust.py::test_marker_trust_roles_is_read_only``
+- [ ] AC11: Production code builds forges only in
+  ``repoach.forge.select``. →
+  ``tests/unit/test_forge_select.py::test_production_code_builds_forges_only_through_select_forge``
+- [ ] AC12: An empty ``merge_username`` override disables
+  ``REPOACH_MERGE_ACTOR``. →
+  ``tests/unit/test_forge_select.py::test_an_empty_merge_username_override_disables_the_environment_actor``
 
 ## Open Questions
 
