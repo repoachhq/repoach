@@ -16,8 +16,9 @@ import pytest
 from typer.testing import CliRunner
 
 from repoach.cli.main import app
+from repoach.gates.languages import Language
 from repoach.gates.typescript import install_command
-from repoach.gates.verifiers import node_install_hint
+from repoach.gates.verifiers import missing_toolchain_install_hints, node_install_hint
 
 
 @pytest.mark.parametrize(
@@ -73,6 +74,30 @@ def test_doctor_gates_prints_one_install_line(
     ]
 
 
+def test_missing_toolchain_install_hints_pins_every_language_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    expected = {
+        Language.PYTHON: {
+            "ruff": "python -m pip install ruff",
+            "pytest": "python -m pip install pytest",
+        },
+        Language.GO: {"go": "https://go.dev/doc/install"},
+        Language.RUST: {"cargo": "https://rustup.rs/"},
+        Language.VERILOG: {"verilator": "https://verilator.org/guide/latest/install.html"},
+        Language.C: {"gcc": "https://gcc.gnu.org/install/"},
+        Language.SHELL: {
+            "bash": "https://www.gnu.org/software/bash/",
+            "shellcheck": "https://github.com/koalaman/shellcheck#installing",
+        },
+    }
+    for language, hints in expected.items():
+        assert missing_toolchain_install_hints(language) == tuple(hints.items())
+    for language in (Language.TYPESCRIPT, Language.JAVASCRIPT, Language.YAML, Language.MARKDOWN):
+        assert missing_toolchain_install_hints(language) == ()
+
+
 def _doctor_with_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -120,13 +145,50 @@ def test_doctor_gates_hints_for_missing_toolchains(
         assert not any(line.startswith(f"  {binary}_install=") for line in lines)
 
 
+@pytest.mark.parametrize("installed", [set(), {"shellcheck"}, {"bash", "gcc", "verilator"}])
+def test_doctor_gates_hints_for_missing_shell_c_verilog_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: set[str]
+) -> None:
+    lines = _doctor_with_tools(tmp_path, monkeypatch, '"shell", "c", "verilog"', installed)
+
+    for language, hints in (
+        (
+            "shell",
+            {
+                "bash": "https://www.gnu.org/software/bash/",
+                "shellcheck": "https://github.com/koalaman/shellcheck#installing",
+            },
+        ),
+        ("c", {"gcc": "https://gcc.gnu.org/install/"}),
+        ("verilog", {"verilator": "https://verilator.org/guide/latest/install.html"}),
+    ):
+        index = next(i for i, line in enumerate(lines) if line.startswith(language + " "))
+        expected = [
+            f"  {binary}_install=missing: {binary} -- install: {hint}"
+            for binary, hint in hints.items()
+            if binary not in installed
+        ]
+        assert lines[index + 1 : index + 1 + len(expected)] == expected
+    for binary in installed:
+        assert not any(line.startswith(f"  {binary}_install=") for line in lines)
+
+
 def test_doctor_gates_omits_hints_for_undeclared_languages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lines = _doctor_with_tools(tmp_path, monkeypatch, '"typescript"')
     assert not any(
         line.lstrip().startswith(
-            ("ruff_install=", "pytest_install=", "go_install=", "cargo_install=")
+            (
+                "ruff_install=",
+                "pytest_install=",
+                "go_install=",
+                "cargo_install=",
+                "bash_install=",
+                "shellcheck_install=",
+                "gcc_install=",
+                "verilator_install=",
+            )
         )
         for line in lines
     )
