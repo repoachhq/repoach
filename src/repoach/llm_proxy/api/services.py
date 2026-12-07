@@ -94,7 +94,7 @@ the provider is healthy."""
 
 
 class ChainHeldError(HTTPException):
-    """A chain whose configured tail is held for a subscription limit (pre-dispatch).
+    """A chain exhausted before dispatch whose configured tail is held for a subscription limit.
 
     Carries the sentence defined by SP-SUBSCRIPTION-LIMIT-IS-NAMED D4 in
     ``hold_message`` so the dispatcher maps it without parsing the HTTP detail
@@ -667,9 +667,11 @@ class ClaudeProxyService:
     ) -> str | None:
         """Return the subscription-hold sentence an exhausted walk ends with, else None.
 
-        When the walk's last candidate is not the configured tail (earlier
-        refs were skipped or failed), a hold on the tail explains the
-        exhaustion; the sentence names it (SP-SUBSCRIPTION-LIMIT-IS-NAMED D4).
+        When the walked chain does not end on the configured tail (e.g. the
+        tail was filtered out as held), a subscription hold on the tail
+        explains the exhaustion; the sentence names it
+        (SP-SUBSCRIPTION-LIMIT-IS-NAMED D4). An empty chain, or one ending
+        on the tail, returns None.
         """
         if not chain:
             return None
@@ -735,13 +737,19 @@ class ClaudeProxyService:
            TTL is the quarantine one.
 
         A subscription-class reason (:data:`SUBSCRIPTION_REASONS`) comes
-        first: the hold TTL is derived from the ``SubscriptionLimitError``
-        passed as ``exc``. If ``exc`` is not a ``SubscriptionLimitError``,
-        the bound ``exc`` is logged with the reason and a ``ValueError`` is
-        raised — a subscription reason without its error is a programming
-        error (SP-SUBSCRIPTION-HOLD-FOLLOWUPS).
+        first: every configured ref of the provider is held by
+        :meth:`_hold_provider` for the ``ttl_s`` of the
+        ``SubscriptionLimitError`` passed as ``exc``, with no strike
+        counted (SP-SUBSCRIPTION-LIMIT-IS-NAMED).
 
         Closes the health loop — see :mod:`repoach.llm_proxy.routing.breaker`.
+
+        Raises:
+            ValueError: The breaker is enabled, ``reason`` is a
+                subscription reason and ``exc`` is not a
+                ``SubscriptionLimitError``. The reason and ``exc`` are
+                logged first: this is a programming error
+                (SP-SUBSCRIPTION-HOLD-FOLLOWUPS).
         """
         if not self._settings.breaker_enabled:
             return
