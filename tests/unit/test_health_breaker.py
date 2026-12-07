@@ -891,13 +891,15 @@ def test_trip_breaker_derives_the_hold_from_the_subscription_error(
 def test_trip_breaker_fails_a_subscription_reason_without_its_error(
     monkeypatch: pytest.MonkeyPatch, error: Exception | None
 ) -> None:
-    """A subscription reason without a SubscriptionLimitError raises ValueError."""
+    """A subscription reason without its error raises and leaves the breaker empty."""
     monkeypatch.setenv("REPOACH_BREAKER_ENABLED", "true")
     service = _service(monkeypatch, enabled=True)
     cand = _candidate()
 
     with pytest.raises(ValueError, match="SubscriptionLimitError"):
         service._trip_breaker(cand, SUBSCRIPTION_EXHAUSTED, exc=error)
+
+    assert not get_breaker().snapshot(time.monotonic())
 
 
 def test_trip_breaker_disabled_ignores_subscription_reason_without_error(
