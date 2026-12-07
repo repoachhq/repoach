@@ -55,7 +55,7 @@ from .models.anthropic import MessagesRequest, TokenCountRequest
 from .models.responses import TokenCountResponse
 from .reserved_filter import strip_reserved_events
 
-__all__ = ["ClaudeProxyService", "compute_credits_gate_skip_models"]
+__all__ = ["ChainHeldError", "ClaudeProxyService", "compute_credits_gate_skip_models"]
 
 OUTPUT_CAP_REASON = "output_cap_exceeded"
 """The failover reason of a reply that outgrew its output cap (SP-REVIEW-SURVIVES-TRANSPORT-FAILURES D6)."""
@@ -91,6 +91,29 @@ the chains fell back to providers without credits. A rejected request
 still fails over, since the next candidate may accept the same request,
 but it strikes nothing: the same request would be rejected again, and
 the provider is healthy."""
+
+
+class ChainHeldError(HTTPException):
+    """A chain exhausted before dispatch whose configured tail is held for a subscription limit.
+
+    Carries the sentence defined by SP-SUBSCRIPTION-LIMIT-IS-NAMED D4 in
+    ``hold_message`` so the dispatcher maps it without parsing the HTTP detail
+    dict; on the wire it is the same 502 with
+    ``{"error": "subscription_exhausted", "message": ...}``.
+
+    Args:
+        message: The hold sentence (SP-SUBSCRIPTION-LIMIT-IS-NAMED D4) placed
+            in both the wire detail and ``hold_message``.
+        headers: Optional response headers, e.g. ``{"Retry-After": ...}``.
+    """
+
+    def __init__(self, *, message: str, headers: dict[str, str] | None = None) -> None:
+        super().__init__(
+            status_code=502,
+            detail={"error": SUBSCRIPTION_EXHAUSTED, "message": message},
+            headers=headers,
+        )
+        self.hold_message = message
 
 
 TokenCounter = Callable[[list[Any], str | list[Any] | None, list[Any] | None], int]
@@ -531,9 +554,8 @@ class ClaudeProxyService:
                     preflight=True,
                 )
                 if subscription is not None:
-                    raise HTTPException(
-                        status_code=502,
-                        detail={"error": SUBSCRIPTION_EXHAUSTED, "message": subscription},
+                    raise ChainHeldError(
+                        message=subscription,
                         headers=self._retry_after_header(chain),
                     )
                 raise HTTPException(
@@ -640,6 +662,24 @@ class ClaudeProxyService:
             f"(held since the CLI's answer); {GATEWAY_SUBSCRIPTION_TAIL}"
         )
 
+    def _exhaustion_cause(
+        self, chain: list[ResolvedModel], original_request: MessagesRequest
+    ) -> str | None:
+        """Return the subscription-hold sentence an exhausted walk ends with, else None.
+
+        When the walked chain does not end on the configured tail (e.g. the
+        tail was filtered out as held), a subscription hold on the tail
+        explains the exhaustion; the sentence names it
+        (SP-SUBSCRIPTION-LIMIT-IS-NAMED D4). An empty chain, or one ending
+        on the tail, returns None.
+        """
+        if not chain:
+            return None
+        tail = self._model_router.configured_tail(original_request.model)
+        if ModelRef.parse(chain[-1].provider_model_ref) == tail:
+            return None
+        return self._subscription_hold_sentence(tail)
+
     def _hold_provider(self, ref: ModelRef, reason: str, hold_s: float) -> None:
         """Hold every configured ref of ``ref``'s provider for ``hold_s`` (SP-SUBSCRIPTION-LIMIT-IS-NAMED).
 
@@ -667,7 +707,7 @@ class ClaudeProxyService:
         reason: str,
         *,
         chain: list[ResolvedModel] | None = None,
-        hold_s: float | None = None,
+        exc: BaseException | None = None,
     ) -> None:
         """Mark a failed candidate down so the next request skips it.
 
@@ -697,26 +737,43 @@ class ClaudeProxyService:
            TTL is the quarantine one.
 
         A subscription-class reason (:data:`SUBSCRIPTION_REASONS`) comes
-        first: every configured ref of the provider is held for
-        ``hold_s``, the time the answer named, with no strike counted
-        (SP-SUBSCRIPTION-LIMIT-IS-NAMED).
+        first: every configured ref of the provider is held by
+        :meth:`_hold_provider` for the ``ttl_s`` of the
+        ``SubscriptionLimitError`` passed as ``exc``, with no strike
+        counted (SP-SUBSCRIPTION-LIMIT-IS-NAMED).
 
         Closes the health loop — see :mod:`repoach.llm_proxy.routing.breaker`.
+
+        Raises:
+            ValueError: The breaker is enabled, ``reason`` is a
+                subscription reason and ``exc`` is not a
+                ``SubscriptionLimitError``. The reason and ``exc`` are
+                logged first: this is a programming error
+                (SP-SUBSCRIPTION-HOLD-FOLLOWUPS).
         """
         if not self._settings.breaker_enabled:
             return
         ref = ModelRef.parse(candidate.provider_model_ref)
         breaker = get_breaker()
+        if reason in SUBSCRIPTION_REASONS:
+            if not isinstance(exc, SubscriptionLimitError):
+                logger.warning(
+                    "breaker_subscription_reason_without_error",
+                    reason=reason,
+                    exc_type=type(exc).__name__ if exc is not None else "None",
+                    exc_message=str(exc)[:200] if exc is not None else "",
+                )
+                raise ValueError(
+                    f"subscription reason {reason!r} arrived without a SubscriptionLimitError"
+                )
+            self._hold_provider(ref, reason, exc.ttl_s)
+            return
         reason_ttl = ttl_for_reason(
             reason,
             default_ttl_s=self._settings.breaker_ttl_s,
             terminal_ttl_s=self._settings.breaker_ttl_terminal_s,
             quarantine_ttl_s=self._settings.breaker_ttl_quarantine_s,
-            subscription_ttl_s=hold_s,
         )
-        if reason in SUBSCRIPTION_REASONS:
-            self._hold_provider(ref, reason, reason_ttl)
-            return
         if reason in ACCOUNT_FAULT_REASONS and chain is not None:
             propagated_reason = f"{reason}_propagated"
             sibling_refs = {
@@ -1296,9 +1353,7 @@ class ClaudeProxyService:
                     latency_s=attempt_latency_s,
                     breaker_strike=strikes,
                 )
-                hold_s: float | None = None
                 if isinstance(exc, SubscriptionLimitError):
-                    hold_s = exc.ttl_s
                     subscription_cause = exc.sentence(
                         provider=candidate.provider_id, tail=GATEWAY_SUBSCRIPTION_TAIL
                     )
@@ -1307,7 +1362,7 @@ class ClaudeProxyService:
                         candidate,
                         primary_reason,
                         chain=chain,
-                        hold_s=hold_s,
+                        exc=exc,
                     )
                 continue
 
@@ -1451,10 +1506,8 @@ class ClaudeProxyService:
             exhaustion_message = (
                 f"All {len(chain)} provider candidate(s) returned empty completions."
             )
-        if subscription_cause is None and chain:
-            tail = self._model_router.configured_tail(original_request.model)
-            if ModelRef.parse(chain[-1].provider_model_ref) != tail:
-                subscription_cause = self._subscription_hold_sentence(tail)
+        if subscription_cause is None:
+            subscription_cause = self._exhaustion_cause(chain, original_request)
         if subscription_cause is not None:
             yield format_error_event(
                 SUBSCRIPTION_EXHAUSTED,

@@ -104,6 +104,47 @@ def wall_clock(moment: datetime) -> str:
     return rounded.strftime("%H:%M %Z").strip()
 
 
+def status_line(provider: str, until: datetime) -> str:
+    """Return the ``chain-status`` and ``/health`` line: ``claude_code: subscription_exhausted until 15:00 CET``."""
+    return f"{provider}: {SUBSCRIPTION_EXHAUSTED} until {wall_clock(until)}"
+
+
+def hold_statuses(
+    entries: Iterable[tuple[str, str, float]], *, now: datetime | None = None
+) -> list[dict[str, str]]:
+    """Return one hold per provider held for :data:`SUBSCRIPTION_EXHAUSTED`, as ``/health`` lists it.
+
+    Each hold is ``{"provider", "reason", "until", "line"}``: ``until`` is
+    ISO 8601, ``line`` is :func:`status_line`.
+
+    Args:
+        entries: ``(ref, reason, ttl_remaining_s)`` of each tripped ref, as
+            ``/health`` lists them.
+        now: The current time, timezone-aware; the breaker's wall clock
+            when omitted. A hold lifts at ``now`` plus the longest
+            remaining hold of the provider's refs.
+    """
+    moment = now or wall_now()
+    longest: dict[str, float] = {}
+    for ref, reason, ttl_remaining_s in entries:
+        if reason != SUBSCRIPTION_EXHAUSTED:
+            continue
+        provider = ref.split("/", 1)[0]
+        longest[provider] = max(longest.get(provider, 0.0), float(ttl_remaining_s))
+    holds: list[dict[str, str]] = []
+    for provider, seconds in sorted(longest.items()):
+        until = moment + timedelta(seconds=seconds)
+        holds.append(
+            {
+                "provider": provider,
+                "reason": SUBSCRIPTION_EXHAUSTED,
+                "until": until.isoformat(),
+                "line": status_line(provider, until),
+            }
+        )
+    return holds
+
+
 ACCOUNT_FAULT_REASONS: frozenset[str] = frozenset(
     {"auth_failed", "provider_401", "provider_402", "provider_403", *SUBSCRIPTION_REASONS}
 )

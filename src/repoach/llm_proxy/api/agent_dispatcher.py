@@ -21,7 +21,6 @@ from collections.abc import AsyncIterator
 from decimal import Decimal
 from typing import Any
 
-from fastapi import HTTPException
 from loguru import logger
 
 from ...llm.capability import CAPABILITY_TO_ALIAS
@@ -59,7 +58,7 @@ from .models.anthropic import (
     Tool as AnthropicTool,
 )
 from .models.reserved import GATEWAY_ERROR_TYPES
-from .services import ClaudeProxyService
+from .services import ChainHeldError, ClaudeProxyService
 
 _CAPABILITY_TO_ANTHROPIC_MODEL: dict[str, str] = {
     capability.value: alias for capability, alias in CAPABILITY_TO_ALIAS.items()
@@ -117,11 +116,8 @@ async def dispatch_agent_request(
             messages_request,
             skip_models=frozenset(request.skip_models),
         )
-    except HTTPException as exc:
-        detail = exc.detail
-        if isinstance(detail, dict) and detail.get("error") == SUBSCRIPTION_EXHAUSTED:
-            return _subscription_response(request, str(detail.get("message") or ""), started_ms)
-        raise
+    except ChainHeldError as exc:
+        return _subscription_response(request, exc.hold_message, started_ms)
     aggregated = await aggregate_sse_stream(response_obj.body_iterator)
     elapsed_ms = _now_ms() - started_ms
     failure = aggregated.get("error")
