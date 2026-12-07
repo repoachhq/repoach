@@ -24,9 +24,11 @@ Review of PR #386.
   set when the bot login is empty, before reading any role login. This
   narrows SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9 in that one case: a
   merge identity is no longer trusted without a bot login.
-- D2: G2 stands, both forges receive the merge identity. This replaces
-  D9's "the GitLab forge is unchanged". See the Operator note; no
-  per-forge setting is added here.
+- D2: the environment / settings merge identity is injected into GitHub
+  only. GitLab receives one only through an explicit ``merge_username``
+  override, and a configured value dropped for it is logged. The GitLab
+  adapter accepts the parameter, which replaces D9's "the GitLab forge is
+  unchanged". A per-forge GitLab setting is tracked in issue #397.
 - D3: ``GitLabForge._is_marker_author`` is the adapter's one marker trust
   call site, like GitHub's.
 - D4: ``MARKER_TRUST_ROLES`` is a read-only mapping.
@@ -55,22 +57,26 @@ bot identity and had no concept of a merge identity.
 
 The factory :func:`~repoach.forge.select.select_forge` already resolves
 the bot identity from environment / file / forge default.  It now also
-resolves the merge identity and injects both.
+resolves the merge identity, under the per-forge rule of G2.
 
 ## Goals
 
 - G1: The marker→extra-trust-role mapping lives in the protocol
   (:data:`~repoach.forge.protocol.MARKER_TRUST_ROLES`) and names only the
   merge-attempts marker mapping to the ``merge`` role.
-- G2: Both forges receive the merge identity as an explicit
-  constructor parameter (``merge_login`` / ``merge_username``) and
-  build a per-role login map at construction time.
+- G2: Both forges take the merge identity as an explicit constructor
+  parameter (``merge_login`` / ``merge_username``) and build a per-role
+  login map at construction time. The environment / settings merge
+  identity is injected into GitHub only; GitLab receives one only through
+  an explicit override. A per-forge GitLab setting is tracked in issue
+  #397.
 - G3: Neither adapter calls :func:`~repoach.core.config.get_settings` in
   its constructor; trust decisions are driven solely by the injected
   logins (fail-closed: an empty bot login admits nobody, an empty role
   login adds nobody).
-- G4: The factory resolves ``REPOACH_MERGE_ACTOR`` (or a caller override)
-  and injects it alongside the bot login into both forges.
+- G4: The factory injects the bot login into both forges, and beside it
+  the merge identity G2 allows: a caller override on either forge,
+  otherwise ``REPOACH_MERGE_ACTOR`` on GitHub and nothing on GitLab.
 
 ## Non-Goals
 
@@ -192,19 +198,22 @@ def select_forge(
 
 - Missing author (GitHub payload without ``user`` / GitLab note without
   ``author``) → empty string → never trusted.
-- ``merge_login`` provided by the factory when ``REPOACH_MERGE_ACTOR``
-  is set; an explicit ``merge_username`` argument overrides it.
+- The factory gives GitHub ``REPOACH_MERGE_ACTOR`` when it is set; an
+  explicit ``merge_username`` argument overrides it on either forge.
+- GitLab without that argument gets an empty merge identity; if
+  ``REPOACH_MERGE_ACTOR`` is set, the factory logs the warning
+  ``forge.merge_actor_dropped``.
 - When ``merge_login`` is empty (default or explicit), the merge
   identity is not trusted even if the environment sets
   ``REPOACH_MERGE_ACTOR``.
 
 ### Operator note
 
-``REPOACH_MERGE_ACTOR`` is one value injected into whichever forge is
-selected. It must name an account that exists on that forge and that the
-operator controls. A GitHub App login ``name[bot]`` cannot be registered
-on GitLab; a plain name can, and whoever holds it there can write a
-trusted merge-attempts note.
+``REPOACH_MERGE_ACTOR`` names a GitHub login. It is not carried over to
+GitLab, where whoever holds the same name could write a trusted
+merge-attempts note. Until issue #397 adds a GitLab setting, a GitLab
+forge built without the override trusts merge-attempts notes from the bot
+only.
 
 ## Architecture Impact
 
@@ -245,12 +254,14 @@ trusted merge-attempts note.
   ``REPOACH_MERGE_ACTOR`` is set; the injected value is trusted.
   → ``tests/unit/test_forge_github.py::test_merge_login_is_injected_not_read_from_settings``
 - [ ] AC6: The factory injects ``REPOACH_MERGE_ACTOR`` into
-  ``GitHubForge`` and ``GitLabForge``. →
+  ``GitHubForge``; for ``GitLabForge`` it drops it and logs the drop. →
   ``tests/unit/test_forge_select.py::test_factory_injects_the_merge_actor_into_the_github_forge``,
-  ``tests/unit/test_forge_select.py::test_factory_injects_the_merge_actor_into_the_gitlab_forge``
+  ``tests/unit/test_forge_select.py::test_factory_drops_the_merge_actor_for_the_gitlab_forge``
 - [ ] AC7: The ``merge_username`` factory argument overrides
-  ``REPOACH_MERGE_ACTOR``. →
-  ``tests/unit/test_forge_select.py::test_merge_username_override_wins_over_the_environment``
+  ``REPOACH_MERGE_ACTOR``, and is the only way the factory gives GitLab a
+  merge identity. →
+  ``tests/unit/test_forge_select.py::test_merge_username_override_wins_over_the_environment``,
+  ``tests/unit/test_forge_select.py::test_an_explicit_merge_username_override_reaches_the_gitlab_forge``
 - [ ] AC8: Parity: both forges admit the injected merge identity for the
   merge-attempts marker only; with empty merge login they admit nobody
   new. →

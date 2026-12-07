@@ -14,6 +14,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import structlog
+from structlog.testing import capture_logs
 
 import repoach
 from repoach.core import config
@@ -27,6 +29,7 @@ from repoach.forge import (
     MergeMethod,
     select_forge,
 )
+from repoach.forge import select as forge_select
 from repoach.forge.github import GitHubForge
 from repoach.forge.gitlab import GitLabForge
 from repoach.forge.select import infer_forge_from_url, merge_preferences
@@ -241,22 +244,49 @@ def test_production_code_builds_forges_only_through_select_forge() -> None:
     assert callers == {"forge/select.py"}
 
 
-def test_factory_injects_the_merge_actor_into_the_gitlab_forge(
+def test_factory_drops_the_merge_actor_for_the_gitlab_forge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The GitLab adapter receives the same injected merge identity (parity with GitHub)."""
+    """SP-FORGE-MARKER-TRUST G2: ``REPOACH_MERGE_ACTOR`` never reaches GitLab, and says so."""
     _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
-    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "repoach-merge[bot]")
+    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "repoach-merge")
     monkeypatch.setenv("REPOACH_REVIEW_BOT_LOGIN", "token-user")
+    monkeypatch.setattr(forge_select, "_log", structlog.get_logger("forge.select.test"))
     config._settings = None
     root = _repo(tmp_path, "git@gitlab.com:o/r.git")
 
-    forge = select_forge(cwd=root)
+    with capture_logs() as logs:
+        forge = select_forge(cwd=root)
 
     assert isinstance(forge, GitLabForge)
-    note = Comment(id=1, author="repoach-merge[bot]")
+    assert forge._role_logins[MERGE_IDENTITY_ROLE] == ""
+    note = Comment(id=1, author="repoach-merge")
+    assert not forge._is_marker_author(note, MERGE_ATTEMPTS_MARKER)
+    [dropped] = [entry for entry in logs if entry["event"] == "forge.merge_actor_dropped"]
+    assert dropped["log_level"] == "warning"
+    assert dropped["setting"] == "REPOACH_MERGE_ACTOR"
+
+
+def test_an_explicit_merge_username_override_reaches_the_gitlab_forge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SP-FORGE-MARKER-TRUST G2: the caller's ``merge_username`` gives GitLab its identity."""
+    _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
+    monkeypatch.setenv("REPOACH_MERGE_ACTOR", "env-merge")
+    monkeypatch.setenv("REPOACH_REVIEW_BOT_LOGIN", "token-user")
+    monkeypatch.setattr(forge_select, "_log", structlog.get_logger("forge.select.test"))
+    config._settings = None
+    root = _repo(tmp_path, "git@gitlab.com:o/r.git")
+
+    with capture_logs() as logs:
+        forge = select_forge(cwd=root, merge_username="gitlab-merge")
+
+    assert isinstance(forge, GitLabForge)
+    note = Comment(id=1, author="gitlab-merge")
     assert forge._is_marker_author(note, MERGE_ATTEMPTS_MARKER)
     assert not forge._is_marker_author(note, ARCHIVE_MARKER)
+    assert not forge._is_marker_author(Comment(id=2, author="env-merge"), MERGE_ATTEMPTS_MARKER)
+    assert not [entry for entry in logs if entry["event"] == "forge.merge_actor_dropped"]
 
 
 @pytest.mark.parametrize(

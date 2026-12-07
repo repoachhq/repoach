@@ -454,6 +454,9 @@ class GitLabForge:
                 :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps
                 to :data:`~repoach.forge.protocol.MERGE_IDENTITY_ROLE`,
                 and for no other. Empty trusts nobody new (fail-closed).
+                :func:`~repoach.forge.select.select_forge` passes one only
+                from its explicit ``merge_username`` argument, never from
+                ``REPOACH_MERGE_ACTOR``.
             project: The project path prefix for REST calls; the
                 ``projects/:id`` placeholder by default.
             read_only: Refuse every write from the start

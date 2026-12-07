@@ -14,13 +14,12 @@ SP-UNIVERSAL-PROJECT-CONFIG), which also supplies the merge method,
 ``REPOACH_REVIEW_BOT_LOGIN`` > ``[review].bot_username`` > the forge's
 default: ``github-actions[bot]`` on GitHub, empty on GitLab — a GitLab
 run must name its bot, or trust no marker.  The merge identity is
-resolved here and injected into both forges: ``REPOACH_MERGE_ACTOR``
-(:attr:`~repoach.core.config.Settings.merge_actor`) by default, empty
-trusting nobody new (SP-FORGE-MARKER-TRUST).  One value serves both
-forges, so ``REPOACH_MERGE_ACTOR`` must name an account that exists on
-the selected forge and that the operator controls: a GitHub App login
-``name[bot]`` cannot be registered on GitLab, a plain name can, and
-whoever holds it there can write a trusted merge-attempts note.
+resolved here too (SP-FORGE-MARKER-TRUST G2): ``REPOACH_MERGE_ACTOR``
+(:attr:`~repoach.core.config.Settings.merge_actor`) is a GitHub login
+and is injected into GitHub only.  On GitLab someone else may hold the
+same name, so GitLab receives a merge identity only through an explicit
+``merge_username`` argument; a configured value dropped for GitLab is
+logged.  Empty trusts nobody new.
 """
 
 from __future__ import annotations
@@ -120,8 +119,9 @@ def select_forge(
             (the fixture recorder replays under the recording's class word).
         merge_username: The merge identity the forge trusts for the marker
             :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to its
-            role, overriding
-            :attr:`~repoach.core.config.Settings.merge_actor`.
+            role. ``None`` means
+            :attr:`~repoach.core.config.Settings.merge_actor` on GitHub and
+            nobody on GitLab.
 
     Returns:
         A :class:`~repoach.forge.github.GitHubForge` or
@@ -136,7 +136,19 @@ def select_forge(
     config = resolved if resolved is not None else _resolved(resolved_cwd)
     name, source = resolve_forge_name(config, override=override)
     bot = bot_username if bot_username is not None else effective_bot_username(config, name)
-    merge_login = merge_username if merge_username is not None else get_settings().merge_actor
+    if merge_username is not None:
+        merge_login = merge_username
+    elif name == "gitlab":
+        merge_login = ""
+        if get_settings().merge_actor:
+            _log.warning(
+                "forge.merge_actor_dropped",
+                forge=name,
+                setting="REPOACH_MERGE_ACTOR",
+                reason="a GitHub login is not trusted on GitLab",
+            )
+    else:
+        merge_login = get_settings().merge_actor
     forge: Forge
     if name == "gitlab":
         forge = GitLabForge(cwd=resolved_cwd, bot_username=bot, merge_username=merge_login)
