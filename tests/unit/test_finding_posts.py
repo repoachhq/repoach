@@ -718,14 +718,14 @@ def _held_back(db: Path, *, head_sha: str, provenance: str) -> tuple[list[int], 
 
 
 def test_a_thread_at_the_same_head_holds_the_comment_back(tmp_path: Path) -> None:
-    """SP-REVIEW-NO-REPOST-REFUTED 0.2 D1: a root post at the head holds its finding's comment back."""
+    """SP-REVIEW-NO-REPOST-REFUTED D1, D6: a root post at the head whose thread is open holds its finding's comment back."""
     db = tmp_path / "review.db"
 
     assert _held_back(db, head_sha=HEAD, provenance="posted") == ([], [1])
 
 
 def test_a_thread_at_another_head_holds_nothing_back(tmp_path: Path) -> None:
-    """SP-REVIEW-NO-REPOST-REFUTED 0.2 D2: a post at another head does not stop the post at this one."""
+    """SP-REVIEW-NO-REPOST-REFUTED D2: a post at another head does not stop the post at this one."""
     db = tmp_path / "review.db"
 
     assert _held_back(db, head_sha="f" * 40, provenance="posted") == ([3], [])
@@ -759,7 +759,7 @@ def test_without_a_head_sha_nothing_is_held_back(tmp_path: Path) -> None:
 
 
 def test_a_nit_digest_row_holds_nothing_back(tmp_path: Path) -> None:
-    """SP-REVIEW-NO-REPOST-REFUTED 0.2 D1: a digest row is not a thread, the comment is posted."""
+    """SP-REVIEW-NO-REPOST-REFUTED D1: a digest row is not a thread, the comment is posted."""
     db = tmp_path / "review.db"
 
     assert _held_back(db, head_sha=HEAD, provenance="digest") == ([3], [])
@@ -819,3 +819,98 @@ def test_only_the_threaded_comment_is_held_back_from_a_mixed_list(tmp_path: Path
     assert split.to_post == [unrecorded, unrecorded]
     assert [(s.file, s.line, s.comment_id) for s in split.skipped] == [("src/a.py", 3, "41")]
     assert split.released == []
+
+
+def test_a_thread_the_forge_no_longer_lists_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D6: a recorded thread missing from the forge's list holds nothing back."""
+    split = _split(tmp_path / "review.db", forge=ThreadForge([]))
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason for r in split.released] == ["thread not listed by the forge"]
+
+
+def test_a_thread_resolved_by_an_unreported_login_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D6: a resolution the forge reports with no login holds nothing back."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by="")])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason for r in split.released] == ["thread resolved by an unreported login"]
+
+
+def test_a_thread_resolved_by_the_bot_holds_the_comment_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D6: the bot's own resolution holds the repost back like a maintainer's."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by=BOT)])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, [s.comment_id for s in split.skipped], split.released) == (
+        [],
+        ["41"],
+        [],
+    )
+
+
+def _split_two_roots(db: Path, threads: list[ReviewThread]) -> RepostSplit:
+    """Record one Sentinel finding with two root posts at HEAD (41, then 42) and split GUARD again."""
+    _record(db, [_outcome(BotRole.SENTINEL, [GUARD])])
+    [finding] = fetch_findings(db, PR)
+    assert finding.id is not None
+    for comment_id in ("41", "42"):
+        record_finding_post(
+            db,
+            FindingPost(
+                finding_id=finding.id,
+                pr_number=PR,
+                forge="github",
+                head_sha=HEAD,
+                comment_id=comment_id,
+                thread_id=comment_id,
+                provenance="posted",
+            ),
+        )
+    check = RepostThreadCheck(ThreadForge(threads), pr_number=PR)
+    return split_already_threaded(
+        db,
+        forge_name="github",
+        pr_number=PR,
+        role=BotRole.SENTINEL,
+        head_sha=HEAD,
+        comments=[GUARD],
+        release_reason=check.release_reason,
+    )
+
+
+def test_a_newer_holding_thread_holds_the_comment_back_after_a_release(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.5 D7: the first root released, the second resolved by a maintainer: held back."""
+    split = _split_two_roots(
+        tmp_path / "review.db",
+        [
+            ReviewThread(root_id=41, resolved=True, resolved_by="author"),
+            ReviewThread(root_id=42, resolved=True, resolved_by=MAINTAINER),
+        ],
+    )
+
+    assert (split.to_post, [s.comment_id for s in split.skipped], split.released) == (
+        [],
+        ["42"],
+        [],
+    )
+
+
+def test_a_comment_is_released_only_when_every_root_releases_it(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.5 D7: both roots release; the comment is posted, one reason per thread."""
+    split = _split_two_roots(
+        tmp_path / "review.db",
+        [
+            ReviewThread(root_id=41, resolved=True, resolved_by="author"),
+            ReviewThread(root_id=42, resolved=True, resolved_by=""),
+        ],
+    )
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [(r.comment_id, r.reason) for r in split.released] == [
+        ("41", "thread resolved by author, neither the bot nor a maintainer"),
+        ("42", "thread resolved by an unreported login"),
+    ]
