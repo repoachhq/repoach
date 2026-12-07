@@ -23,11 +23,12 @@ from repoach.forge.protocol import Comment, ForgeError, InlineCommentDraft, Revi
 from repoach.forge.runner import CommandResult
 from repoach.review import orchestrator
 from repoach.review.finding_post_record import (
+    RepostSplit,
     pair_posted,
     record_posted_comments,
     split_already_threaded,
 )
-from repoach.review.finding_post_threads import detect_closed_threads
+from repoach.review.finding_post_threads import RepostThreadCheck, detect_closed_threads
 from repoach.review.finding_posts import (
     FindingPost,
     FindingPostIntegrityError,
@@ -651,10 +652,38 @@ def test_a_root_id_match_wins_over_a_discussion_id_match(tmp_path: Path) -> None
     assert run.lines() == [f"thread closed by {MAINTAINER} for #{finding_id}"]
 
 
-def _held_back(db: Path, *, head_sha: str, provenance: str) -> tuple[list[int], list[int]]:
-    """Record one Sentinel finding at HEAD, one post of it, and split the same comment again."""
-    comment = ReviewComment(file="src/a.py", line=3, severity="blocker", body="a guard is missing")
-    _record(db, [_outcome(BotRole.SENTINEL, [comment])])
+OPEN_41 = [ReviewThread(root_id=41, resolved=False)]
+"""The forge's view of the recorded thread rooted at comment 41: still open."""
+
+GUARD = ReviewComment(file="src/a.py", line=3, severity="blocker", body="a guard is missing")
+"""The Sentinel comment whose finding gets the recorded thread 41."""
+
+
+class UnreadablePermissionForge(ThreadForge):
+    """A :class:`ThreadForge` whose collaborator-permission read fails."""
+
+    def is_maintainer(self, login: str) -> bool:
+        raise ForgeError("gh: Something went wrong (HTTP 502)")
+
+
+class UnreadableThreadsForge(ThreadForge):
+    """A :class:`ThreadForge` whose review-thread read fails."""
+
+    def review_threads(self, number: int) -> list[ReviewThread]:
+        self.thread_reads += 1
+        raise ForgeError("gh: Something went wrong (HTTP 502)")
+
+
+def _split(
+    db: Path,
+    *,
+    head_sha: str = HEAD,
+    provenance: str = "posted",
+    forge: ThreadForge | None = None,
+    comments: list[ReviewComment] | None = None,
+) -> RepostSplit:
+    """Record one Sentinel finding at HEAD, one post of it at ``head_sha``, and split the comments again."""
+    _record(db, [_outcome(BotRole.SENTINEL, [GUARD])])
     [finding] = fetch_findings(db, PR)
     assert finding.id is not None
     record_finding_post(
@@ -669,10 +698,21 @@ def _held_back(db: Path, *, head_sha: str, provenance: str) -> tuple[list[int], 
             provenance=provenance,
         ),
     )
-    to_post, skipped = split_already_threaded(
-        db, pr_number=PR, role=BotRole.SENTINEL, head_sha=HEAD, comments=[comment]
+    check = RepostThreadCheck(forge or ThreadForge(OPEN_41), pr_number=PR)
+    return split_already_threaded(
+        db,
+        pr_number=PR,
+        role=BotRole.SENTINEL,
+        head_sha=HEAD,
+        comments=comments or [GUARD],
+        release_reason=check.release_reason,
     )
-    return [c.line for c in to_post], [s.finding_id for s in skipped]
+
+
+def _held_back(db: Path, *, head_sha: str, provenance: str) -> tuple[list[int], list[int]]:
+    """The lines posted and the findings held back when the recorded thread is open."""
+    split = _split(db, head_sha=head_sha, provenance=provenance)
+    return [c.line for c in split.to_post], [s.finding_id for s in split.skipped]
 
 
 def test_a_thread_at_the_same_head_holds_the_comment_back(tmp_path: Path) -> None:
@@ -694,3 +734,59 @@ def test_a_nit_digest_row_holds_nothing_back(tmp_path: Path) -> None:
     db = tmp_path / "review.db"
 
     assert _held_back(db, head_sha=HEAD, provenance="digest") == ([3], [])
+
+
+def test_a_thread_resolved_by_a_maintainer_holds_the_comment_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: a maintainer's resolution holds the repost back."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by=MAINTAINER)])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, [s.finding_id for s in split.skipped], split.released) == ([], [1], [])
+
+
+def test_a_thread_resolved_by_a_non_maintainer_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: the PR author's resolution does not count; the comment is posted and named."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by="author")])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.line_text() for r in split.released] == [
+        "repost released: sentinel src/a.py:3 = #1, thread 41: "
+        "thread resolved by author, neither the bot nor a maintainer"
+    ]
+
+
+def test_an_unreadable_resolver_permission_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: a permission that cannot be read holds nothing back; it is named."""
+    forge = UnreadablePermissionForge(
+        [ReviewThread(root_id=41, resolved=True, resolved_by=MAINTAINER)]
+    )
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason for r in split.released] == [f"permission of resolver {MAINTAINER} unreadable"]
+
+
+def test_unreadable_review_threads_release_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: when the threads cannot be read, the comment is posted and named."""
+    forge = UnreadableThreadsForge([])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason.split(":")[0] for r in split.released] == ["review threads unreadable"]
+    assert forge.thread_reads == 1
+
+
+def test_only_the_threaded_comment_is_held_back_from_a_mixed_list(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3: a comment joining no finding is posted, in order, beside a held one."""
+    unrecorded = ReviewComment(file="src/b.py", line=8, severity="blocker", body="off the diff")
+
+    split = _split(tmp_path / "review.db", comments=[unrecorded, GUARD, unrecorded])
+
+    assert split.to_post == [unrecorded, unrecorded]
+    assert [(s.file, s.line, s.comment_id) for s in split.skipped] == [("src/a.py", 3, "41")]
+    assert split.released == []

@@ -1,14 +1,17 @@
-"""SP-REVIEW-NO-REPOST-REFUTED 0.2 AC1-AC3, AC6: a finding's thread is posted once per head.
+"""SP-REVIEW-NO-REPOST-REFUTED 0.3 AC1-AC3, AC6-AC9: no repost across runs at one head.
 
 PR #389's sequence through the real :class:`~repoach.forge.github.GitHubForge`
 with a stubbed ``gh`` that plays GitHub in memory: a posting ``review pr 7``
-opens the Sentinel's thread at head H; a maintainer answers it and
+opens the Tester's thread at head H; a maintainer answers it and
 resolves it; the next posting ``review pr 7`` at H replays the stored run
 and must not open the thread again, so the open-thread count the merge
 gate reads stays where the maintainer left it. An unresolved thread is
 not duplicated either, a forced fresh run at H holds it back the same
 way, and a new head whose code changed posts the finding again, as
-before.
+before. A thread resolved by someone who is not a maintainer, or by a
+login whose permission cannot be read, holds nothing back: the finding
+is posted again and named. An unreadable ledger posts the comment and
+names the failure.
 """
 
 from __future__ import annotations
@@ -20,10 +23,11 @@ from pathlib import Path
 
 import pytest
 import typer
+from sqlalchemy.exc import OperationalError
 
 from repoach.cli import review_cmds
 from repoach.forge.github import GhResult
-from repoach.review import orchestrator
+from repoach.review import finding_post_record, orchestrator
 from repoach.review.finding_posts import fetch_finding_posts
 from repoach.review.orchestrator import run_review
 from repoach.review.reviewer import BotRole, ReviewComment, ReviewerOutcome, ReviewVerdict
@@ -31,6 +35,8 @@ from tests.fixtures.generated_artefacts.harness import Forge, Repo, Review, inst
 from tests.forge_fakes import threads_page
 
 MAINTAINER = "maintainer"
+AUTHOR = "author"
+UNREADABLE = "ghost"
 PR = 7
 CLAIM = "the env file is sourced before the provider is checked"
 
@@ -38,27 +44,28 @@ CLAIM = "the env file is sourced before the provider is checked"
 class GitHub(Forge):
     """The harness forge, playing GitHub's reviews, comments and threads in memory.
 
-    Every root inline comment is one review thread; ``resolved`` holds the
-    root ids a maintainer resolved.
+    Every root inline comment is one review thread; ``resolved`` maps the
+    root ids resolved to who resolved them. Only ``MAINTAINER`` holds the
+    ``maintain`` role; the permission of ``UNREADABLE`` cannot be read.
     """
 
     def __init__(self, repo: Repo, head: str) -> None:
         super().__init__(repo, PR, head)
         self.inline: list[dict[str, object]] = []
-        self.resolved: set[int] = set()
+        self.resolved: dict[int, str] = {}
         self._ids = itertools.count(4437504238)
 
     def roots(self) -> list[dict[str, object]]:
         """The root inline comments, one per thread."""
         return [c for c in self.inline if "in_reply_to_id" not in c]
 
-    def answer_and_resolve(self, root: dict[str, object]) -> None:
-        """A maintainer replies in the thread of ``root`` and resolves it."""
+    def answer_and_resolve(self, root: dict[str, object], login: str = MAINTAINER) -> None:
+        """``login`` replies in the thread of ``root`` and resolves it."""
         self.inline.append(
             {
                 "id": next(self._ids),
                 "in_reply_to_id": root["id"],
-                "user": {"login": MAINTAINER},
+                "user": {"login": login},
                 "path": root["path"],
                 "line": root["line"],
                 "body": "Sourced on purpose: the provider check reads it.",
@@ -66,13 +73,17 @@ class GitHub(Forge):
                 "updated_at": "2026-12-07T20:15:00Z",
             }
         )
-        self.resolved.add(int(str(root["id"])))
+        self.resolved[int(str(root["id"]))] = login
 
     def _nodes(self) -> list[dict[str, object]]:
         return [
             {
                 "isResolved": int(str(c["id"])) in self.resolved,
-                "resolvedBy": {"login": MAINTAINER} if int(str(c["id"])) in self.resolved else None,
+                "resolvedBy": (
+                    {"login": self.resolved[int(str(c["id"]))]}
+                    if int(str(c["id"])) in self.resolved
+                    else None
+                ),
                 "path": c["path"],
                 "line": c["line"],
                 "originalLine": c["line"],
@@ -113,12 +124,15 @@ class GitHub(Forge):
         if args[:2] == ["api", "graphql"]:
             return GhResult(0, json.dumps([threads_page(self._nodes())]), "", argv=args)
         if len(args) == 2 and args[0] == "api" and args[1].endswith("/permission"):
-            role = "maintain" if args[1].split("/")[-2] == MAINTAINER else "read"
+            login = args[1].split("/")[-2]
+            if login == UNREADABLE:
+                return GhResult(1, "", "gh: Something went wrong (HTTP 502)", argv=args)
+            role = "maintain" if login == MAINTAINER else "read"
             return GhResult(0, json.dumps({"role_name": role}), "", argv=args)
         return super()._run(args, input_data=input_data)
 
 
-class Minor:
+class OneFindingTester:
     """A Tester raising one thread-opening finding on ``scripts/job.sh`` line 2."""
 
     def __init__(self, **_kwargs: object) -> None:
@@ -173,7 +187,7 @@ def _review(
 def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Repo, GitHub, str]:
     """A PR whose head carries ``scripts/job.sh``, a forge, and the ledger path."""
     installed = install(monkeypatch, tmp_path)
-    monkeypatch.setattr(orchestrator, "Tester", Minor)
+    monkeypatch.setattr(orchestrator, "Tester", OneFindingTester)
     monkeypatch.setattr(orchestrator, "fire_review_routine", lambda *_a, **_k: None)
     repo = Repo(tmp_path / "repo", {"README.md": "base\n"})
     head = repo.push_head({"scripts/job.sh": "#!/bin/sh\n. ./.env\ncheck_provider\n"})
@@ -200,7 +214,7 @@ def test_a_replay_at_the_same_head_does_not_repost_a_thread_a_maintainer_resolve
 
     assert replay.payload["cached"] is True
     assert forge.roots() == [root]
-    assert forge.resolved == {root["id"]}
+    assert forge.resolved == {root["id"]: MAINTAINER}
     assert replay.payload["review_threads"]["unresolved"] == 0
     assert replay.payload["repost_skipped"] == [
         {
@@ -283,3 +297,76 @@ def test_a_new_head_whose_code_changed_posts_the_finding_again(
     assert later.payload["repost_skipped"] == []
     assert len(forge.roots()) == 2
     assert [p.head_sha for p in fetch_finding_posts(db, PR)] == [head, new_head]
+
+
+def test_a_thread_resolved_by_a_non_maintainer_does_not_hold_the_finding_back(
+    bench: tuple[Path, Repo, GitHub, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """AC7: the PR author resolving the thread does not count; the replay at H posts the finding again."""
+    db, repo, forge, head = bench
+
+    _review(repo, forge, monkeypatch, capsys)
+    [root] = forge.roots()
+    [post] = fetch_finding_posts(db, PR)
+    forge.answer_and_resolve(root, login=AUTHOR)
+
+    replay = _review(repo, forge, monkeypatch, capsys)
+
+    assert replay.payload["cached"] is True
+    assert replay.payload["repost_skipped"] == []
+    assert len(forge.roots()) == 2
+    assert replay.payload["review_threads"]["unresolved"] == 1
+    assert (
+        f"repost released: tester scripts/job.sh:2 = #{post.finding_id}, thread {root['id']}: "
+        f"thread resolved by {AUTHOR}, neither the bot nor a maintainer"
+    ) in replay.stderr
+    assert [p.head_sha for p in fetch_finding_posts(db, PR)] == [head, head]
+
+
+def test_an_unreadable_resolver_permission_posts_the_finding_and_names_it(
+    bench: tuple[Path, Repo, GitHub, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """AC8: who resolved the thread cannot be checked; the replay at H posts the finding and names why."""
+    db, repo, forge, _head = bench
+
+    _review(repo, forge, monkeypatch, capsys)
+    [root] = forge.roots()
+    [post] = fetch_finding_posts(db, PR)
+    forge.answer_and_resolve(root, login=UNREADABLE)
+
+    replay = _review(repo, forge, monkeypatch, capsys)
+
+    assert replay.payload["repost_skipped"] == []
+    assert len(forge.roots()) == 2
+    assert (
+        f"repost released: tester scripts/job.sh:2 = #{post.finding_id}, thread {root['id']}: "
+        f"permission of resolver {UNREADABLE} unreadable"
+    ) in replay.stderr
+
+
+def test_an_unreadable_ledger_posts_the_comment_and_names_the_failure(
+    bench: tuple[Path, Repo, GitHub, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """AC9 (D4): the repost check cannot read the posts; the comment is posted and the failure named."""
+    _db, repo, forge, _head = bench
+
+    _review(repo, forge, monkeypatch, capsys)
+    [root] = forge.roots()
+
+    def _locked(*_args: object, **_kwargs: object) -> list[object]:
+        raise OperationalError("SELECT finding_posts", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(finding_post_record, "fetch_finding_posts", _locked)
+    replay = _review(repo, forge, monkeypatch, capsys)
+
+    assert replay.payload["cached"] is True
+    assert replay.payload["repost_skipped"] == []
+    assert forge.roots()[0] == root
+    assert len(forge.roots()) == 2
+    assert "repost check unreadable for tester: OperationalError" in replay.stderr

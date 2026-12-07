@@ -436,11 +436,15 @@ def review_pr(
     recorded threads seen resolved on the forge, and one ``thread closed
     by <login> for #<id>`` line per thread resolved by the bot or a
     maintainer is printed on stderr. A closed thread settles no finding.
-    A comment whose finding already opened a thread at the head, resolved
-    or not, is not posted again (SP-REVIEW-NO-REPOST-REFUTED 0.2):
+    A comment whose finding an earlier run already threaded at the head
+    is not posted again while that thread is open or was resolved by the
+    bot or a maintainer (SP-REVIEW-NO-REPOST-REFUTED 0.3):
     ``repost_skipped`` in the JSON lists each one and a ``repost skipped:
     <role> <file>:<line> = #<id>, thread <comment> already at <sha7>``
-    line is printed on stderr.
+    line is printed on stderr. A thread resolved by anyone else, or whose
+    resolver cannot be checked, is posted again with a ``repost released:
+    … : <reason>`` line; an unreadable ledger posts the comment with a
+    ``repost check unreadable for <role>: <ExceptionName>`` line.
 
     Once the review returns, the ledger is stamped with this code's format,
     version and time (SP-LEDGER-FORMAT-IS-VERSIONED), the last write of

@@ -99,7 +99,7 @@ from .base_ref import (
 )
 from .diff_scoper import scope_diff
 from .finding_post_record import pair_posted, record_posted_comments, split_already_threaded
-from .finding_post_threads import ClosureRun, detect_closed_threads
+from .finding_post_threads import ClosureRun, RepostThreadCheck, detect_closed_threads
 from .finding_posts import init_finding_posts_schema
 from .finding_verifiers import (
     MechanicalVerification,
@@ -453,9 +453,11 @@ class TeamOutcome:
     ``counted``) and ``thread_lines`` the lines naming them
     (SP-FINDING-THREAD-IDS). ``repost_skipped`` lists every comment a
     posting run held back because its finding already opened a thread at
-    the head (``role``, ``file``, ``line``, ``finding_id``, ``comment_id``,
+    the head that is open or was resolved by the bot or a maintainer
+    (``role``, ``file``, ``line``, ``finding_id``, ``comment_id``,
     ``thread_id``, ``head_sha``) and ``repost_lines`` the stderr lines
-    naming them or an unreadable check (SP-REVIEW-NO-REPOST-REFUTED 0.2).
+    naming them, the comments posted again because their thread holds
+    nothing back, or an unreadable check (SP-REVIEW-NO-REPOST-REFUTED 0.3).
     ``open_threads`` is the read of the review
     threads still open on the forge, taken after posting and before the
     archive report is written, else at the end of the run: the report
@@ -1800,27 +1802,34 @@ class ReviewTeamOrchestrator:
         outcome: ReviewerOutcome,
         head_sha: str | None,
         team: TeamOutcome,
+        threads: RepostThreadCheck,
     ) -> ReviewerOutcome:
-        """Drop from ``outcome`` every comment whose finding already has a thread at ``head_sha``.
+        """Drop from ``outcome`` every comment whose finding already has a holding thread at ``head_sha``.
 
-        SP-REVIEW-NO-REPOST-REFUTED 0.2 (D1-D5):
+        SP-REVIEW-NO-REPOST-REFUTED 0.3 (D1-D6):
         :func:`~repoach.review.finding_post_record.split_already_threaded`
-        decides; each comment held back is logged
+        decides, asking ``threads`` whether each recorded thread at the
+        head still holds a repost back (open, or resolved by the bot or a
+        maintainer). Each comment held back is logged
         (``review_team.repost_skipped``) and carried on
-        ``team.repost_skipped`` and ``team.repost_lines``. With no head
-        there is no thread to compare with and nothing is held back. A
-        ledger read failure posts the outcome as it is and names the
-        failure in ``team.repost_lines`` (D4).
+        ``team.repost_skipped`` and ``team.repost_lines``; each one
+        released by its thread is posted, logged
+        (``review_team.repost_released``) and named in
+        ``team.repost_lines``. With no head there is no thread to compare
+        with and nothing is held back. A ledger read failure posts the
+        outcome as it is and names the failure in ``team.repost_lines``
+        (D4).
         """
         if not head_sha or not outcome.comments:
             return outcome
         try:
-            to_post, skipped = split_already_threaded(
+            split = split_already_threaded(
                 self._db_path,
                 pr_number=pr_number,
                 role=outcome.role,
                 head_sha=head_sha,
                 comments=outcome.comments,
+                release_reason=threads.release_reason,
             )
         except SQLAlchemyError as exc:
             reason = redact_error(str(exc))[:200]
@@ -1836,7 +1845,19 @@ class ReviewTeamOrchestrator:
                 f"repost check unreadable for {outcome.role.value}: {type(exc).__name__}"
             )
             return outcome
-        for skip in skipped:
+        for release in split.released:
+            _log.warning(
+                "review_team.repost_released",
+                pr_number=pr_number,
+                role=release.role,
+                file=release.file,
+                line=release.line,
+                finding_id=release.finding_id,
+                comment_id=release.comment_id,
+                reason=release.reason,
+            )
+            team.repost_lines.append(release.line_text())
+        for skip in split.skipped:
             _log.info(
                 "review_team.repost_skipped",
                 pr_number=pr_number,
@@ -1849,7 +1870,7 @@ class ReviewTeamOrchestrator:
             )
             team.repost_skipped.append(skip.as_json())
             team.repost_lines.append(skip.line_text())
-        return replace(outcome, comments=to_post) if skipped else outcome
+        return replace(outcome, comments=split.to_post) if split.skipped else outcome
 
     def _reverify_older_heads(
         self, pr_number: int, *, head_sha: str | None, refuter_calls: int
@@ -1918,21 +1939,25 @@ class ReviewTeamOrchestrator:
         (:func:`~repoach.review.findings_bridge.opens_thread`) are posted
         inline and auto-challenged; the nits go to the one digest comment
         instead (SP-REVIEW-NITS-ONE-COMMENT). A comment whose finding
-        already opened a thread at ``head_sha`` is held back first
-        (:meth:`_hold_back_reposts`, SP-REVIEW-NO-REPOST-REFUTED 0.2), on
-        a fresh run and a replay alike.
+        already opened a thread at ``head_sha`` is held back first while
+        that thread is open or was resolved by the bot or a maintainer
+        (:meth:`_hold_back_reposts`, SP-REVIEW-NO-REPOST-REFUTED 0.3), on
+        a fresh run and a replay alike; the forge threads are read at
+        most once for the whole run.
 
         A :class:`~repoach.forge.ForgeStateRefusedError` from any write
         propagates out of every nested fallback, so a PR / MR that is no
         longer open stops the whole sequence at its first write — one
         state read, no COMMENT retry, no per-comment or verdict fallback.
         """
+        threads = RepostThreadCheck(self._forge, pr_number=pr_number)
         threaded = [
             self._hold_back_reposts(
                 pr_number=pr_number,
                 outcome=replace(outcome, comments=[c for c in outcome.comments if opens_thread(c)]),
                 head_sha=head_sha,
                 team=team,
+                threads=threads,
             )
             for outcome in outcomes
         ]
