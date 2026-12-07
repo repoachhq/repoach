@@ -59,6 +59,14 @@ wrote.
   the next run finds it directly. A thread someone else opened at that
   line is answered as before but never linked.
 - **Thread closures** (below).
+- **Posting, once per head** (SP-REVIEW-NO-REPOST-REFUTED): before a
+  posting run (fresh or replayed) posts a thread-opening comment at
+  head H, it joins the comment to its finding the same way and holds it
+  back when that finding already has a root post at H, open or
+  resolved. Each one is printed `repost skipped: <role> <file>:<line> =
+  #<id>, thread <comment> already at <sha7>` and listed under
+  `repost_skipped` in the JSON; a root post at another head holds
+  nothing back.
 
 The auto-challenge pass answers comments posted in the same run, from
 the ids that run received, and reads nothing here.

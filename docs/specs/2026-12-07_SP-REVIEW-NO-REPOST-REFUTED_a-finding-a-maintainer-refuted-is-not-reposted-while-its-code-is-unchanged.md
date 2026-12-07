@@ -11,7 +11,7 @@ owns:
   code: [tests/integration/test_no_repost_at_same_head.py]
   resources: []
 
-depends_on: [SP-FINDING-THREAD-IDS, SP-FINDINGS-BRIDGE-DOCFIX, SP-ORCH-DOCSTRING, SP-OPEN-THREADS-BLOCK-THE-MERGE, SP-UNIVERSAL-FORGE]
+depends_on: [SP-FINDING-THREAD-IDS, SP-FINDINGS-BRIDGE-DOCFIX, SP-ORCH-DOCSTRING, SP-OPEN-THREADS-BLOCK-THE-MERGE, SP-UNIVERSAL-FORGE, SP-RETRY-BACKOFF-DEDUP]
 provides_to: []
 
 constraints: {}
@@ -169,6 +169,7 @@ gate reads 0 unresolved threads for it.
 - Adds dependency: -> SP-ORCH-DOCSTRING (`_publish_all`, `TeamOutcome`).
 - Adds dependency: -> SP-OPEN-THREADS-BLOCK-THE-MERGE (the test reads `review_threads.unresolved`).
 - Adds dependency: -> SP-UNIVERSAL-FORGE (the test drives `GitHubForge`).
+- Adds dependency: -> SP-RETRY-BACKOFF-DEDUP (owner of `review/reviewer.py`; the test builds `ReviewerOutcome` / `ReviewComment`).
 - No new table, column or enum value: `LEDGER_FORMAT` unchanged.
 - Amends nothing in SP-REVIEW-SETTLED-STAYS-SETTLED (0.1's NG1 narrowing is withdrawn with 0.1 D1-D8).
 

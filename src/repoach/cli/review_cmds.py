@@ -436,6 +436,11 @@ def review_pr(
     recorded threads seen resolved on the forge, and one ``thread closed
     by <login> for #<id>`` line per thread resolved by the bot or a
     maintainer is printed on stderr. A closed thread settles no finding.
+    A comment whose finding already opened a thread at the head, resolved
+    or not, is not posted again (SP-REVIEW-NO-REPOST-REFUTED 0.2):
+    ``repost_skipped`` in the JSON lists each one and a ``repost skipped:
+    <role> <file>:<line> = #<id>, thread <comment> already at <sha7>``
+    line is printed on stderr.
 
     Once the review returns, the ledger is stamped with this code's format,
     version and time (SP-LEDGER-FORMAT-IS-VERSIONED), the last write of
@@ -528,6 +533,7 @@ def review_pr(
         "owner_commands": team.owner_commands,
         "finding_posts": team.finding_posts,
         "threads_closed": team.threads_closed,
+        "repost_skipped": team.repost_skipped,
         "review_threads": team.open_threads.as_json(),
         "nits": team.nits_json(with_body=True),
         "usage": usage,
@@ -554,6 +560,8 @@ def review_pr(
     for line in team.owner_lines:
         typer.echo(line, err=True)
     for line in team.thread_lines:
+        typer.echo(line, err=True)
+    for line in team.repost_lines:
         typer.echo(line, err=True)
     typer.echo(team.open_threads.summary_line(), err=True)
     nit_line = team.nit_digest.report_line() if team.nit_digest is not None else ""

@@ -22,7 +22,11 @@ from repoach.forge.gitlab import GitLabForge
 from repoach.forge.protocol import Comment, ForgeError, InlineCommentDraft, ReviewThread
 from repoach.forge.runner import CommandResult
 from repoach.review import orchestrator
-from repoach.review.finding_post_record import pair_posted, record_posted_comments
+from repoach.review.finding_post_record import (
+    pair_posted,
+    record_posted_comments,
+    split_already_threaded,
+)
 from repoach.review.finding_post_threads import detect_closed_threads
 from repoach.review.finding_posts import (
     FindingPost,
@@ -645,3 +649,48 @@ def test_a_root_id_match_wins_over_a_discussion_id_match(tmp_path: Path) -> None
     run = detect_closed_threads(forge, db, pr_number=PR, head_sha=HEAD)
 
     assert run.lines() == [f"thread closed by {MAINTAINER} for #{finding_id}"]
+
+
+def _held_back(db: Path, *, head_sha: str, provenance: str) -> tuple[list[int], list[int]]:
+    """Record one Sentinel finding at HEAD, one post of it, and split the same comment again."""
+    comment = ReviewComment(file="src/a.py", line=3, severity="blocker", body="a guard is missing")
+    _record(db, [_outcome(BotRole.SENTINEL, [comment])])
+    [finding] = fetch_findings(db, PR)
+    assert finding.id is not None
+    record_finding_post(
+        db,
+        FindingPost(
+            finding_id=finding.id,
+            pr_number=PR,
+            forge="github",
+            head_sha=head_sha,
+            comment_id="41",
+            thread_id=None if provenance == "digest" else "41",
+            provenance=provenance,
+        ),
+    )
+    to_post, skipped = split_already_threaded(
+        db, pr_number=PR, role=BotRole.SENTINEL, head_sha=HEAD, comments=[comment]
+    )
+    return [c.line for c in to_post], [s.finding_id for s in skipped]
+
+
+def test_a_thread_at_the_same_head_holds_the_comment_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.2 D1: a root post at the head holds its finding's comment back."""
+    db = tmp_path / "review.db"
+
+    assert _held_back(db, head_sha=HEAD, provenance="posted") == ([], [1])
+
+
+def test_a_thread_at_another_head_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.2 D2: a post at another head does not stop the post at this one."""
+    db = tmp_path / "review.db"
+
+    assert _held_back(db, head_sha="f" * 40, provenance="posted") == ([3], [])
+
+
+def test_a_nit_digest_row_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.2 D1: a digest row is not a thread, the comment is posted."""
+    db = tmp_path / "review.db"
+
+    assert _held_back(db, head_sha=HEAD, provenance="digest") == ([3], [])
