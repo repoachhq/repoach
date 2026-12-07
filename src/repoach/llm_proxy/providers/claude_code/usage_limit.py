@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import calendar
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone, tzinfo
 from functools import lru_cache
 from pathlib import Path
@@ -349,47 +349,6 @@ def hold_sentence(limit: UsageLimit, *, provider: str = "claude_code", tail: str
     return f"subscription exhausted on {provider} {until_phrase(limit)}; {tail}"
 
 
-def status_line(provider: str, until: datetime) -> str:
-    """Return the ``chain-status`` and ``/health`` line: ``claude_code: subscription_exhausted until 15:00 CET``."""
-    return f"{provider}: {SUBSCRIPTION_EXHAUSTED} until {wall_clock(until)}"
-
-
-def hold_statuses(
-    entries: Iterable[tuple[str, str, float]], *, now: datetime | None = None
-) -> list[dict[str, str]]:
-    """Return one hold per provider held for :data:`SUBSCRIPTION_EXHAUSTED`, as ``/health`` lists it.
-
-    Each hold is ``{"provider", "reason", "until", "line"}``: ``until`` is
-    ISO 8601, ``line`` is :func:`status_line`.
-
-    Args:
-        entries: ``(ref, reason, ttl_remaining_s)`` of each tripped ref, as
-            ``/health`` lists them.
-        now: The current time, timezone-aware; the breaker's wall clock
-            when omitted. A hold lifts at ``now`` plus the longest
-            remaining hold of the provider's refs.
-    """
-    moment = now or breaker.wall_now()
-    longest: dict[str, float] = {}
-    for ref, reason, ttl_remaining_s in entries:
-        if reason != SUBSCRIPTION_EXHAUSTED:
-            continue
-        provider = ref.split("/", 1)[0]
-        longest[provider] = max(longest.get(provider, 0.0), float(ttl_remaining_s))
-    holds: list[dict[str, str]] = []
-    for provider, seconds in sorted(longest.items()):
-        until = moment + timedelta(seconds=seconds)
-        holds.append(
-            {
-                "provider": provider,
-                "reason": SUBSCRIPTION_EXHAUSTED,
-                "until": until.isoformat(),
-                "line": status_line(provider, until),
-            }
-        )
-    return holds
-
-
 __all__ = [
     "DEFAULT_HOLD_S",
     "MAX_HOLD_S",
@@ -402,10 +361,8 @@ __all__ = [
     "answer_text",
     "configured_default_hold_s",
     "hold_sentence",
-    "hold_statuses",
     "is_usage_limit",
     "parse_usage_limit",
     "reset_time",
-    "status_line",
     "until_phrase",
 ]

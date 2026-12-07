@@ -23,6 +23,7 @@ from repoach.forge.github import GitHubForge
 from repoach.forge.gitlab import GitLabForge
 from repoach.forge.protocol import (
     ARCHIVE_MARKER,
+    MERGE_ATTEMPTS_MARKER,
     carries_marker,
     marked_body,
     neutralise_html_comments,
@@ -122,16 +123,20 @@ class Store:
         return CommandResult(0, "", "", argv=argv)
 
 
-def _forge(kind: str, tmp_path: Path, store: Store) -> GitHubForge | GitLabForge:
+def _forge(
+    kind: str, tmp_path: Path, store: Store, *, bot: str = BOT, merge: str = ""
+) -> GitHubForge | GitLabForge:
     binary = tmp_path / kind
     binary.write_text("")
     if kind == "gh":
         forge: GitHubForge | GitLabForge = GitHubForge(
-            cwd=tmp_path, gh_path=str(binary), bot_login=BOT
+            cwd=tmp_path, gh_path=str(binary), bot_login=bot, merge_login=merge
         )
         forge._spawn = store.github
     else:
-        forge = GitLabForge(cwd=tmp_path, glab_path=str(binary), bot_username=BOT)
+        forge = GitLabForge(
+            cwd=tmp_path, glab_path=str(binary), bot_username=bot, merge_username=merge
+        )
         forge._spawn = store.gitlab
     return forge
 
@@ -254,3 +259,82 @@ def test_the_archive_json_round_trips_through_a_marked_comment(kind: str, tmp_pa
     assert match is not None
     assert json.loads(match.group(1)) == payload
     assert store.bodies(ARCHIVE_MARKER)[0].count("<!--") == 1
+
+
+MERGE_ID = "repoach-merge[bot]"
+
+
+@pytest.mark.parametrize("kind", FORGES)
+def test_the_merge_attempts_marker_trusts_the_injected_merge_identity(
+    kind: str, tmp_path: Path
+) -> None:
+    """SP-FORGE-MARKER-TRUST Behavior (marker trust mapping) 2 and 5, on both forges.
+
+    The injected merge identity is admitted for the merge-attempts marker
+    only; with an empty injected merge login it is trusted for nothing,
+    and a stranger's marker comment is never admitted.
+    """
+    store = Store()
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nstranger", author="mallory")
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nmerge", author=MERGE_ID)
+    store.add(f"{ARCHIVE_MARKER}\nmerge archive", author=MERGE_ID)
+
+    forge = _forge(kind, tmp_path, store, merge=MERGE_ID)
+    found = forge.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER)
+    assert found is not None and found.author == MERGE_ID
+    assert forge.find_marked_comment(PR, ARCHIVE_MARKER) is None
+
+    empty = _forge(kind, tmp_path, store, merge="")
+    assert empty.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER) is None
+
+
+def test_an_empty_bot_login_trusts_no_marker_on_either_forge(tmp_path: Path) -> None:
+    """SP-FORGE-MARKER-TRUST D1: a set merge login admits nothing without a bot."""
+    store = Store()
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nmerge", author=MERGE_ID)
+    store.add(f"{ARCHIVE_MARKER}\nmerge archive", author=MERGE_ID)
+
+    for kind in FORGES:
+        forge = _forge(kind, tmp_path, store, bot="", merge=MERGE_ID)
+        assert forge.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER) is None, kind
+        assert forge.find_marked_comment(PR, ARCHIVE_MARKER) is None, kind
+
+
+@pytest.mark.parametrize(
+    ("oldest_author", "newer_author"),
+    [(BOT, MERGE_ID), (MERGE_ID, BOT)],
+    ids=["bot-oldest", "merge-identity-oldest"],
+)
+def test_gitlab_upsert_attempt_keeps_oldest_when_bot_and_merge_identity_both_commented(
+    oldest_author: str, newer_author: str, tmp_path: Path
+) -> None:
+    """SP-FORGE-MARKER-TRUST D3: the GitLab upsert trusts both identities.
+
+    The oldest merge-attempts note is edited whoever wrote it, the other
+    trusted one is deleted, and a stranger's older note bearing the marker
+    is left as it was.
+    """
+    store = Store()
+    stranger = store.add(f"{MERGE_ATTEMPTS_MARKER}\nstranger", author="mallory")
+    oldest = store.add(f"{MERGE_ATTEMPTS_MARKER}\nfirst", author=oldest_author)
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nsecond", author=newer_author)
+    forge = _forge("glab", tmp_path, store, merge=MERGE_ID)
+
+    kept = forge.upsert_marked_comment(PR, MERGE_ATTEMPTS_MARKER, "attempts")
+
+    assert kept.id == oldest
+    assert [(c["id"], c["body"], c["author"]) for c in store.comments] == [
+        (stranger, f"{MERGE_ATTEMPTS_MARKER}\nstranger", "mallory"),
+        (oldest, f"{MERGE_ATTEMPTS_MARKER}\nattempts", oldest_author),
+    ]
+
+
+def test_gitlab_note_without_author_never_trusted(tmp_path: Path) -> None:
+    """A note with an empty author carries no marker, the merge-attempts one included."""
+    store = Store()
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nanonymous", author="")
+    store.add(f"{ARCHIVE_MARKER}\nanonymous archive", author="")
+    forge = _forge("glab", tmp_path, store, merge=MERGE_ID)
+
+    assert forge.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER) is None
+    assert forge.find_marked_comment(PR, ARCHIVE_MARKER) is None

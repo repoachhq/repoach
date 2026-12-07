@@ -13,13 +13,20 @@ SP-UNIVERSAL-PROJECT-CONFIG), which also supplies the merge method,
 ``remove_source_branch`` and the bot identity.  The bot identity is
 ``REPOACH_REVIEW_BOT_LOGIN`` > ``[review].bot_username`` > the forge's
 default: ``github-actions[bot]`` on GitHub, empty on GitLab — a GitLab
-run must name its bot, or trust no marker.
+run must name its bot, or trust no marker.  The merge identity is
+resolved here too (SP-FORGE-MARKER-TRUST G2): ``REPOACH_MERGE_ACTOR``
+(:attr:`~repoach.core.config.Settings.merge_actor`) is a GitHub login
+and is injected into GitHub only.  On GitLab someone else may hold the
+same name, so GitLab receives a merge identity only through an explicit
+``merge_username`` argument; a configured value dropped for GitLab is
+logged.  Empty trusts nobody new.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from ..core.config import get_settings
 from ..core.logging import get_logger
 from ..core.paths import project_root
 from ..project.config import ForgeName
@@ -100,6 +107,7 @@ def select_forge(
     override: str | None = None,
     cwd: Path | None = None,
     bot_username: str | None = None,
+    merge_username: str | None = None,
 ) -> Forge:
     """Build the forge for the repository at ``cwd``.
 
@@ -109,6 +117,11 @@ def select_forge(
         cwd: The clone the forge operates in (default: the process cwd).
         bot_username: The bot login the forge trusts, overriding the configured one
             (the fixture recorder replays under the recording's class word).
+        merge_username: The merge identity the forge trusts for the marker
+            :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to its
+            role. ``None`` means
+            :attr:`~repoach.core.config.Settings.merge_actor` on GitHub and
+            nobody on GitLab.
 
     Returns:
         A :class:`~repoach.forge.github.GitHubForge` or
@@ -123,12 +136,25 @@ def select_forge(
     config = resolved if resolved is not None else _resolved(resolved_cwd)
     name, source = resolve_forge_name(config, override=override)
     bot = bot_username if bot_username is not None else effective_bot_username(config, name)
+    if merge_username is not None:
+        merge_login = merge_username
+    elif name == "gitlab":
+        merge_login = ""
+        if get_settings().merge_actor:
+            _log.warning(
+                "forge.merge_actor_dropped",
+                forge=name,
+                setting="REPOACH_MERGE_ACTOR",
+                reason="a GitHub login is not trusted on GitLab",
+            )
+    else:
+        merge_login = get_settings().merge_actor
     forge: Forge
     if name == "gitlab":
-        forge = GitLabForge(cwd=resolved_cwd, bot_username=bot)
+        forge = GitLabForge(cwd=resolved_cwd, bot_username=bot, merge_username=merge_login)
         binary = "glab"
     else:
-        forge = GitHubForge(cwd=resolved_cwd, bot_login=bot)
+        forge = GitHubForge(cwd=resolved_cwd, bot_login=bot, merge_login=merge_login)
         binary = "gh"
     if not forge.available():
         raise ForgeUnavailableError(
@@ -136,7 +162,9 @@ def select_forge(
             f"install it or authenticate with {_TOKEN_VARS[name]}",
             binary=binary,
         )
-    _log.debug("forge.selected", forge=name, source=source, bot_username=bot)
+    _log.debug(
+        "forge.selected", forge=name, source=source, bot_username=bot, merge_username=merge_login
+    )
     return forge
 
 

@@ -31,9 +31,10 @@ import functools
 import itertools
 import re
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -52,6 +53,23 @@ MERGE_ATTEMPTS_MARKER = "<!-- repoach-merge-attempts:v1 -->"
 Written by the merge lanes with the merge identity's token, so a forge
 also trusts that identity for this marker, and for no other
 (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9).
+"""
+
+MERGE_IDENTITY_ROLE = "merge"
+"""The extra trust role the merge lanes write as, beside the review bot."""
+
+MARKER_TRUST_ROLES: Mapping[str, str] = MappingProxyType(
+    {MERGE_ATTEMPTS_MARKER: MERGE_IDENTITY_ROLE}
+)
+"""The protocol-level mapping from marker to the extra trust role it admits.
+
+The bot identity may carry every marker. A marker listed here also admits
+the login the forge holds under that role, and no other marker admits it:
+today only :data:`MERGE_ATTEMPTS_MARKER` admits the merge identity
+(SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). A forge holding no login for
+a role trusts nobody extra for the marker, and a forge holding no bot login
+trusts nobody for any marker — the mapping fails closed
+(SP-FORGE-MARKER-TRUST). Read-only, so no importer can widen trust at runtime.
 """
 
 PullRequestState = Literal["open", "merged", "closed", "locked", "unknown"]
@@ -967,6 +985,56 @@ def trusted(bot_username: str, author: str) -> bool:
         True only when both are non-empty and equal.
     """
     return bool(bot_username) and bool(author) and author == bot_username
+
+
+def marker_trust_logins(
+    bot_username: str, marker: str, role_logins: Mapping[str, str]
+) -> frozenset[str]:
+    """Every login whose comment may carry ``marker`` (fail-closed).
+
+    Args:
+        bot_username: The bot identity; it may carry every marker.
+        marker: The HTML marker naming the comment.
+        role_logins: The logins the forge holds per extra trust role,
+            keyed by role name (e.g. :data:`MERGE_IDENTITY_ROLE`).
+
+    Returns:
+        The empty set when ``bot_username`` is empty, whatever the marker
+        and the role logins. Otherwise ``bot_username``, plus the login
+        of the role :data:`MARKER_TRUST_ROLES` maps ``marker`` to, when
+        the forge holds a non-empty one (SP-FORGE-MARKER-TRUST).
+    """
+    if not bot_username:
+        return frozenset()
+    logins = {bot_username}
+    role = MARKER_TRUST_ROLES.get(marker)
+    if role is not None:
+        extra = role_logins.get(role) or ""
+        if extra:
+            logins.add(extra)
+    return frozenset(logins)
+
+
+def marker_author(
+    bot_username: str, author: str, marker: str, role_logins: Mapping[str, str]
+) -> bool:
+    """Whether ``author`` may have authored the comment ``marker`` opens.
+
+    Fail-closed twin of :func:`marker_trust_logins`: a missing or empty
+    author never matches, an empty bot login admits nobody, and an empty
+    role login never widens trust (SP-EVIDENCE-SENTINEL-AUTHOR,
+    SP-FORGE-MARKER-TRUST).
+
+    Args:
+        bot_username: The bot identity.
+        author: The comment's author as the forge reports it.
+        marker: The HTML marker naming the comment.
+        role_logins: The logins the forge holds per extra trust role.
+
+    Returns:
+        True when ``author`` is one of :func:`marker_trust_logins`.
+    """
+    return bool(author) and author in marker_trust_logins(bot_username, marker, role_logins)
 
 
 FORGE_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")

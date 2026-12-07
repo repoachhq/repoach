@@ -38,6 +38,7 @@ from repoach.llm_proxy.providers.antigravity import (
     AgyVersionError,
     AgyWorkdirError,
     AntigravityProvider,
+    agy_result_error,
     agy_version_problem,
     client,
     make_turn_workdir,
@@ -45,6 +46,16 @@ from repoach.llm_proxy.providers.antigravity import (
 )
 from repoach.llm_proxy.providers.antigravity import workdir as workdir_module
 from repoach.llm_proxy.providers.antigravity.client import AGY_LOG_PREFIX
+from repoach.llm_proxy.providers.antigravity.measure import (
+    AGY_MEASURE_ERROR_MAX_CHARS,
+    AGY_MEASURE_STATUS_MAX_CHARS,
+    AGY_MEASURE_STDERR_TAIL_CHARS,
+    AGY_MEASURE_STDOUT_TAIL_CHARS,
+    AGY_MEASURE_STDOUT_TAIL_LINES,
+    AgyFailureMeasurement,
+    measure_agy_failure,
+    redact_agy_text,
+)
 from repoach.llm_proxy.providers.antigravity.workdir import AGY_WORKDIR_MARKERS
 from repoach.llm_proxy.providers.base import ProviderConfig
 from repoach.llm_proxy.providers.exceptions import (
@@ -73,6 +84,7 @@ if sys.argv[1:] == ["--version"]:
     append(record)
     time.sleep(config["version_sleep_s"])
     sys.stdout.write(config["version"] + "\\n")
+    sys.stderr.write(config["version_stderr"])
     if config["disable_after_version"]:
         os.chmod(__file__, 0o644)
     sys.exit(config["version_exit"])
@@ -159,6 +171,7 @@ class FakeAgy:
         *,
         version: str = "1.5.10",
         version_exit: int = 0,
+        version_stderr: str = "",
         lines: list[Any] | None = None,
         stderr: str = "",
         exit_code: int = 0,
@@ -184,6 +197,7 @@ class FakeAgy:
             "stderr": stderr,
             "version": version,
             "version_exit": version_exit,
+            "version_stderr": version_stderr,
             "version_sleep_s": version_sleep_s,
             "close_stdin": close_stdin,
             "lines": lines if lines is not None else [_result_event()],
@@ -1577,6 +1591,798 @@ async def test_antigravity_probe_workdir_failure_matches_a_turn_failure(
     assert type(probe_exc) is type(turn_exc) is AgyWorkdirError
     assert "mode 0755, not 0700" in str(probe_exc)
     assert "mode 0755, not 0700" in str(turn_exc)
+
+
+async def test_antigravity_failure_measure_logs_result_error_on_nonzero_exit(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC1: non-zero exit with ERROR result logs measurement with full error; raw_error attached."""
+    provider = _provider(fake_agy)
+    long_error = "x" * 3000
+    fake_agy.configure(
+        lines=[_result_event(status="ERROR", response="", error=long_error)],
+        exit_code=1,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_1")
+    finally:
+        logger.remove(sink_id)
+
+    # One ANTIGRAVITY_FAILURE_MEASURE line emitted
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    import json
+
+    # Format: "ANTIGRAVITY_FAILURE_MEASURE:request_id=req_1 {json}"
+    # Split after the tag, then find the JSON start
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    json_start = rest.find("{")
+    measure_json = rest[json_start:]
+    measure_data = json.loads(measure_json)
+    assert measure_data["returncode"] == 1
+    assert measure_data["status"] == "ERROR"
+    assert measure_data["error"] == long_error
+    assert measure_data["stdout_tail"] == ""
+    assert measure_data["stdout_lines"] >= 1
+
+    assert exc.raw_error == measure_data
+    assert len(str(exc)) > 2000
+    assert long_error[: cli_common.CLI_ERROR_TEXT_MAX_CHARS] in str(exc)
+    assert "x" * (cli_common.CLI_ERROR_TEXT_MAX_CHARS + 1) not in str(exc)
+    assert type(exc) is ProviderError
+    assert not isinstance(exc, SubscriptionLimitError)
+
+
+async def test_antigravity_failure_measure_captures_stderr_and_stdout_without_result_event(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC2: non-zero exit without result event captures both stderr and stdout tails."""
+    provider = _provider(fake_agy)
+    fake_agy.configure(
+        lines=[
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            "agy: session expired, run agy login",
+        ],
+        stderr="fatal: keyring is locked\n",
+        exit_code=3,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_2")
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    import json
+
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    json_start = rest.find("{")
+    measure_json = rest[json_start:]
+    measure_data = json.loads(measure_json)
+    assert measure_data["returncode"] == 3
+    assert measure_data["status"] is None
+    assert measure_data["error"] is None
+    assert "keyring is locked" in measure_data["stderr_tail"]
+    assert "session expired" in measure_data["stdout_tail"]
+    assert "conversation_id" not in measure_data["stdout_tail"]
+    assert measure_data["stdout_lines"] == 2
+    assert exc.raw_error == measure_data
+    assert type(exc) is ProviderError
+
+
+async def test_antigravity_failure_measure_logs_non_success_status_on_zero_exit(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC3: zero exit with non-SUCCESS status logs measurement with status, no stdout_tail."""
+    provider = _provider(fake_agy)
+    event = _result_event(status="SUCCESS", response="partial")
+    event["result"]["status"] = "WAITING"
+    fake_agy.configure(lines=[event], exit_code=0)
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_3")
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    import json
+
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    json_start = rest.find("{")
+    measure_json = rest[json_start:]
+    measure_data = json.loads(measure_json)
+    assert measure_data["returncode"] == 0
+    assert measure_data["status"] == "WAITING"
+    # No explicit error field in the result payload -> error is None
+    # The provider constructs "agy returned status='WAITING'" for the error message
+    assert measure_data["error"] is None
+    assert measure_data["stdout_tail"] == ""
+    assert measure_data["stdout_lines"] >= 1
+    assert exc.raw_error == measure_data
+    assert type(exc) is ProviderError
+
+
+async def test_antigravity_failure_measure_attached_on_zero_exit_without_result_event(
+    fake_agy: FakeAgy,
+) -> None:
+    """Zero exit without result event attaches the full measurement as raw_error."""
+    provider = _provider(fake_agy)
+    fake_agy.configure(
+        lines=[
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            "unexpected end of stream",
+        ],
+        stderr="broken pipe\n",
+        exit_code=0,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request(), request_id="req_4")
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    rest = measure_lines[0].split("ANTIGRAVITY_FAILURE_MEASURE:", 1)[1].strip()
+    measure_data = json.loads(rest[rest.find("{") :])
+    assert measure_data["returncode"] == 0
+    assert measure_data["status"] is None
+    assert measure_data["error"] is None
+    assert "broken pipe" in measure_data["stderr_tail"]
+    assert "unexpected end of stream" in measure_data["stdout_tail"]
+    assert "conversation_id" not in measure_data["stdout_tail"]
+    assert measure_data["stdout_lines"] == 2
+    assert exc.raw_error == measure_data
+    assert type(exc) is ProviderError
+
+
+async def test_antigravity_success_turn_emits_no_failure_measure(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC4: successful turn emits no ANTIGRAVITY_FAILURE_MEASURE line."""
+    provider = _provider(fake_agy)
+    fake_agy.configure(lines=[_result_event(response="PONG")], exit_code=0)
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        chunks = await collect_stream(provider, make_request())
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 0, f"Expected no failure measure lines, got: {measure_lines}"
+    assert _text_deltas(chunks) == ["PONG"]
+
+
+def test_measure_agy_failure_caps_error_and_tails() -> None:
+    """AC5: measure_agy_failure caps error at 8000, stderr/stdout tails at 4000."""
+    from repoach.llm_proxy.providers.antigravity.measure import (
+        AGY_MEASURE_ERROR_MAX_CHARS,
+        AGY_MEASURE_STDERR_TAIL_CHARS,
+        AGY_MEASURE_STDOUT_TAIL_CHARS,
+        measure_agy_failure,
+    )
+
+    # Error longer than cap
+    long_error = "E" * (AGY_MEASURE_ERROR_MAX_CHARS + 100)
+    long_stderr = "S" * (AGY_MEASURE_STDERR_TAIL_CHARS + 100)
+    long_stdout = "O" * (AGY_MEASURE_STDOUT_TAIL_CHARS + 100)
+    payload = {"status": "ERROR", "error": long_error}
+    m = measure_agy_failure(
+        returncode=1,
+        stdout=long_stdout,
+        stderr=long_stderr,
+        result_payload=payload,
+        req_tag="req_test",
+    )
+    assert len(m.error) == AGY_MEASURE_ERROR_MAX_CHARS
+    assert len(m.stderr_tail) == AGY_MEASURE_STDERR_TAIL_CHARS
+    assert m.stdout_tail == ""
+    assert m.stdout_lines == 1
+
+    m2 = measure_agy_failure(
+        returncode=2,
+        stdout=long_stdout,
+        stderr=long_stderr,
+        result_payload=None,
+        req_tag="req_test2",
+    )
+    assert m2.error is None
+    assert len(m2.stderr_tail) == AGY_MEASURE_STDERR_TAIL_CHARS
+    assert len(m2.stdout_tail) == AGY_MEASURE_STDOUT_TAIL_CHARS
+    assert m2.stdout_lines == 1
+
+
+def test_measure_agy_failure_keeps_error_head_and_stream_tails() -> None:
+    """The error cap keeps the start of the text, the stream caps keep its end."""
+    text = f"HEADMARK {'x' * AGY_MEASURE_ERROR_MAX_CHARS} TAILMARK"
+    with_result = measure_agy_failure(
+        returncode=1,
+        stdout="",
+        stderr=text,
+        result_payload={"status": "ERROR", "error": text},
+        req_tag="",
+    )
+    without_result = measure_agy_failure(
+        returncode=1, stdout=text, stderr="", result_payload=None, req_tag=""
+    )
+    assert with_result.error is not None
+    assert with_result.error.startswith("HEADMARK")
+    assert "TAILMARK" not in with_result.error
+    for tail in (with_result.stderr_tail, without_result.stdout_tail):
+        assert tail.endswith("TAILMARK")
+        assert "HEADMARK" not in tail
+
+
+@pytest.mark.parametrize(
+    ("error_value", "expected"),
+    [
+        ({"code": 429}, '{"code": 429}'),
+        (["quota", 429], '["quota", 429]'),
+        (429, "429"),
+        ({"someone@example.com": 429}, '{"***": 429}'),
+        ({"detail": ["login\n1//0gRefreshTokenValue_abcdefghij"]}, '{"detail": ["login\\n***"]}'),
+        ("", None),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_measure_agy_failure_with_non_string_error(
+    error_value: object, expected: str | None
+) -> None:
+    """A non-string error is recorded as redacted JSON, an empty one as None."""
+    payload = {"status": "ERROR", "error": error_value}
+    m = measure_agy_failure(returncode=1, stdout="", stderr="", result_payload=payload, req_tag="")
+    assert m.error == expected
+    assert str(agy_result_error(payload, None)) == (expected or "agy returned status='ERROR'")
+
+
+def test_measure_agy_failure_caps_a_non_string_error() -> None:
+    """The JSON form of a non-string error obeys the error cap."""
+    payload = {"status": "ERROR", "error": {"detail": "x" * AGY_MEASURE_ERROR_MAX_CHARS}}
+    m = measure_agy_failure(returncode=1, stdout="", stderr="", result_payload=payload, req_tag="")
+    assert m.error is not None
+    assert len(m.error) == AGY_MEASURE_ERROR_MAX_CHARS
+
+
+def test_redact_agy_text_masks_url_fragment() -> None:
+    """An opaque token in a URL fragment is masked by the URL rule alone."""
+    text = "open https://login.example.com/cb#access_token=opaqueValue123 now"
+    assert redact_agy_text(text) == "open https://login.example.com/cb#*** now"
+
+
+def _straddling(cap: int) -> str:
+    """Text whose refresh token starts 10 chars before *cap*, too short to match once cut."""
+    return "x" * (cap - 11) + " 1//" + "t" * 40
+
+
+@pytest.mark.parametrize(
+    ("event_error", "line", "stderr", "exit_code"),
+    [
+        (None, None, _straddling(cli_common.CLI_ERROR_TEXT_MAX_CHARS), 3),
+        (_straddling(cli_common.CLI_ERROR_TEXT_MAX_CHARS), None, "", 0),
+        (None, _straddling(200), "", 0),
+    ],
+    ids=["exit", "result", "no-result"],
+)
+async def test_agy_error_message_redacts_before_truncating(
+    fake_agy: FakeAgy, event_error: str | None, line: str | None, stderr: str, exit_code: int
+) -> None:
+    """A secret straddling a message cap is masked whole before the cut."""
+    lines: list[Any] = [] if line is None else [line]
+    if event_error is not None:
+        lines.append(_result_event(status="ERROR", response="", error=event_error))
+    fake_agy.configure(lines=lines, stderr=stderr, exit_code=exit_code)
+    _, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    assert "***" in str(exc)
+    assert "ttt" not in str(exc)
+
+
+@pytest.mark.parametrize(("exit_code", "status"), [(3, None), (3, "SUCCESS"), (0, None)])
+async def test_agy_error_message_never_carries_stream_events(
+    fake_agy: FakeAgy, exit_code: int, status: str | None
+) -> None:
+    """With stderr empty the message holds the non-event stdout lines, redacted."""
+    lines: list[Any] = [
+        {"event": "message", "message": {"content": "model output echo"}},
+        "agy: login at https://login.example.com/cb#opaqueValue123",
+    ]
+    if status is not None:
+        lines.append(_result_event(status=status, response="model reply"))
+    fake_agy.configure(lines=lines, stderr="", exit_code=exit_code)
+    emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    assert "agy: login at https://login.example.com/cb#***" in str(exc)
+    surfaces = "\n".join([str(exc), *emitted])
+    for leaked in ("model output echo", "model reply", '"event"', "opaqueValue123"):
+        assert leaked not in surfaces
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "message"),
+    [(3, "agy CLI exited 3:"), (0, "agy CLI emitted no result event:")],
+    ids=["nonzero-exit", "zero-exit"],
+)
+async def test_agy_error_message_with_only_event_lines_has_empty_detail(
+    fake_agy: FakeAgy, exit_code: int, message: str
+) -> None:
+    """With stderr empty and only events on stdout, the message and the tail are empty."""
+    fake_agy.configure(
+        lines=[
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            {"event": "message", "message": {"content": "model output echo"}},
+        ],
+        stderr="",
+        exit_code=exit_code,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    finally:
+        logger.remove(sink_id)
+
+    assert type(exc) is ProviderError
+    assert str(exc) == message
+    assert _text_deltas(emitted) == [message]
+    assert exc.raw_error is not None
+    assert exc.raw_error["stdout_lines"] == 2
+    assert exc.raw_error["stdout_tail"] == ""
+    assert sum(m.startswith("ANTIGRAVITY_FAILURE_MEASURE:") for m in messages) == 1
+    surfaces = "\n".join([*messages, *_strings(exc.raw_error), str(exc), *emitted])
+    for leaked in ("model output echo", "conversation_id", '"event"'):
+        assert leaked not in surfaces
+
+
+def test_measure_agy_failure_stdout_tail_skips_json_event_lines() -> None:
+    """stdout_tail keeps only lines that do not parse as JSON events (G5/A2)."""
+    from repoach.llm_proxy.providers.antigravity.measure import measure_agy_failure
+
+    stdout = (
+        json.dumps({"event": "message", "message": {"content": "model output echo"}})
+        + "\nraw failure banner\n"
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool"}})
+    )
+    m = measure_agy_failure(
+        returncode=1, stdout=stdout, stderr="", result_payload=None, req_tag="req_f"
+    )
+    assert m.stdout_tail == "raw failure banner"
+    assert "model output echo" not in m.stdout_tail
+    assert m.stdout_lines == 3
+    m_with_payload = measure_agy_failure(
+        returncode=0, stdout=stdout, stderr="", result_payload={"status": "ERROR"}, req_tag="req_f2"
+    )
+    assert m_with_payload.stdout_tail == ""
+
+
+async def test_antigravity_failure_measure_keeps_error_classes_unchanged(
+    fake_agy: FakeAgy,
+) -> None:
+    """AC6: quota/auth texts raise plain ProviderError with raw_error; max_output_tokens raises OutputCapExceededError."""
+    provider = _provider(fake_agy)
+
+    # Quota-style error -> plain ProviderError with raw_error
+    for text in (
+        "RESOURCE_EXHAUSTED: quota exceeded for gemini-3.8-flash-medium, retry after 3h",
+        "authentication required: run agy login",
+    ):
+        fake_agy.configure(
+            lines=[_result_event(status="ERROR", response="", error=text)], exit_code=1
+        )
+        messages: list[str] = []
+        sink_id = logger.add(
+            lambda m, msgs=messages: msgs.append(m.record["message"]), level="WARNING"
+        )
+        try:
+            _, exc = await _collect_until_error(provider, make_request())
+        finally:
+            logger.remove(sink_id)
+        assert type(exc) is ProviderError
+        assert not isinstance(exc, SubscriptionLimitError)
+        assert exc.raw_error is not None
+        assert exc.raw_error["error"] == text
+
+    # Output cap error -> OutputCapExceededError with raw_error
+    fake_agy.configure(
+        lines=[_result_event(status="ERROR", response="", error="max_output_tokens")],
+        exit_code=1,
+    )
+    messages = []
+    sink_id = logger.add(lambda m, msgs=messages: msgs.append(m.record["message"]), level="WARNING")
+    try:
+        _, exc = await _collect_until_error(provider, make_request())
+    finally:
+        logger.remove(sink_id)
+    assert isinstance(exc, OutputCapExceededError)
+    assert exc.raw_error == {
+        "returncode": 1,
+        "status": "ERROR",
+        "error": "max_output_tokens",
+        "stderr_tail": "",
+        "stdout_tail": "",
+        "stdout_lines": 1,
+    }
+
+
+def test_measure_agy_failure_drops_a_cut_event_line() -> None:
+    """A partial event left by a killed agy never reaches stdout_tail (G5/A2)."""
+    stdout = 'raw failure banner\n\n  {"event":"message","message":{"content":"model out'
+    m = measure_agy_failure(
+        returncode=-9, stdout=stdout, stderr="", result_payload=None, req_tag=""
+    )
+    assert m.stdout_tail == "raw failure banner"
+    assert m.stdout_lines == 3
+
+
+def test_measure_agy_failure_caps_stdout_tail_line_count() -> None:
+    """stdout_tail keeps only the last AGY_MEASURE_STDOUT_TAIL_LINES non-event lines."""
+    stdout = "\n".join(f"line {index}" for index in range(AGY_MEASURE_STDOUT_TAIL_LINES + 5))
+    m = measure_agy_failure(returncode=1, stdout=stdout, stderr="", result_payload=None, req_tag="")
+    kept = m.stdout_tail.splitlines()
+    assert len(kept) == AGY_MEASURE_STDOUT_TAIL_LINES == 20
+    assert kept[0] == "line 5"
+    assert kept[-1] == "line 24"
+
+
+def test_measure_agy_failure_handles_empty_and_unicode_output() -> None:
+    """Empty output, an unknown exit status and non-ASCII text survive the JSON log line."""
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        empty = measure_agy_failure(
+            returncode=None, stdout="", stderr="", result_payload=None, req_tag=""
+        )
+        accented = measure_agy_failure(
+            returncode=1,
+            stdout="",
+            stderr="trousseau verrouillé 🔒",
+            result_payload={"status": "ERROR", "error": "quota épuisé — 配额"},
+            req_tag="",
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert empty.as_dict() == {
+        "returncode": None,
+        "status": None,
+        "error": None,
+        "stderr_tail": "",
+        "stdout_tail": "",
+        "stdout_lines": 0,
+    }
+    assert accented.error == "quota épuisé — 配额"
+    assert accented.stderr_tail == "trousseau verrouillé 🔒"
+    logged = [json.loads(message[message.index("{") :]) for message in messages]
+    assert logged == [empty.as_dict(), accented.as_dict()]
+
+
+_AGY_SECRETS = (
+    "4/0AbCdEfOauthCode",
+    "4/0BareCodeValue_xyz",
+    "ya29.a0AfB_accessToken",
+    "1//0gRefreshTokenValue_abcdefghij",
+    "AIza" + "k" * 35,
+    "bearerCredential123",
+    "opaqueValue123",
+    "ghp_" + "g" * 36,
+    "someone@example.com",
+    "hunter2pass",
+)
+_AGY_SECRET_TEXT = (
+    "code 4/0BareCodeValue_xyz visit https://accounts.example.com/auth?code=4/0AbCdEfOauthCode "
+    "cb https://login.example.com/cb#access_token=opaqueValue123 "
+    "token ya29.a0AfB_accessToken refresh 1//0gRefreshTokenValue_abcdefghij "
+    f"key {'AIza' + 'k' * 35} Authorization: Bearer bearerCredential123 "
+    f"forge {'ghp_' + 'g' * 36} "
+    "account someone@example.com proxy http://user:hunter2pass@proxy.example.com"
+)
+_AGY_SECRET_SHAPES = (
+    "4/0BareCodeValue_xyz",
+    "ya29.a0AfB_accessToken",
+    "1//0gRefreshTokenValue_abcdefghij",
+    "AIza" + "k" * 35,
+    "Bearer bearerCredential123",
+    "ghp_" + "g" * 36,
+    "someone@example.com",
+    "http://user:hunter2pass@proxy.example.com",
+    "https://accounts.example.com/auth?code=4/0AbCdEfOauthCode",
+    "https://login.example.com/cb#access_token=opaqueValue123",
+)
+_AGY_SECRET_MAPPING = {shape: f"login\n{shape}" for shape in _AGY_SECRET_SHAPES}
+_AGY_REPLY_MARKER = "model reply marker"
+
+
+def _secret_result(status: object, error: object) -> dict[str, Any]:
+    """A result event carrying the canaries in its reply and in a key of its own."""
+    return {
+        "event": "result",
+        "result": {
+            "status": status,
+            "response": f"{_AGY_REPLY_MARKER} {_AGY_SECRET_TEXT}",
+            "error": error,
+            "extra": _AGY_SECRET_TEXT,
+        },
+    }
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Every string of a decoded JSON value, dict keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(key)
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+_AGY_FAILED_RESULTS = {
+    "text": _secret_result(f"ERROR {_AGY_SECRET_TEXT}", _AGY_SECRET_TEXT),
+    "mapping": _secret_result(_AGY_SECRET_MAPPING, _AGY_SECRET_MAPPING),
+    "status-only": _secret_result(f"ERROR {_AGY_SECRET_TEXT}", ""),
+    "status-mapping-only": _secret_result(_AGY_SECRET_MAPPING, ""),
+}
+_AGY_FAILURE_PATHS = (
+    *((code, result) for code in (1, 0) for result in _AGY_FAILED_RESULTS.values()),
+    (1, _secret_result("SUCCESS", "")),
+    (3, None),
+    (0, None),
+)
+
+
+@pytest.mark.parametrize("with_stderr", [True, False], ids=["stderr", "no-stderr"])
+@pytest.mark.parametrize(
+    ("exit_code", "result"),
+    _AGY_FAILURE_PATHS,
+    ids=[
+        *(f"exit{code}-{name}" for code in (1, 0) for name in _AGY_FAILED_RESULTS),
+        "exit1-success",
+        "exit3-no-result",
+        "exit0-no-result",
+    ],
+)
+async def test_agy_failure_canary_never_reaches_any_sink(
+    fake_agy: FakeAgy, exit_code: int, result: dict[str, Any] | None, with_stderr: bool
+) -> None:
+    """AC11: no canary of the pattern table reaches a log line, raw_error, message or SSE."""
+    lines: list[Any] = [
+        {"event": "message", "message": {"content": _AGY_SECRET_TEXT}},
+        _AGY_SECRET_TEXT,
+    ]
+    if result is not None:
+        lines.append(result)
+    fake_agy.configure(
+        lines=lines, stderr=_AGY_SECRET_TEXT if with_stderr else "", exit_code=exit_code
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    finally:
+        logger.remove(sink_id)
+
+    record = exc.raw_error
+    assert record is not None
+    surfaces = "\n".join([*messages, *_strings(record), str(exc), *emitted])
+    assert [secret for secret in _AGY_SECRETS if secret in surfaces] == []
+    assert _AGY_REPLY_MARKER not in surfaces
+    assert sum(m.startswith("ANTIGRAVITY_FAILURE_MEASURE:") for m in messages) == 1
+    assert "***" in str(exc)
+    if with_stderr:
+        assert "***" in record["stderr_tail"]
+    else:
+        assert record["stderr_tail"] == ""
+    if result is None:
+        assert record["status"] is None
+        assert record["error"] is None
+        assert "***" in record["stdout_tail"]
+    else:
+        assert isinstance(record["status"], str)
+        assert len(record["status"]) <= AGY_MEASURE_STATUS_MAX_CHARS
+        assert record["stdout_tail"] == ""
+        if result["result"]["status"] == "SUCCESS":
+            assert record["status"] == "SUCCESS"
+        else:
+            assert "***" in record["status"]
+        if result["result"]["error"]:
+            assert "***" in record["error"]
+        else:
+            assert record["error"] is None
+
+
+def test_agy_measurement_as_dict_redacts_every_field() -> None:
+    """A field its builder did not redact is still masked on the way out."""
+    record = AgyFailureMeasurement(
+        returncode=1,
+        status=_AGY_SECRET_TEXT,
+        error=_AGY_SECRET_TEXT,
+        stderr_tail=_AGY_SECRET_TEXT,
+        stdout_tail=_AGY_SECRET_TEXT,
+        stdout_lines=1,
+    )
+    data = record.as_dict()
+    text_fields = ("status", "error", "stderr_tail", "stdout_tail")
+    assert set(data) == {"returncode", "stdout_lines", *text_fields}
+    for name in text_fields:
+        assert "***" in data[name]
+    surfaces = "\n".join(_strings(data))
+    assert [secret for secret in _AGY_SECRETS if secret in surfaces] == []
+
+
+async def test_agy_tool_name_and_version_text_are_redacted(fake_agy: FakeAgy) -> None:
+    """The tool name and the quoted --version output are agy text too (G6)."""
+    secret = "ya29.a0AfB_accessToken"
+    fake_agy.configure(lines=[_tool_step(secret)])
+    emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    assert "tool step '***'" in str(exc)
+    assert secret not in "\n".join([str(exc), *emitted])
+
+    for configured in (
+        {"version": secret},
+        {"version_exit": 1, "version_stderr": secret},
+    ):
+        fake_agy.configure(**configured)
+        emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+        assert type(exc) is AgyVersionError
+        assert "***" in str(exc)
+        assert secret not in "\n".join([str(exc), *emitted])
+    assert agy_version_problem(secret) == "agy --version printed no X.Y.Z: '***'"
+
+
+@pytest.mark.parametrize(
+    ("sample", "masked", "lookalikes"),
+    [
+        (
+            "http://user:hunter2pass@proxy.example.com",
+            "http://***@proxy.example.com",
+            ("http://proxy.example.com:8080/path",),
+        ),
+        ("ghp_" + "g" * 36, "***", ("ghp_short",)),
+        ("someone@example.com", "***", ("user@localhost",)),
+        (
+            "https://login.example.com/cb#access_token=opaqueValue123",
+            "https://login.example.com/cb#***",
+            ("https://login.example.com/docs", "authentication required"),
+        ),
+        ("ya29.a0AfB_accessToken", "***", ("ya29 retries",)),
+        (
+            "1//0gRefreshTokenValue_abcdefghij",
+            "***",
+            ("1//abc", "file:///a1//" + "s" * 30, "/v1//" + "s" * 30),
+        ),
+        ("AIza" + "k" * 35, "***", ("AIzaShort",)),
+        ("4/0AbCdEfOauthCode", "***", ("4/0 retries", "24/0123456789012")),
+        ("Bearer bearerCredential123", "Bearer ***", ("bearer is missing",)),
+    ],
+    ids=[
+        "userinfo",
+        "forge-token",
+        "address",
+        "url-fragment",
+        "access-token",
+        "refresh-token",
+        "api-key",
+        "authorization-code",
+        "bearer",
+    ],
+)
+def test_redact_agy_text_table_masks_samples_and_keeps_lookalikes(
+    sample: str, masked: str, lookalikes: tuple[str, ...]
+) -> None:
+    """AC12: each row of the pattern table masks its sample and keeps its lookalikes."""
+    assert redact_agy_text(f"got {sample} now") == f"got {masked} now"
+    for lookalike in lookalikes:
+        assert redact_agy_text(f"got {lookalike} now") == f"got {lookalike} now"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "timeout_s", "error_class", "expected"),
+    [
+        ({"lines": [], "sleep_after_s": 30.0}, 2.0, ProviderError, "timed out"),
+        ({"lines": [_tool_step("search_web")]}, 30.0, AgyToolUseError, "tool step"),
+        ({"disable_after_version": True}, 30.0, ProviderError, "spawn failed"),
+        ({"lines": [_result_event(response="x" * 4096)]}, 30.0, AgyOutputLineError, "1024"),
+        ({"version_exit": 3}, 30.0, AgyVersionError, "--version exited 3"),
+    ],
+    ids=["timeout", "tool-step", "spawn", "line-limit", "version"],
+)
+async def test_antigravity_non_terminal_failures_emit_no_measure(
+    fake_agy: FakeAgy,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: dict[str, Any],
+    timeout_s: float,
+    error_class: type[ProviderError],
+    expected: str,
+) -> None:
+    """AC13: a failure outside the three terminal paths is not measured (G3).
+
+    The stdout line limit is lowered to 1 KiB so the line-limit case stays
+    small; the other cases print shorter lines.
+    """
+    monkeypatch.setattr(client, "AGY_STDOUT_LINE_LIMIT", 1024)
+    fake_agy.configure(**scenario)
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        _, exc = await _collect_until_error(
+            _provider(fake_agy, subprocess_timeout=timeout_s), make_request()
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert type(exc) is error_class
+    assert expected in str(exc)
+    assert exc.raw_error is None
+    assert not any("ANTIGRAVITY_FAILURE_MEASURE" in message for message in messages)
+
+
+def test_measure_agy_failure_redacts_before_capping() -> None:
+    """A secret straddling the cap is masked whole, not cut into a readable remainder."""
+    stderr = "ya29." + "t" * 40 + " " + "x" * (AGY_MEASURE_STDERR_TAIL_CHARS - 20)
+    m = measure_agy_failure(returncode=1, stdout="", stderr=stderr, result_payload=None, req_tag="")
+    assert "***" in m.stderr_tail
+    assert "ttt" not in m.stderr_tail
+
+
+@pytest.mark.parametrize(
+    ("field", "cap", "keep_end"),
+    [
+        ("error", AGY_MEASURE_ERROR_MAX_CHARS, False),
+        ("status", AGY_MEASURE_STATUS_MAX_CHARS, False),
+        ("stderr_tail", AGY_MEASURE_STDERR_TAIL_CHARS, True),
+        ("stdout_tail", AGY_MEASURE_STDOUT_TAIL_CHARS, True),
+    ],
+)
+def test_measure_agy_failure_redacts_before_capping_every_field(
+    field: str, cap: int, keep_end: bool
+) -> None:
+    """A secret across any field's cap is masked whole before the cut.
+
+    The cut falls inside the token, where the remainder no longer has its
+    shape: a head cap keeps too few characters after ``1//``, a tail cap
+    drops the ``ya29.`` prefix.
+    """
+    text = "ya29." + "t" * 40 + " " + "x" * (cap - 20) if keep_end else _straddling(cap)
+    payload = {field: text} if field in ("error", "status") else None
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        m = measure_agy_failure(
+            returncode=1,
+            stdout=text if field == "stdout_tail" else "",
+            stderr=text if field == "stderr_tail" else "",
+            result_payload=payload,
+            req_tag="",
+        )
+    finally:
+        logger.remove(sink_id)
+
+    record = m.as_dict()
+    assert "***" in record[field]
+    surfaces = "\n".join([*messages, *_strings(record)])
+    assert len(messages) == 1
+    assert "ttt" not in surfaces
+
+
+@pytest.mark.parametrize("error_text", ["max_output_tokens", "quota exceeded"])
+def test_agy_result_error_without_measurement_keeps_payload_raw_error(error_text: str) -> None:
+    """Without a measurement the output cap carries the payload, a plain error nothing."""
+    payload = {"status": "ERROR", "error": error_text}
+    error = agy_result_error(payload, None)
+    if error_text == "max_output_tokens":
+        assert type(error) is OutputCapExceededError
+        assert error.raw_error == payload
+    else:
+        assert type(error) is ProviderError
+        assert error.raw_error is None
 
 
 def test_antigravity_modules_import_no_private_name_from_another_module() -> None:

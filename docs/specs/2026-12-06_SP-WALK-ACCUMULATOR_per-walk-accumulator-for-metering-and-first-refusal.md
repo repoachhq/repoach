@@ -1,8 +1,8 @@
 ---
 id: SP-WALK-ACCUMULATOR
 title: Per-walk accumulator owns the metering events and the first refusal of one chain walk
-version: 0.1
-status: draft
+version: 0.2
+status: approved
 author: agent
 created: 2026-12-06
 updated: 2026-12-06
@@ -19,6 +19,11 @@ constraints: {}
 ---
 
 # Per-walk accumulator owns the metering events and the first refusal of one chain walk
+
+## Amendment (0.2, 2026-12-06): approved
+
+Approved by the owner on 2026-12-06 (draft, then reviewed, then approved).
+The implementation shipped in #384.
 
 ## Intent
 

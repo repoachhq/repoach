@@ -36,6 +36,10 @@ being verified, so verify only a tree whose configuration you are ready
 to execute. Promised `cargo test <name>` selectors run the project's
 tests, like every other test selector.
 
+Under each declared Python, Go, Rust, Verilog, C or Shell row,
+`doctor --gates` prints a `<tool>_install=` line for each standard tool of
+that language that is absent from `PATH`.
+
 Every verifier run is capped by `[gates].verifier_timeout_s` (default 600,
 always `min` with `[commands].timeout_s`). The project-scoped verifiers
 (`go_vet`, `cargo_check`) use the distinct ceiling
