@@ -48,8 +48,10 @@ from repoach.llm_proxy.providers.antigravity import workdir as workdir_module
 from repoach.llm_proxy.providers.antigravity.client import AGY_LOG_PREFIX
 from repoach.llm_proxy.providers.antigravity.measure import (
     AGY_MEASURE_ERROR_MAX_CHARS,
+    AGY_MEASURE_STATUS_MAX_CHARS,
     AGY_MEASURE_STDERR_TAIL_CHARS,
     AGY_MEASURE_STDOUT_TAIL_LINES,
+    AgyFailureMeasurement,
     measure_agy_failure,
     redact_agy_text,
 )
@@ -1821,6 +1823,7 @@ def test_measure_agy_failure_keeps_error_head_and_stream_tails() -> None:
         ({"code": 429}, '{"code": 429}'),
         (["quota", 429], '["quota", 429]'),
         (429, "429"),
+        ({"someone@example.com": 429}, '{"***": 429}'),
         ({"detail": ["login\n1//0gRefreshTokenValue_abcdefghij"]}, '{"detail": ["login\\n***"]}'),
         ("", None),
         ({}, None),
@@ -2021,52 +2024,234 @@ def test_measure_agy_failure_handles_empty_and_unicode_output() -> None:
 
 _AGY_SECRETS = (
     "4/0AbCdEfOauthCode",
+    "4/0BareCodeValue_xyz",
     "ya29.a0AfB_accessToken",
     "1//0gRefreshTokenValue_abcdefghij",
     "AIza" + "k" * 35,
     "bearerCredential123",
+    "opaqueValue123",
+    "ghp_" + "g" * 36,
     "someone@example.com",
     "hunter2pass",
 )
 _AGY_SECRET_TEXT = (
-    "visit https://accounts.example.com/auth?code=4/0AbCdEfOauthCode&state=x "
+    "code 4/0BareCodeValue_xyz visit https://accounts.example.com/auth?code=4/0AbCdEfOauthCode "
+    "cb https://login.example.com/cb#access_token=opaqueValue123 "
     "token ya29.a0AfB_accessToken refresh 1//0gRefreshTokenValue_abcdefghij "
     f"key {'AIza' + 'k' * 35} Authorization: Bearer bearerCredential123 "
+    f"forge {'ghp_' + 'g' * 36} "
     "account someone@example.com proxy http://user:hunter2pass@proxy.example.com"
 )
-_AGY_SECRET_RESULT = {
-    "event": "result",
-    "result": {"status": "ERROR", "response": "", "error": _AGY_SECRET_TEXT},
+_AGY_SECRET_SHAPES = (
+    "4/0BareCodeValue_xyz",
+    "ya29.a0AfB_accessToken",
+    "1//0gRefreshTokenValue_abcdefghij",
+    "AIza" + "k" * 35,
+    "Bearer bearerCredential123",
+    "ghp_" + "g" * 36,
+    "someone@example.com",
+    "http://user:hunter2pass@proxy.example.com",
+    "https://accounts.example.com/auth?code=4/0AbCdEfOauthCode",
+    "https://login.example.com/cb#access_token=opaqueValue123",
+)
+_AGY_SECRET_MAPPING = {shape: f"login\n{shape}" for shape in _AGY_SECRET_SHAPES}
+_AGY_REPLY_MARKER = "model reply marker"
+
+
+def _secret_result(status: object, error: object) -> dict[str, Any]:
+    """A result event carrying the canaries in its reply and in a key of its own."""
+    return {
+        "event": "result",
+        "result": {
+            "status": status,
+            "response": f"{_AGY_REPLY_MARKER} {_AGY_SECRET_TEXT}",
+            "error": error,
+            "extra": _AGY_SECRET_TEXT,
+        },
+    }
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Every string of a decoded JSON value, dict keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(key)
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+_AGY_FAILED_RESULTS = {
+    "text": _secret_result(f"ERROR {_AGY_SECRET_TEXT}", _AGY_SECRET_TEXT),
+    "mapping": _secret_result(_AGY_SECRET_MAPPING, _AGY_SECRET_MAPPING),
+    "status-only": _secret_result(f"ERROR {_AGY_SECRET_TEXT}", ""),
+    "status-mapping-only": _secret_result(_AGY_SECRET_MAPPING, ""),
 }
+_AGY_FAILURE_PATHS = (
+    *((code, result) for code in (1, 0) for result in _AGY_FAILED_RESULTS.values()),
+    (1, _secret_result("SUCCESS", "")),
+    (3, None),
+    (0, None),
+)
 
 
+@pytest.mark.parametrize("with_stderr", [True, False], ids=["stderr", "no-stderr"])
 @pytest.mark.parametrize(
-    ("lines", "stderr", "exit_code"),
-    [
-        ([_AGY_SECRET_RESULT], "", 1),
-        ([_AGY_SECRET_RESULT], "", 0),
-        ([_AGY_SECRET_TEXT], _AGY_SECRET_TEXT, 3),
-        ([_AGY_SECRET_TEXT], "", 3),
-        ([_AGY_SECRET_TEXT], _AGY_SECRET_TEXT, 0),
+    ("exit_code", "result"),
+    _AGY_FAILURE_PATHS,
+    ids=[
+        *(f"exit{code}-{name}" for code in (1, 0) for name in _AGY_FAILED_RESULTS),
+        "exit1-success",
+        "exit3-no-result",
+        "exit0-no-result",
     ],
 )
-async def test_antigravity_failure_text_is_redacted_everywhere(
-    fake_agy: FakeAgy, lines: list[Any], stderr: str, exit_code: int
+async def test_agy_failure_canary_never_reaches_any_sink(
+    fake_agy: FakeAgy, exit_code: int, result: dict[str, Any] | None, with_stderr: bool
 ) -> None:
-    """AC7: no secret reaches the log, raw_error, the exception message or the SSE."""
-    provider = _provider(fake_agy)
-    fake_agy.configure(lines=lines, stderr=stderr, exit_code=exit_code)
+    """AC11: no canary of the pattern table reaches a log line, raw_error, message or SSE."""
+    lines: list[Any] = [
+        {"event": "message", "message": {"content": _AGY_SECRET_TEXT}},
+        _AGY_SECRET_TEXT,
+    ]
+    if result is not None:
+        lines.append(result)
+    fake_agy.configure(
+        lines=lines, stderr=_AGY_SECRET_TEXT if with_stderr else "", exit_code=exit_code
+    )
     messages: list[str] = []
-    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
     try:
-        emitted, exc = await _collect_until_error(provider, make_request())
+        emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
     finally:
         logger.remove(sink_id)
 
-    surfaces = "\n".join([*messages, json.dumps(exc.raw_error), str(exc), *emitted])
+    record = exc.raw_error
+    assert record is not None
+    surfaces = "\n".join([*messages, *_strings(record), str(exc), *emitted])
     assert [secret for secret in _AGY_SECRETS if secret in surfaces] == []
-    assert "https://accounts.example.com/auth?***" in str(exc)
-    assert any(message.startswith("ANTIGRAVITY_FAILURE_MEASURE:") for message in messages)
+    assert _AGY_REPLY_MARKER not in surfaces
+    assert sum(m.startswith("ANTIGRAVITY_FAILURE_MEASURE:") for m in messages) == 1
+    if result is None:
+        assert record["status"] is None
+        assert "***" in record["stdout_tail"]
+    else:
+        assert isinstance(record["status"], str)
+        assert len(record["status"]) <= AGY_MEASURE_STATUS_MAX_CHARS
+        assert record["stdout_tail"] == ""
+        if result["result"]["status"] == "SUCCESS":
+            assert record["status"] == "SUCCESS"
+
+
+def test_agy_measurement_as_dict_redacts_every_field() -> None:
+    """A field its builder did not redact is still masked on the way out."""
+    record = AgyFailureMeasurement(
+        returncode=1,
+        status=_AGY_SECRET_TEXT,
+        error=_AGY_SECRET_TEXT,
+        stderr_tail=_AGY_SECRET_TEXT,
+        stdout_tail=_AGY_SECRET_TEXT,
+        stdout_lines=1,
+    )
+    surfaces = "\n".join(_strings(record.as_dict()))
+    assert [secret for secret in _AGY_SECRETS if secret in surfaces] == []
+
+
+async def test_agy_tool_name_and_version_text_are_redacted(fake_agy: FakeAgy) -> None:
+    """The tool name and the quoted --version output are agy text too (G6)."""
+    secret = "ya29.a0AfB_accessToken"
+    fake_agy.configure(lines=[_tool_step(secret)])
+    emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    assert "tool step '***'" in str(exc)
+    assert secret not in "\n".join([str(exc), *emitted])
+
+    for version_exit in (0, 1):
+        fake_agy.configure(version=secret, version_exit=version_exit)
+        emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+        assert type(exc) is AgyVersionError
+        assert secret not in "\n".join([str(exc), *emitted])
+    assert agy_version_problem(secret) == "agy --version printed no X.Y.Z: '***'"
+
+
+@pytest.mark.parametrize(
+    ("sample", "masked", "lookalikes"),
+    [
+        (
+            "http://user:hunter2pass@proxy.example.com",
+            "http://***@proxy.example.com",
+            ("http://proxy.example.com:8080/path",),
+        ),
+        ("ghp_" + "g" * 36, "***", ("ghp_short",)),
+        ("someone@example.com", "***", ("user@localhost",)),
+        (
+            "https://login.example.com/cb#access_token=opaqueValue123",
+            "https://login.example.com/cb#***",
+            ("https://login.example.com/docs", "authentication required"),
+        ),
+        ("ya29.a0AfB_accessToken", "***", ("ya29 retries",)),
+        (
+            "1//0gRefreshTokenValue_abcdefghij",
+            "***",
+            ("1//abc", "file:///a1//" + "s" * 30, "/v1//" + "s" * 30),
+        ),
+        ("AIza" + "k" * 35, "***", ("AIzaShort",)),
+        ("4/0AbCdEfOauthCode", "***", ("4/0 retries", "24/0123456789012")),
+        ("Bearer bearerCredential123", "Bearer ***", ("bearer is missing",)),
+    ],
+    ids=[
+        "userinfo",
+        "forge-token",
+        "address",
+        "url-fragment",
+        "access-token",
+        "refresh-token",
+        "api-key",
+        "authorization-code",
+        "bearer",
+    ],
+)
+def test_redact_agy_text_table_masks_samples_and_keeps_lookalikes(
+    sample: str, masked: str, lookalikes: tuple[str, ...]
+) -> None:
+    """AC12: each row of the pattern table masks its sample and keeps its lookalikes."""
+    assert redact_agy_text(f"got {sample} now") == f"got {masked} now"
+    for lookalike in lookalikes:
+        assert redact_agy_text(f"got {lookalike} now") == f"got {lookalike} now"
+
+
+@pytest.mark.parametrize(
+    ("lines", "sleep_after_s", "error_class", "expected"),
+    [
+        ([], 30.0, ProviderError, "timed out"),
+        ([_tool_step("search_web")], 0.0, AgyToolUseError, "tool step"),
+    ],
+    ids=["timeout", "tool-step"],
+)
+async def test_antigravity_non_terminal_failures_emit_no_measure(
+    fake_agy: FakeAgy,
+    lines: list[Any],
+    sleep_after_s: float,
+    error_class: type[ProviderError],
+    expected: str,
+) -> None:
+    """AC13: a failure outside the three terminal paths is not measured (G3)."""
+    fake_agy.configure(lines=lines, sleep_after_s=sleep_after_s)
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        _, exc = await _collect_until_error(
+            _provider(fake_agy, subprocess_timeout=2.0), make_request()
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert type(exc) is error_class
+    assert expected in str(exc)
+    assert exc.raw_error is None
+    assert not any("ANTIGRAVITY_FAILURE_MEASURE" in message for message in messages)
 
 
 def test_measure_agy_failure_redacts_before_capping() -> None:

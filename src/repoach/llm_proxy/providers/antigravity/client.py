@@ -57,11 +57,11 @@ from repoach.llm_proxy.providers.antigravity.framing import (
     render_tools_appendix,
 )
 from repoach.llm_proxy.providers.antigravity.measure import (
+    AGY_MEASURE_STATUS_MAX_CHARS,
     AgyFailureMeasurement,
+    clip_agy_text,
     measure_agy_failure,
     non_event_text,
-    redact_agy_error,
-    redact_agy_text,
 )
 from repoach.llm_proxy.providers.antigravity.probe import (
     AGY_MIN_VERSION,
@@ -163,6 +163,9 @@ string: the module's only compiled pattern is the version regex (AC11).
 """
 
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+
+_AGY_SHORT_TEXT_MAX_CHARS = 200
+"""Cap of the ``agy`` text quoted by the no-result, tool-step and version errors."""
 
 
 # AgyVersionError is imported from .probe
@@ -316,9 +319,12 @@ def agy_result_error(
         measurement: Optional structured failure measurement to attach as
             ``raw_error``.
     """
-    text = str(payload.get("error") or f"agy returned status={payload.get('status')!r}")
-    described = redact_agy_error(payload.get("error")) or redact_agy_text(text)
-    shown = described[:CLI_ERROR_TEXT_MAX_CHARS]
+    error = payload.get("error")
+    status = payload.get("status")
+    text = str(error or f"agy returned status={status!r}")
+    if status is not None:
+        status = clip_agy_text(status, AGY_MEASURE_STATUS_MAX_CHARS)
+    shown = clip_agy_text(error or f"agy returned status={status!r}", CLI_ERROR_TEXT_MAX_CHARS)
     message = append_request_id(f"{prefix}{shown}", request_id)
     raw = measurement.as_dict() if measurement is not None else None
     if CLI_OUTPUT_CAP_ERROR in text.lower():
@@ -353,7 +359,7 @@ def agy_exit_error(
     if payload is not None and payload.get("status") != "SUCCESS":
         return agy_result_error(payload, request_id, prefix=prefix, measurement=measurement)
     detail = output.stderr.strip() or non_event_text(output.stdout)
-    shown = redact_agy_text(detail)[:CLI_ERROR_TEXT_MAX_CHARS]
+    shown = clip_agy_text(detail, CLI_ERROR_TEXT_MAX_CHARS)
     return ProviderError(
         append_request_id(f"{prefix}{shown}", request_id),
         raw_error=measurement.as_dict() if measurement is not None else None,
@@ -642,7 +648,7 @@ class AntigravityProvider(BaseProvider):
             if proc.returncode != 0:
                 raise agy_exit_error(proc.returncode, output, request_id, measurement=measurement)
             if payload is None:
-                shown = redact_agy_text(non_event_text(stdout))[:200]
+                shown = clip_agy_text(non_event_text(stdout), _AGY_SHORT_TEXT_MAX_CHARS)
                 raise ProviderError(
                     append_request_id(f"agy CLI emitted no result event: {shown}", request_id),
                     raw_error=measurement.as_dict(),
@@ -685,9 +691,10 @@ class AntigravityProvider(BaseProvider):
                 event = _json_object(line)
                 tool = tool_step_name(event) if event is not None else None
                 if tool is not None and tool != "finish":
+                    named = clip_agy_text(tool, _AGY_SHORT_TEXT_MAX_CHARS)
                     raise AgyToolUseError(
                         append_request_id(
-                            f"agy turn discarded: tool step {tool!r} in a text-only turn",
+                            f"agy turn discarded: tool step {named!r} in a text-only turn",
                             request_id,
                         )
                     )
@@ -785,7 +792,9 @@ class AntigravityProvider(BaseProvider):
             await kill_subprocess_on_exit(proc, req_tag, log_prefix=AGY_LOG_PREFIX, group=True)
             unregister_pid(proc.pid)
         if proc.returncode != 0:
-            detail = stderr_b.decode("utf-8", errors="replace").strip()[:200]
+            detail = clip_agy_text(
+                stderr_b.decode("utf-8", errors="replace").strip(), _AGY_SHORT_TEXT_MAX_CHARS
+            )
             raise AgyVersionError(f"agy --version exited {proc.returncode}: {detail}")
         return stdout_b.decode("utf-8", errors="replace")
 

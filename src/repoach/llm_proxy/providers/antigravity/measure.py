@@ -6,8 +6,13 @@ on every failed turn, the failure output — exit code, result status, error
 text (redacted, capped at 8000 chars), stderr/stdout tails — as one log line
 (ANTIGRAVITY_FAILURE_MEASURE) and as the raw_error of the raised
 ProviderError, so a real-account run records what agy actually prints and a
-follow-up spec can map it to named errors (NG5). Every free-text field goes
-through :func:`redact_agy_text` before it is capped, logged or attached.
+follow-up spec can map it to named errors (NG5).
+
+Invariant (G6): no string derived from ``agy`` output or from the result
+payload reaches a log line, ``raw_error``, an exception message or the SSE
+without passing :func:`redact_agy_text` before any cut.
+:func:`clip_agy_text` is the one redact-then-cap function, and
+:meth:`AgyFailureMeasurement.as_dict` redacts the whole record again.
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from loguru import logger
@@ -38,23 +43,35 @@ AGY_MEASURE_STDOUT_TAIL_CHARS = 4000
 AGY_MEASURE_STDOUT_TAIL_LINES = 20
 """Maximum non-event stdout lines kept in the tail."""
 
+AGY_MEASURE_STATUS_MAX_CHARS = 200
+"""Maximum characters of the result status kept in the measurement."""
+
 _URL_QUERY = re.compile(r"(\bhttps?://[^\s?#'\"]+[?#])[^\s'\"]+")
 """The query or fragment of a URL, where a login link carries its OAuth code."""
 
-_GOOGLE_SECRET = re.compile(r"ya29\.[\w.-]+|(?<![\w/])1//[\w-]{20,}|AIza[\w-]{30,}")
-"""Google OAuth access tokens, refresh tokens and API keys."""
+_AGY_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (_URL_QUERY, r"\1***"),
+    (re.compile(r"ya29\.[\w.-]+"), "***"),
+    (re.compile(r"(?<![\w/])1//[\w-]{20,}"), "***"),
+    (re.compile(r"AIza[\w-]{30,}"), "***"),
+    (re.compile(r"(?<![\w/])4/0[\w-]{10,}"), "***"),
+    (re.compile(r"(?i)(\bbearer\s+)[\w.~+/=-]{8,}"), r"\1***"),
+)
+"""The ``agy`` rows of the spec's closed pattern table, with their replacements.
 
-_BEARER = re.compile(r"(?i)(\bbearer\s+)[\w.~+/=-]{8,}")
-"""The credential of an ``Authorization: Bearer`` echo."""
+URL queries and fragments, Google access tokens, refresh tokens, API keys
+and authorization codes, and bearer credentials. A shape is added only
+under the stop rule of SP-AGY-FAILURE-MEASUREMENT.
+"""
 
 
 def redact_agy_text(text: str) -> str:
     """Return *text* with the secrets ``agy`` auth output can carry replaced by ``***``.
 
     :func:`~repoach.core.redaction.redact_error` (URL userinfo, forge
-    tokens, mailboxes) plus URL queries and fragments, Google tokens and
-    keys, and bearer credentials. Callers redact before they truncate, so
-    a cap never cuts a secret into an unrecognisable remainder.
+    tokens, mailboxes) plus :data:`_AGY_SECRET_PATTERNS`. Callers redact
+    before they truncate, so a cap never cuts a secret into an
+    unrecognisable remainder.
 
     Args:
         text: Text ``agy`` printed.
@@ -62,9 +79,10 @@ def redact_agy_text(text: str) -> str:
     Returns:
         The text with every recognised secret replaced.
     """
-    cleaned = _URL_QUERY.sub(r"\1***", redact_error(text))
-    cleaned = _GOOGLE_SECRET.sub("***", cleaned)
-    return _BEARER.sub(r"\1***", cleaned)
+    cleaned = redact_error(text)
+    for pattern, replacement in _AGY_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
 
 
 def _redact_leaves(value: object) -> object:
@@ -78,8 +96,8 @@ def _redact_leaves(value: object) -> object:
     return value
 
 
-def redact_agy_error(value: object) -> str | None:
-    """Return the ``error`` of an ``agy`` result as redacted text, or None when empty.
+def clip_agy_text(value: object, cap: int, *, keep_end: bool = False) -> str:
+    """Redact a value ``agy`` produced, then cut it to *cap* characters.
 
     A string is redacted as it is. Any other value is written as JSON, its
     strings redacted before they are encoded: encoding turns a newline into
@@ -87,21 +105,35 @@ def redact_agy_error(value: object) -> str | None:
     hide its shape.
 
     Args:
-        value: The ``error`` field of the ``result`` payload.
+        value: Text ``agy`` printed, or any value of the ``result`` payload.
+        cap: Maximum characters returned.
+        keep_end: Keep the end of the text instead of its start.
 
     Returns:
-        The redacted, untruncated text, or None for a missing or empty value.
+        The redacted text, cut to *cap* characters.
     """
-    if not value:
-        return None
     if isinstance(value, str):
-        return redact_agy_text(value)
-    return json.dumps(_redact_leaves(value), ensure_ascii=False)
+        text = redact_agy_text(value)
+    else:
+        text = json.dumps(_redact_leaves(value), ensure_ascii=False)
+    return text[-cap:] if keep_end else text[:cap]
 
 
 @dataclass(frozen=True)
 class AgyFailureMeasurement:
-    """What a failed agy turn actually printed (issue #359 measurement record)."""
+    """What a failed agy turn actually printed (issue #359 measurement record).
+
+    Attributes:
+        returncode: The CLI's exit status, or None when unknown.
+        status: The result status, redacted and head-capped, JSON when it is
+            not a string; None without one.
+        error: The result error, redacted and head-capped, JSON when it is
+            not a string; None when missing or empty.
+        stderr_tail: The redacted end of stderr.
+        stdout_tail: The redacted end of the non-event stdout lines; empty
+            when the turn emitted a result event.
+        stdout_lines: The number of all stdout lines, events included.
+    """
 
     returncode: int | None
     status: str | None
@@ -111,15 +143,12 @@ class AgyFailureMeasurement:
     stdout_lines: int
 
     def as_dict(self) -> dict[str, Any]:
-        """Return a JSON-serialisable dict for logging and raw_error attachment."""
-        return {
-            "returncode": self.returncode,
-            "status": self.status,
-            "error": self.error,
-            "stderr_tail": self.stderr_tail,
-            "stdout_tail": self.stdout_tail,
-            "stdout_lines": self.stdout_lines,
-        }
+        """Return a JSON-serialisable dict for logging and raw_error attachment.
+
+        Every field is redacted here again, so one added without
+        :func:`clip_agy_text` still cannot leave unredacted.
+        """
+        return {name: _redact_leaves(value) for name, value in asdict(self).items()}
 
 
 def non_event_text(stdout: str) -> str:
@@ -167,20 +196,24 @@ def measure_agy_failure(
     status: str | None = None
     error: str | None = None
     if result_payload is not None:
-        status = result_payload.get("status")
-        shown = redact_agy_error(result_payload.get("error"))
-        if shown is not None:
-            error = shown[:AGY_MEASURE_ERROR_MAX_CHARS]
+        raw_status = result_payload.get("status")
+        if raw_status is not None:
+            status = clip_agy_text(raw_status, AGY_MEASURE_STATUS_MAX_CHARS)
+        raw_message = result_payload.get("error")
+        if raw_message:
+            error = clip_agy_text(raw_message, AGY_MEASURE_ERROR_MAX_CHARS)
 
     stdout_tail = ""
     if result_payload is None:
-        stdout_tail = redact_agy_text(non_event_text(stdout))[-AGY_MEASURE_STDOUT_TAIL_CHARS:]
+        stdout_tail = clip_agy_text(
+            non_event_text(stdout), AGY_MEASURE_STDOUT_TAIL_CHARS, keep_end=True
+        )
 
     measurement = AgyFailureMeasurement(
         returncode=returncode,
         status=status,
         error=error,
-        stderr_tail=redact_agy_text(stderr)[-AGY_MEASURE_STDERR_TAIL_CHARS:],
+        stderr_tail=clip_agy_text(stderr, AGY_MEASURE_STDERR_TAIL_CHARS, keep_end=True),
         stdout_tail=stdout_tail,
         stdout_lines=len(stdout.splitlines()),
     )
