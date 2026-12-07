@@ -1,6 +1,6 @@
 """The one SSE field parser the gateway reads upstream events with.
 
-The reserved-event filter (``api/_failover.py``) and the agent dispatcher's
+The reserved-event filter (``api/reserved_filter.py``) and the agent dispatcher's
 aggregator (``api/agent_dispatcher.py``) both read SSE blocks through
 :func:`parse_sse_fields` and :func:`decode_sse_data`, so the filter
 classifies exactly the fields and payload the dispatcher interprets

@@ -1,0 +1,300 @@
+"""Reserved gateway events are dropped from upstream streams (SP-STRIP-RESERVED-EVENTS).
+
+The trust-boundary filter the chain walk wraps every upstream
+``stream_response`` in, before :func:`~repoach.llm_proxy.api._failover.peek_for_content`
+reads it. It reassembles complete SSE events across arbitrary chunk
+boundaries, classifies each block with the one SSE parser the agent
+dispatcher reads blocks with (:mod:`repoach.llm_proxy.sse`), drops the event
+types only the gateway itself may emit (the ``repoach_metering`` event and the
+budget refusal ``error`` types), logs each drop, and caps the unterminated
+reassembly buffer.
+
+It lives apart from the peek policy in ``_failover.py`` so the failover
+rules and the forgery rules change independently (SP-STRIP-RESERVED-EVENTS
+v0.4).
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+
+from loguru import logger
+
+from ..metering import METERING_EVENT
+from ..sse import SSE_EVENT_SEPARATOR, decode_json_object, decode_sse_data, parse_sse_fields
+from .models.reserved import GATEWAY_ERROR_TYPES
+
+
+_SEPARATOR_LOOKBACK_CHARS = 3
+"""How far before the old end of the buffer the separator scan resumes.
+
+A buffer left after a scan either holds no separator, and then ends with at
+most one line terminator (two characters for a CRLF), or ends with a separator
+held back by :func:`_separator_may_continue`. Three characters before the old
+end therefore still holds two terminators of any separator the next chunk
+completes, and the match end, which is all the cut uses, is the same.
+Resuming there, not at index 0, keeps the scan linear in the stream length
+when an upstream sends tiny chunks.
+"""
+
+
+def _separator_may_continue(buffer: str, end: int) -> bool:
+    """Say whether a separator match must wait for the next chunk.
+
+    A match that ends the buffer on a CR may be the first half of a CRLF the
+    next chunk completes. Cutting there would leave that LF at the head of
+    the next event, so the cut waits for more bytes, or for stream end.
+
+    Args:
+        buffer: The reassembly buffer.
+        end: End offset of the separator match.
+
+    Returns:
+        True when the match ends the buffer with a CR.
+    """
+    return end == len(buffer) and buffer.endswith("\r")
+
+
+_MAX_REASSEMBLY_BUFFER_CHARS = 1_048_576
+"""Cap on the unterminated reassembly buffer (1 MiB).
+
+A stream that never emits a separator would otherwise grow the reassembly buffer
+without bound. When the cap is reached the candidate is failed instead of
+buffered further.
+"""
+
+
+class SseReassemblyOverflowError(Exception):
+    """Raised when an upstream stream sends no SSE event separator within the
+    reassembly cap.
+
+    A stream that never emits a blank line would otherwise grow the reassembly
+    buffer without bound. The walk treats this raise like any other upstream failure and moves on to the
+    next chain candidate.
+    """
+
+
+_RESERVED_MARKERS: tuple[str, ...] = (METERING_EVENT, *sorted(GATEWAY_ERROR_TYPES))
+"""Reserved type names, metering first; a block that cannot be decoded and
+contains one of them is reserved under the first one it contains."""
+
+
+@dataclass(frozen=True)
+class _BlockVerdict:
+    """Classification of one SSE block.
+
+    Attributes:
+        reason: The reserved type the block carries, or None to relay it.
+        malformed: Why the block's joined ``data`` payload is not a JSON
+            object, or None when it is one (or the block has no data).
+    """
+
+    reason: str | None
+    malformed: str | None
+
+
+def _payload_reason(event_name: str | None, payload: dict) -> str | None:
+    """Return the reserved type a decoded payload carries, else None.
+
+    Args:
+        event_name: The block's ``event:`` field, or None.
+        payload: One decoded ``data`` object.
+
+    Returns:
+        ``repoach_metering`` or the reserved ``error.type``, else None.
+    """
+    data_type = payload.get("type")
+    if data_type == METERING_EVENT:
+        return METERING_EVENT
+    if event_name == "error" or data_type == "error":
+        error_payload = payload.get("error")
+        if isinstance(error_payload, dict):
+            error_type = error_payload.get("type")
+            if isinstance(error_type, str) and error_type in GATEWAY_ERROR_TYPES:
+                return error_type
+    return None
+
+
+def _classify_block(block: str) -> _BlockVerdict:
+    """Classify one SSE block, failing closed on what cannot be decoded.
+
+    The block is read with :func:`~repoach.llm_proxy.sse.parse_sse_fields`
+    and :func:`~repoach.llm_proxy.sse.decode_sse_data`, the parser the agent
+    dispatcher reads it with, so the payload classified here is the one the
+    dispatcher interprets (SP-STRIP-RESERVED-EVENTS v0.3). The block is
+    reserved when its ``event`` field is ``repoach_metering``, when its data
+    payload or any single ``data`` value decodes to a reserved event, when
+    the payload is not a JSON object and the block text contains a reserved
+    marker (v0.2), or when a line that is not a ``data`` field contains one
+    (v0.3): an ``event`` value, or a line a conformant client ignores but a
+    lenient one may read as data, such as `` data:`` after a leading space,
+    tab or form feed, or ``data:`` after a U+2028 inside an ``event`` line.
+    A legitimate upstream carries text only in ``data`` values.
+
+    Args:
+        block: One complete SSE event, separator included.
+
+    Returns:
+        The reserved type (or None) and why the joined payload is malformed.
+    """
+    fields = parse_sse_fields(block)
+    event_name = fields.event.strip() if fields.event is not None else None
+    joined = decode_sse_data(fields)
+    malformed = joined.error
+    if joined.payload is not None:
+        reason = _payload_reason(event_name, joined.payload)
+        if reason is not None:
+            return _BlockVerdict(reason=reason, malformed=None)
+    if event_name == METERING_EVENT:
+        return _BlockVerdict(reason=METERING_EVENT, malformed=malformed)
+    if len(fields.data_lines) > 1:
+        for value in fields.data_lines:
+            decoded = decode_json_object(value)
+            if decoded.payload is not None:
+                reason = _payload_reason(event_name, decoded.payload)
+                if reason is not None:
+                    return _BlockVerdict(reason=reason, malformed=malformed)
+    if malformed is not None:
+        marker = _first_reserved_marker(block)
+        if marker is not None:
+            return _BlockVerdict(reason=marker, malformed=malformed)
+    for line in fields.non_data_lines:
+        marker = _first_reserved_marker(line)
+        if marker is not None:
+            return _BlockVerdict(reason=marker, malformed=malformed)
+    return _BlockVerdict(reason=None, malformed=malformed)
+
+
+def _first_reserved_marker(text: str) -> str | None:
+    """Return the first reserved marker ``text`` contains, metering first.
+
+    Args:
+        text: A block or one of its lines.
+
+    Returns:
+        The marker, or None when ``text`` contains none.
+    """
+    for marker in _RESERVED_MARKERS:
+        if marker in text:
+            return marker
+    return None
+
+
+def reserved_event_reason(block: str) -> str | None:
+    """Classify one complete SSE block against the reserved gateway event types.
+
+    Fails closed: a block whose ``data`` cannot be decoded into one JSON
+    object is reserved when one of its ``data:`` lines, decoded on its own,
+    is a reserved event, or when it contains a reserved marker.
+
+    Args:
+        block: One complete SSE event including its trailing blank-line separator.
+
+    Returns:
+        "repoach_metering", "budget_exhausted", "unpriced_model" or
+        "budget_ledger_unwritable" when the block is reserved, else None.
+    """
+    return _classify_block(block).reason
+
+
+def _keep_block(block: str, *, dispatch_id: str, candidate: str) -> bool:
+    """Classify one SSE block, log what the filter saw, and say whether to relay it.
+
+    Args:
+        block: One SSE event, separator included when the stream sent one.
+        dispatch_id: Dispatch identifier recorded on the log lines.
+        candidate: Provider model ref of the filtered hop.
+
+    Returns:
+        True to relay the block, False when it is reserved and dropped.
+    """
+    verdict = _classify_block(block)
+    if verdict.malformed is not None:
+        logger.debug(
+            "UPSTREAM_SSE_MALFORMED_DATA dispatch_id={} candidate={} reserved={} error={}",
+            dispatch_id,
+            candidate,
+            verdict.reason,
+            verdict.malformed,
+        )
+    if verdict.reason is None:
+        return True
+    logger.warning(
+        "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
+        dispatch_id,
+        candidate,
+        verdict.reason,
+        len(block.encode()),
+    )
+    return False
+
+
+async def strip_reserved_events(
+    stream: AsyncIterator[str],
+    *,
+    dispatch_id: str,
+    candidate: str,
+) -> AsyncIterator[str]:
+    """Reassemble SSE events from ``stream``, drop reserved ones, log each drop.
+
+    Args:
+        stream: Raw upstream chunks; a chunk boundary may fall anywhere,
+            including inside an event or its blank-line separator.
+        dispatch_id: Dispatch identifier recorded on every drop log line.
+        candidate: Provider model ref of the filtered hop, recorded on
+            every drop log line.
+
+    Yields:
+        The non-reserved events, byte-for-byte identical to the upstream
+        bytes, separator included. A trailing block left when the stream
+        ends without a separator is classified too and flushed (or
+        dropped) at stream end.
+
+    Raises:
+        SseReassemblyOverflowError: The stream sent no event separator
+            within :data:`_MAX_REASSEMBLY_BUFFER_CHARS`; the candidate is
+            failed instead of buffered without bound.
+
+    Closing this generator, its overflow raise, or a cancel awaits
+    ``stream.aclose()`` when the upstream has one, so the provider
+    generator is released at once rather than at garbage collection.
+
+    First-byte deadline contract: the walk wraps the upstream before
+    :func:`~repoach.llm_proxy.api._failover.peek_for_content`, so
+    ``first_byte_deadline_s`` measures the arrival of the first complete,
+    kept event, not of the first raw chunk. An upstream that trickles bytes without completing an event,
+    or leads with a reserved event, gets no usable output to the client
+    and is failed by the deadline (SP-STRIP-RESERVED-EVENTS v0.2).
+    """
+    buffer = ""
+    try:
+        async for chunk in stream:
+            scan_from = max(0, len(buffer) - _SEPARATOR_LOOKBACK_CHARS)
+            buffer += chunk
+            while True:
+                match = SSE_EVENT_SEPARATOR.search(buffer, scan_from)
+                if match is None or _separator_may_continue(buffer, match.end()):
+                    break
+                evt = buffer[: match.end()]
+                buffer = buffer[match.end() :]
+                scan_from = 0
+                if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate):
+                    yield evt
+            if len(buffer) > _MAX_REASSEMBLY_BUFFER_CHARS:
+                logger.warning(
+                    "UPSTREAM_SSE_BUFFER_OVERFLOW dispatch_id={} candidate={} buffered_chars={}",
+                    dispatch_id,
+                    candidate,
+                    len(buffer),
+                )
+                raise SseReassemblyOverflowError(
+                    f"no SSE event separator within {_MAX_REASSEMBLY_BUFFER_CHARS} chars "
+                    f"(dispatch_id={dispatch_id} candidate={candidate})"
+                )
+        if buffer and _keep_block(buffer, dispatch_id=dispatch_id, candidate=candidate):
+            yield buffer
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if aclose is not None:
+            await aclose()

@@ -49,10 +49,11 @@ from repoach.llm_proxy.routing.breaker import (
 )
 from repoach.llm_proxy.routing.breaker_persist import persist_state
 
-from ._failover import FirstByteTimeoutError, PeekResult, peek_for_content, strip_reserved_events
+from ._failover import FirstByteTimeoutError, PeekResult, peek_for_content
 from .model_router import ModelRouter, ResolvedModel, compute_credits_gate_skip_models
 from .models.anthropic import MessagesRequest, TokenCountRequest
 from .models.responses import TokenCountResponse
+from .reserved_filter import strip_reserved_events
 
 __all__ = ["ClaudeProxyService", "compute_credits_gate_skip_models"]
 

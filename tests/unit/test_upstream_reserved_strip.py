@@ -12,13 +12,13 @@ from typing import Any
 import pytest
 from loguru import logger as loguru_logger
 
-from repoach.llm_proxy.api._failover import (
+from repoach.llm_proxy.api.agent_dispatcher import aggregate_sse_stream
+from repoach.llm_proxy.api.models.reserved import GATEWAY_ERROR_TYPES
+from repoach.llm_proxy.api.reserved_filter import (
     SseReassemblyOverflowError,
     reserved_event_reason,
     strip_reserved_events,
 )
-from repoach.llm_proxy.api.agent_dispatcher import aggregate_sse_stream
-from repoach.llm_proxy.api.models.reserved import GATEWAY_ERROR_TYPES
 from repoach.llm_proxy.api.services import ClaudeProxyService
 from repoach.llm_proxy.config.settings import Settings
 from repoach.llm_proxy.metering import METERING_EVENT
