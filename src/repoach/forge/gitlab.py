@@ -497,6 +497,18 @@ class GitLabForge:
         """True when ``comment`` was authored by :attr:`bot_username` (fail-closed)."""
         return trusted(self._bot_username, comment.author)
 
+    def _is_marker_author(self, comment: Comment, marker: str) -> bool:
+        """True when ``comment``'s author may carry ``marker``.
+
+        Delegates to :func:`~repoach.forge.protocol.marker_author` with
+        the logins injected at construction: the bot for every marker,
+        the merge identity for the marker
+        :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to its
+        role only. An empty author, or an empty bot login, matches nobody
+        (fail-closed).
+        """
+        return marker_author(self._bot_username, comment.author, marker, self._role_logins)
+
     def is_maintainer(self, login: str) -> bool:
         """True when ``login`` is a project member with ``access_level >= 40``.
 
@@ -915,18 +927,14 @@ class GitLabForge:
     def _marked_notes(self, number: int, marker: str) -> list[Comment]:
         """Every conversation note ``marker`` opens, oldest (lowest id) first.
 
-        A note counts when its author is one
-        :func:`~repoach.forge.protocol.marker_author` admits for
-        ``marker``: the bot for every marker, the injected merge identity
-        for the marker :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES`
-        maps to its role only (fail-closed).
+        A note counts when :meth:`_is_marker_author` admits its author for
+        ``marker``.
         """
         return sorted(
             (
                 comment
                 for comment in self.conversation_comments(number)
-                if carries_marker(comment.body, marker)
-                and marker_author(self._bot_username, comment.author, marker, self._role_logins)
+                if carries_marker(comment.body, marker) and self._is_marker_author(comment, marker)
             ),
             key=lambda comment: comment.id,
         )

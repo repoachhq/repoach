@@ -298,3 +298,14 @@ def test_an_empty_bot_login_trusts_no_marker_on_either_forge(tmp_path: Path) -> 
         forge = _forge(kind, tmp_path, store, bot="", merge=MERGE_ID)
         assert forge.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER) is None, kind
         assert forge.find_marked_comment(PR, ARCHIVE_MARKER) is None, kind
+
+
+def test_gitlab_note_without_author_never_trusted(tmp_path: Path) -> None:
+    """A note with an empty author carries no marker, the merge-attempts one included."""
+    store = Store()
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nanonymous", author="")
+    store.add(f"{ARCHIVE_MARKER}\nanonymous archive", author="")
+    forge = _forge("glab", tmp_path, store, merge=MERGE_ID)
+
+    assert forge.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER) is None
+    assert forge.find_marked_comment(PR, ARCHIVE_MARKER) is None

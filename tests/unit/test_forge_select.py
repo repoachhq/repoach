@@ -18,10 +18,10 @@ from repoach.core import config
 from repoach.forge import (
     ARCHIVE_MARKER,
     MERGE_ATTEMPTS_MARKER,
+    Comment,
     ForgeError,
     ForgeUnavailableError,
     MergeMethod,
-    marker_author,
     select_forge,
 )
 from repoach.forge.github import GitHubForge
@@ -214,12 +214,9 @@ def test_factory_injects_the_merge_actor_into_the_gitlab_forge(
     forge = select_forge(cwd=root)
 
     assert isinstance(forge, GitLabForge)
-    assert marker_author(
-        forge.bot_username, "repoach-merge[bot]", MERGE_ATTEMPTS_MARKER, forge._role_logins
-    )
-    assert not marker_author(
-        forge.bot_username, "repoach-merge[bot]", ARCHIVE_MARKER, forge._role_logins
-    )
+    note = Comment(id=1, author="repoach-merge[bot]")
+    assert forge._is_marker_author(note, MERGE_ATTEMPTS_MARKER)
+    assert not forge._is_marker_author(note, ARCHIVE_MARKER)
 
 
 @pytest.mark.parametrize(
