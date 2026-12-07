@@ -135,8 +135,10 @@ def test_sidecar_steps_scope_provider_keys_to_the_proxy_child(job: str) -> None:
     run = steps[start]["run"]
     assert "umask 077" in run
     assert 'keys="$RUNNER_TEMP/job_proxy_provider.env"' in run
-    assert 'rm -f "$keys"' in run
     assert "JOB_PROXY_PROVIDER_ENV=" in run and 'bash "$RUNNER_TEMP/job_proxy.sh" start' in run
+    lines = [line.strip() for line in run.splitlines()]
+    started = lines.index('JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start')
+    assert 'rm -f "$keys"' in lines[started + 1 :]
     for name in _PROVIDER_KEY_SECRETS:
         assert f"secrets.{name}" in run
     env = steps[start].get("env", {})
