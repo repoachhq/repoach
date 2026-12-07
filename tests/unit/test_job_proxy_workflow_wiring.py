@@ -11,7 +11,10 @@ never sets the proxy keys in a step ``env:`` (that would shadow
 
 from __future__ import annotations
 
+import os
 import re
+import signal
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -28,6 +31,7 @@ _OPEN = "cat > \"$RUNNER_TEMP/job_proxy.sh\" <<'JOB_PROXY_SH'\n"
 _CLOSE = "JOB_PROXY_SH\n"
 _MATERIALIZE = "Materialize job proxy helper"
 _PROXY_JOBS = ["review", "auto_fix"]
+_READY_OUTPUT = {"review": "proxy_ready=true\n", "auto_fix": ""}
 
 
 def _steps(path: Path, job: str) -> list[dict]:
@@ -154,3 +158,89 @@ def test_sidecar_steps_remove_the_keys_file_on_every_exit(job: str) -> None:
     opened = lines.index("{")
     written = lines.index('} > "$keys"')
     assert sourced < trapped < opened < written
+
+
+_SECRET_EXPR = re.compile(r"\$\{\{\s*secrets\.(\w+)\s*\}\}")
+
+
+def _run_sidecar(
+    tmp_path: Path, job: str, stub: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the committed sidecar ``run:`` block against a stub job proxy helper.
+
+    The block runs as GitHub runs it (``bash -e``), with each secret
+    expression replaced by a dummy value. The stub first copies the keys
+    file it was handed to ``seen_keys``, then executes ``stub``.
+
+    Returns:
+        The finished process and the temporary ``RUNNER_TEMP`` directory.
+    """
+    steps = _steps(_AUTO_REVIEW, job)
+    run = steps[_named(steps, "Start LLM proxy sidecar")]["run"]
+    script = _SECRET_EXPR.sub(lambda match: f"dummy-{match.group(1)}", run)
+    assert "${{" not in script
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir()
+    (runner_temp / "job_proxy.sh").write_text(
+        f'cp "$JOB_PROXY_PROVIDER_ENV" "$RUNNER_TEMP/seen_keys"\n{stub}\n', encoding="utf-8"
+    )
+    (tmp_path / "chains.env").write_text("MODEL_SONNET=dummy/model\n", encoding="utf-8")
+    (tmp_path / "step.sh").write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-e", "step.sh"],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    return result, runner_temp
+
+
+def _assert_keys_were_handed_over_then_removed(runner_temp: Path) -> None:
+    seen = (runner_temp / "seen_keys").read_text(encoding="utf-8").splitlines()
+    assert seen == [f"REPOACH_{name}=dummy-{name}" for name in _PROVIDER_KEY_SECRETS]
+    assert not (runner_temp / "job_proxy_provider.env").exists()
+
+
+def _step_output(tmp_path: Path) -> str:
+    output = tmp_path / "github_output"
+    return output.read_text(encoding="utf-8") if output.exists() else ""
+
+
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_sidecar_step_fails_and_removes_keys_when_start_fails(tmp_path: Path, job: str) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC10: a failed ``start`` fails the step
+    with the helper's exit code, leaves no keys file and reports no proxy."""
+    result, runner_temp = _run_sidecar(tmp_path, job, "exit 3")
+    assert result.returncode == 3, result.stderr
+    _assert_keys_were_handed_over_then_removed(runner_temp)
+    assert "proxy_ready=true" not in _step_output(tmp_path)
+
+
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_sidecar_step_succeeds_and_removes_keys_when_start_succeeds(
+    tmp_path: Path, job: str
+) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC11: a successful ``start`` leaves no
+    keys file; only the ``review`` job also writes ``proxy_ready=true``."""
+    result, runner_temp = _run_sidecar(tmp_path, job, "exit 0")
+    assert result.returncode == 0, result.stderr
+    _assert_keys_were_handed_over_then_removed(runner_temp)
+    assert _step_output(tmp_path) == _READY_OUTPUT[job]
+
+
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_sidecar_step_removes_keys_when_the_shell_is_terminated(tmp_path: Path, job: str) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC12: a step shell terminated during
+    ``start`` never reaches the explicit ``rm``; the ``EXIT`` trap removes
+    the keys file."""
+    result, runner_temp = _run_sidecar(tmp_path, job, 'kill -TERM "$PPID"')
+    assert result.returncode == -signal.SIGTERM, result.stderr
+    _assert_keys_were_handed_over_then_removed(runner_temp)
+    assert "proxy_ready=true" not in _step_output(tmp_path)

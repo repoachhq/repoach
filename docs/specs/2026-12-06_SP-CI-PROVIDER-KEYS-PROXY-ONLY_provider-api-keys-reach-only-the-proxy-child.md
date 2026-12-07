@@ -1,7 +1,7 @@
 ---
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
-version: "0.2"
+version: "0.3"
 status: approved
 author: agent
 created: 2026-12-06
@@ -101,7 +101,8 @@ handle untrusted PR diffs.
 ## Behavior
 ### Nominal
 - Sidecar step: keys file written 0600, proxy started with the keys injected
-  into its env only, file removed, `proxy_ready=true` on success.
+  into its env only, file removed; the `review` job writes `proxy_ready=true`
+  on success.
 - Proxy child: sees the seven `REPOACH_*_API_KEY` values plus the inherited
   non-secret env. The keys file is read as data: blank lines and `#`
   comments are skipped, every other line is exported as-is.
@@ -133,12 +134,17 @@ handle untrusted PR diffs.
 - [ ] AC7: `tests/unit/test_chain_status.py::test_cli_degradation_matrix_anthropic_head_unreachable_proxy` — anthropic heads + blanked `REPOACH_ANTHROPIC_API_KEY` + unreachable proxy still exit 0 with explicit degradation lines.
 - [ ] AC8: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_steps_remove_the_keys_file_on_every_exit` — in both jobs `chains.env` is sourced before the keys file is written, and the only `trap` of the block removes the file on `EXIT` and is set before the write.
 - [ ] AC9: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_skips_blank_and_comment_lines` — comment and blank lines are skipped; a value holding `=` and spaces reaches the child unchanged.
+- [ ] AC10: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_fails_and_removes_keys_when_start_fails` — in both jobs, the run block against a helper exiting 3 exits 3, leaves no keys file and writes no `proxy_ready=true`.
+- [ ] AC11: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_succeeds_and_removes_keys_when_start_succeeds` — in both jobs, a helper exiting 0 gives exit 0 and no keys file; `review` writes `proxy_ready=true`, `auto_fix` has no such output.
+- [ ] AC12: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_removes_keys_when_the_shell_is_terminated` — in both jobs, a step shell terminated during `start` leaves no keys file.
 
 ## Open Questions
 - None.
 
 ## Changelog
 
+- v0.3 (2026-12-07): AC10-AC12 run the sidecar block and check its
+  behavior on a failed, successful and terminated start (PR #389 review).
 - v0.2 (2026-12-07): G2 is enforced on every exit path by an `EXIT` trap,
   and `chains.env` is sourced before the keys file is written (PR #389
   review). The residual `/proc/<pid>/environ` exposure is stated as a risk
