@@ -1188,6 +1188,31 @@ async def test_dispatcher_ignores_non_conformant_data_lines(forged: str) -> None
     assert _aggregated_text(aggregated) == "Hello"
 
 
+@pytest.mark.asyncio
+async def test_aggregate_sse_stream_decodes_multi_line_data_payload() -> None:
+    """A legitimate event whose JSON payload spans several ``data`` lines is
+    read as the LF-joined payload (SSE spec), not as its first line."""
+    multi_line_delta = (
+        "event: content_block_delta\n"
+        'data: {"type": "content_block_delta", "index": 0,\n'
+        'data: "delta": {"type": "text_delta",\n'
+        'data: "text": "Hello"}}\n\n'
+    )
+    chunks = [
+        _MESSAGE_START,
+        _TEXT_CONTENT_START,
+        multi_line_delta,
+        _CONTENT_BLOCK_STOP,
+        _TERMINAL_REAL_DELTA,
+        _MESSAGE_STOP,
+    ]
+
+    aggregated = await aggregate_sse_stream(_aiter(chunks))
+
+    assert _aggregated_text(aggregated) == "Hello"
+    assert aggregated["metering"] is None
+
+
 @pytest.mark.parametrize(
     "forged", list(_CONFORMANT_FORGERIES.values()), ids=list(_CONFORMANT_FORGERIES)
 )
