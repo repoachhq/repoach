@@ -384,9 +384,19 @@ jobs:
               return 0
           }
 
+          # Export each KEY=VALUE line of the file "$1" into the current shell, skipping
+          # blank lines and comments. The file is parsed, never sourced.
+          load_provider_env() {
+              local line
+              while IFS= read -r line || [ -n "$line" ]; do
+                  case "$line" in ''|'#'*) continue ;; esac
+                  export "${line?}"
+              done < "$1"
+          }
+
           start() {
               mkdir -p "$dir"
-              local port instance base_url pid rc message deadline rand provider_env
+              local port instance base_url pid rc message deadline rand provider_env proxy_module
               provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
               if [ -n "$provider_env" ] && [ ! -r "$provider_env" ]; then
                   err "JOB_PROXY_PROVIDER_ENV is set but not readable: $provider_env"
@@ -402,22 +412,15 @@ jobs:
               base_url="http://${host}:${port}"
               proxy_module="repoach.llm_proxy"
 
-              if [ -n "$provider_env" ]; then
-                  (
-                      trap '' HUP
-                      while IFS= read -r line || [ -n "$line" ]; do
-                          case "$line" in ''|'#'*) continue ;; esac
-                          export "${line?}"
-                      done < "$provider_env"
-                      export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                          REPOACH_PROXY_INSTANCE="$instance"
-                      exec "$py" -m "$proxy_module"
-                  ) > "$log" 2>&1 &
-              else
-                  REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                      REPOACH_PROXY_INSTANCE="$instance" \
-                      nohup "$py" -m "$proxy_module" > "$log" 2>&1 &
-              fi
+              (
+                  trap '' HUP
+                  if [ -n "$provider_env" ]; then
+                      load_provider_env "$provider_env"
+                  fi
+                  export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                      REPOACH_PROXY_INSTANCE="$instance"
+                  exec "$py" -m "$proxy_module"
+              ) > "$log" 2>&1 &
               pid=$!
               echo "$pid" > "$pidfile"
 
@@ -1010,9 +1013,19 @@ jobs:
               return 0
           }
 
+          # Export each KEY=VALUE line of the file "$1" into the current shell, skipping
+          # blank lines and comments. The file is parsed, never sourced.
+          load_provider_env() {
+              local line
+              while IFS= read -r line || [ -n "$line" ]; do
+                  case "$line" in ''|'#'*) continue ;; esac
+                  export "${line?}"
+              done < "$1"
+          }
+
           start() {
               mkdir -p "$dir"
-              local port instance base_url pid rc message deadline rand provider_env
+              local port instance base_url pid rc message deadline rand provider_env proxy_module
               provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
               if [ -n "$provider_env" ] && [ ! -r "$provider_env" ]; then
                   err "JOB_PROXY_PROVIDER_ENV is set but not readable: $provider_env"
@@ -1028,22 +1041,15 @@ jobs:
               base_url="http://${host}:${port}"
               proxy_module="repoach.llm_proxy"
 
-              if [ -n "$provider_env" ]; then
-                  (
-                      trap '' HUP
-                      while IFS= read -r line || [ -n "$line" ]; do
-                          case "$line" in ''|'#'*) continue ;; esac
-                          export "${line?}"
-                      done < "$provider_env"
-                      export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                          REPOACH_PROXY_INSTANCE="$instance"
-                      exec "$py" -m "$proxy_module"
-                  ) > "$log" 2>&1 &
-              else
-                  REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                      REPOACH_PROXY_INSTANCE="$instance" \
-                      nohup "$py" -m "$proxy_module" > "$log" 2>&1 &
-              fi
+              (
+                  trap '' HUP
+                  if [ -n "$provider_env" ]; then
+                      load_provider_env "$provider_env"
+                  fi
+                  export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                      REPOACH_PROXY_INSTANCE="$instance"
+                  exec "$py" -m "$proxy_module"
+              ) > "$log" 2>&1 &
               pid=$!
               echo "$pid" > "$pidfile"
 
