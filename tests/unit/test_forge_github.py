@@ -116,7 +116,7 @@ def test_missing_bot_identity_fails_closed() -> None:
 
 
 def test_constructor_reads_no_global_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SP-FORGE-MARKER-TRUST D2: the adapter takes both logins from the caller only.
+    """SP-FORGE-MARKER-TRUST G3: the adapter takes both logins from the caller only.
 
     ``REPOACH_REVIEW_BOT_LOGIN`` / ``REPOACH_MERGE_ACTOR`` in the
     environment must not reach a forge built with explicit logins, and
@@ -355,8 +355,7 @@ def test_merge_attempts_marker_ignores_comments_without_author() -> None:
 
     A marker comment whose ``user`` is missing, null or has no login is
     never trusted; with an empty review-bot login nobody is trusted for
-    any marker, a set merge identity included (SP-FORGE-MARKER-TRUST
-    Behavior 4).
+    any marker, a set merge identity included (SP-FORGE-MARKER-TRUST D1).
     """
     comments: list[dict[str, object]] = [
         {"id": 8, "body": f"{MERGE_ATTEMPTS_MARKER}\nno user"},
@@ -435,7 +434,7 @@ def test_upsert_attempt_keeps_oldest_when_bot_and_merge_identity_both_commented(
 def test_merge_login_is_injected_not_read_from_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SP-FORGE-MARKER-TRUST D2/D3: an unset ``merge_login`` trusts nobody new.
+    """SP-FORGE-MARKER-TRUST G3: an unset ``merge_login`` trusts nobody new.
 
     ``REPOACH_MERGE_ACTOR`` in the environment is the factory's business
     (:func:`~repoach.forge.select.select_forge`); the adapter built

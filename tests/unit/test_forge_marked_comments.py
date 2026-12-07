@@ -268,11 +268,11 @@ MERGE_ID = "repoach-merge[bot]"
 def test_the_merge_attempts_marker_trusts_the_injected_merge_identity(
     kind: str, tmp_path: Path
 ) -> None:
-    """SP-FORGE-MARKER-TRUST D1/D3 parity: both forges admit the injected merge
+    """SP-FORGE-MARKER-TRUST Behavior (marker trust mapping) 2 and 5, on both forges.
 
-    identity for the merge-attempts marker only; with an empty injected
-    merge login it is trusted for nothing, and a stranger's marker
-    comment is never admitted.
+    The injected merge identity is admitted for the merge-attempts marker
+    only; with an empty injected merge login it is trusted for nothing,
+    and a stranger's marker comment is never admitted.
     """
     store = Store()
     store.add(f"{MERGE_ATTEMPTS_MARKER}\nmerge", author=MERGE_ID)
@@ -289,7 +289,7 @@ def test_the_merge_attempts_marker_trusts_the_injected_merge_identity(
 
 
 def test_an_empty_bot_login_trusts_no_marker_on_either_forge(tmp_path: Path) -> None:
-    """SP-FORGE-MARKER-TRUST Behavior 4: a set merge login admits nothing without a bot."""
+    """SP-FORGE-MARKER-TRUST D1: a set merge login admits nothing without a bot."""
     store = Store()
     store.add(f"{MERGE_ATTEMPTS_MARKER}\nmerge", author=MERGE_ID)
     store.add(f"{ARCHIVE_MARKER}\nmerge archive", author=MERGE_ID)

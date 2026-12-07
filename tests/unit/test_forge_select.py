@@ -177,7 +177,7 @@ def test_explicit_env_bot_login_applies_to_gitlab(
 def test_factory_injects_the_merge_actor_into_the_github_forge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SP-FORGE-MARKER-TRUST D2: ``REPOACH_MERGE_ACTOR`` is resolved here, injected there."""
+    """SP-FORGE-MARKER-TRUST G4: ``REPOACH_MERGE_ACTOR`` is resolved here, injected there."""
     _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
     monkeypatch.setenv("REPOACH_MERGE_ACTOR", "repoach-merge[bot]")
     config._settings = None
@@ -210,7 +210,7 @@ def test_merge_username_override_wins_over_the_environment(
 def test_an_empty_merge_username_override_disables_the_environment_actor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``merge_username=""`` is an override, not an absence: ``REPOACH_MERGE_ACTOR`` loses."""
+    """SP-FORGE-MARKER-TRUST D6: ``merge_username=""`` is an override, the env actor loses."""
     _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
     monkeypatch.setenv("REPOACH_MERGE_ACTOR", "env-merge[bot]")
     config._settings = None
@@ -224,7 +224,7 @@ def test_an_empty_merge_username_override_disables_the_environment_actor(
 
 
 def test_production_code_builds_forges_only_through_select_forge() -> None:
-    """The constructors default to no trusted login, so only the factory may call them."""
+    """SP-FORGE-MARKER-TRUST D5: constructors default to no login, so only the factory calls them."""
     package = Path(repoach.__file__).parent
     callers: set[str] = set()
     for source in package.rglob("*.py"):
