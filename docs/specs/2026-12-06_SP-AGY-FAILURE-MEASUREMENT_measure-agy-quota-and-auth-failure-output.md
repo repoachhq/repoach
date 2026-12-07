@@ -1,7 +1,7 @@
 ---
 id: SP-AGY-FAILURE-MEASUREMENT
 title: Structured measurement of agy quota and auth failure output
-version: 0.3.1
+version: 0.4
 status: approved
 author: agent
 created: 2026-12-06
@@ -20,12 +20,14 @@ constraints:
   stderr_tail_chars: 4000
   stdout_tail_chars: 4000
   stdout_tail_lines: 20
+  status_max_chars: 200
 ---
 
 # Structured measurement of agy quota and auth failure output
 
 ## Changelog
 
+- v0.4 (2026-12-07, PR #388 review, owner decision): G6 becomes one invariant over every string that leaves a failed turn, with a threat model, a closed pattern table and its stop rule; the bare `4/0` OAuth code enters the table, other shapes are a non-goal (#403). `status` is redacted and capped (G2). Behavior covers a non-zero exit with a `SUCCESS` result. `clip_agy_text` replaces `redact_agy_error`. AC11 to AC13.
 - v0.3.1 (2026-12-07, PR #388 review): no stream event reaches an exit or missing-result error message: their stdout fallback is the non-event lines (G6, AC9). A non-string non-empty `error` is recorded as redacted, capped JSON instead of None (G2, AC10). `agy_exit_error` takes an `AgyTurnOutput`, whose payload is derived from its stdout.
 - v0.3 (2026-12-07, PR #388 review): Q1 settled: the text `agy` printed on a failed turn is redacted before it is capped, logged, attached or put in an error message (G6, AC7; NG4, A3 rewritten). `stdout_tail` also drops cut event lines and blank lines and keeps at most 20 lines (G2, A2, AC8). Status `approved`.
 
@@ -39,25 +41,59 @@ SP-PROVIDER-ANTIGRAVITY-CLI D2 maps quota and auth failures to a plain `Provider
 
 ## Goals
 
-- G1: New leaf module `measure.py` owning `AgyFailureMeasurement`, `measure_agy_failure`, `redact_agy_text`, `redact_agy_error`, `non_event_text` and constants; imports only stdlib, `loguru` and the unowned `repoach.core.redaction`.
-- G2: One structured log line per failed turn at `WARNING` level under tag `ANTIGRAVITY_FAILURE_MEASURE`, JSON payload with `returncode`, `status`, `error` (up to 8000 chars from the start; a non-string non-empty value such as `{"code":429}` as JSON with its strings redacted; a missing or empty one as null), `stderr_tail` (4000 chars), `stdout_tail` (only when no result event parsed; blank lines and lines opening with `{` are dropped, last 20 lines, 4000 chars), `stdout_lines`.
+- G1: New leaf module `measure.py` owning `AgyFailureMeasurement`, `measure_agy_failure`, `redact_agy_text`, `clip_agy_text`, `non_event_text` and constants; imports only stdlib, `loguru` and the unowned `repoach.core.redaction`.
+- G2: One structured log line per failed turn at `WARNING` level under tag `ANTIGRAVITY_FAILURE_MEASURE`, JSON payload with `returncode`, `status` (redacted, first 200 chars; a non-string value as JSON with its strings redacted; a missing one as null), `error` (up to 8000 chars from the start; a non-string non-empty value such as `{"code":429}` as JSON with its strings redacted; a missing or empty one as null), `stderr_tail` (4000 chars), `stdout_tail` (only when no result event parsed; blank lines and lines opening with `{` are dropped, last 20 lines, 4000 chars), `stdout_lines`.
 - G3: Measurement attached as `raw_error` of the raised `ProviderError` on the three terminal failure paths: non-zero exit, missing result event, non-`SUCCESS` status. The error classes are unchanged (D2 mapping untouched); message and SSE text differ only by G6 redaction. No other failure (timeout, spawn, tool step, line limit, version) gets a measurement.
 - G4: Successful turns emit no measurement.
 - G5: Caps bound log size; no prompt/response text logged (when a result event exists, `stdout` contributes only line count).
-- G6: `redact_agy_text` (`redact_error`, URL queries and fragments, Google tokens and keys, bearer credentials) is applied before truncation to `error`, `stderr_tail`, `stdout_tail` and to the `agy` text in every exit, result and missing-result error message. Where an exit message (empty `stderr`) or a missing-result message falls back to `stdout`, it uses the `stdout_tail` line filter (blank lines and lines opening with `{` dropped, last 20 lines), so no stream event reaches the exception or the SSE; the message keeps the start of that text.
+- G6: Invariant: no string derived from `agy` output or from the result payload reaches a log line, `raw_error`, an exception message or the SSE without passing `redact_agy_text` before any cut. This covers every field of the measurement, the exit, result and missing-result messages, the tool name of a discarded turn and the `--version` text the transport quotes. `clip_agy_text` is the one redact-then-cap function; the strings of a non-string value, keys included, are redacted before JSON encoding. `AgyFailureMeasurement.as_dict()`, which feeds the log line and every `raw_error`, redacts the whole record again, so a field added later is covered. Where an exit message (empty `stderr`) or a missing-result message falls back to `stdout`, it uses the `stdout_tail` line filter (blank lines and lines opening with `{` dropped, last 20 lines), so no stream event reaches the exception or the SSE; the message keeps the start of that text.
 
 ## Non-Goals
 
 - NG1: No mapping to named errors (`SubscriptionLimitError`, `AuthenticationError`) — that is the follow-up spec after real-account measurement (SP-PROVIDER-ANTIGRAVITY-CLI NG5, #359).
 - NG2: No change to failover/breaker behavior.
 - NG3: Version probe failures are not measured (not a turn).
-- NG4: No change to `repoach.core.redaction`; the `agy`-specific shapes live in `measure.py`. Redaction is by recognised shape, not a proof that no secret remains.
+- NG4: No change to `repoach.core.redaction`; the `agy`-specific shapes live in `measure.py`. Redaction is by recognised shape, not a proof that no secret remains. Not masked: `GOCSPX-` client secrets, JWTs, cookies, hexadecimal session ids and `key=value` pairs outside a URL. Nothing shows that `agy` prints them; generic opaque-token masking is follow-up issue #403.
+
+## Threat model
+
+Assets: Google OAuth access and refresh tokens, authorization codes, API keys, bearer credentials, credentials in URLs, forge tokens, account addresses, and prompt or response text.
+
+Sinks: the local proxy log (`WARNING` and `ERROR` lines), the server-side `raw_error`, the exception message and the SSE error event sent to the local client, and the excerpt the owner reads and then pastes into public issue #359.
+
+Prompt and response text is protected by dropping stream events (G5, A2), not by the pattern table.
+
+Out of scope:
+
+- the reply of a successful turn, which is the answer itself;
+- an `agy` binary that is hostile on purpose;
+- a secret shape that is not in the table below (NG4);
+- `agy_result_error` called without a measurement, which no caller in the transport does: its `OutputCapExceededError` keeps `raw_error=dict(payload)`;
+- the preflight in `providers/select.py`, whose `--version failed` message quotes a probe run with no credential variables.
+
+### Pattern table
+
+The table is closed. The first three rows come from `repoach.core.redaction.redact_error`; the others are one tuple in `measure.py`.
+
+| Shape | Sample (masked) | Benign lookalike (kept) | Source |
+| --- | --- | --- | --- |
+| URL userinfo | `http://user:hunter2pass@proxy.example.com` | `http://proxy.example.com:8080/path` | `redact_error` |
+| Forge token | `ghp_` and 36 alphanumerics | `ghp_short` | `redact_error` |
+| Account address | `someone@example.com` | `user@localhost` | `redact_error` |
+| URL query or fragment | `https://login.example.com/cb#access_token=opaqueValue123` | `https://login.example.com/docs` | v0.3 |
+| Access token | `ya29.a0AfB_accessToken` | `ya29 retries` | v0.3 |
+| Refresh token | `1//0gRefreshTokenValue_abcdefghij` | `1//abc`, `file:///a1//` and a long segment | v0.3 |
+| API key | `AIza` and 35 characters | `AIzaShort` | v0.3 |
+| Authorization code | `4/0AbCdEfOauthCode` | `4/0 retries`, `24/0123456789012` | v0.4, owner decision on PR #388 |
+| Bearer credential | `Bearer bearerCredential123` | `bearer is missing` | v0.3 |
+
+Stop rule: a shape enters the table only if Google documents it as an OAuth credential format of the flows `agy` runs, or if a real #359 measurement shows it. A request for any other shape is answered by NG4 and #403, not by code.
 
 ## Assumptions
 
 - A1: `agy` failure output fits the caps (error texts are short in practice).
 - A2: No prompt/response text is logged: when a result event exists, `stdout` contributes only its line count; otherwise `stdout_tail` drops every line opening with `{`, so whole and cut message/tool events are dropped. Known limit: `agy` text printed as plain lines outside the event framing cannot be told from a failure banner and is kept, bounded by 20 lines and 4000 chars.
-- A3: `stderr`/`error` text may contain login URLs, tokens or account addresses; G6 masks the recognised shapes and keeps the surrounding wording, which is what #359 needs to measure.
+- A3: `stderr`/`error` text may contain login URLs, tokens or account addresses; G6 masks the shapes of the pattern table and keeps the surrounding wording, which is what #359 needs to measure.
 
 ## Interface
 
@@ -69,9 +105,10 @@ AGY_MEASURE_ERROR_MAX_CHARS: int = 8000
 AGY_MEASURE_STDERR_TAIL_CHARS: int = 4000
 AGY_MEASURE_STDOUT_TAIL_CHARS: int = 4000
 AGY_MEASURE_STDOUT_TAIL_LINES: int = 20
+AGY_MEASURE_STATUS_MAX_CHARS: int = 200
 
 def redact_agy_text(text: str) -> str: ...
-def redact_agy_error(value: object) -> str | None: ...
+def clip_agy_text(value: object, cap: int, *, keep_end: bool = False) -> str: ...
 def non_event_text(stdout: str) -> str: ...
 
 @dataclass(frozen=True)
@@ -101,8 +138,11 @@ def measure_agy_failure(
 ### Nominal (successful turn)
 No measurement is logged or attached.
 
-### Failure: non-zero exit with a result event
+### Failure: non-zero exit with a non-`SUCCESS` result
 `agy_exit_error` delegates to `agy_result_error`. One measurement line is logged with `returncode`, `status`, `error`, `stderr_tail`, `stdout_lines`; `stdout_tail` is empty. The `ProviderError` carries `raw_error=measurement.as_dict()`.
+
+### Failure: non-zero exit with a `SUCCESS` result
+The result is not an error text: the message is `stderr`, else the non-event `stdout` lines, and the reply is never surfaced. One measurement line is logged with `returncode`, `status="SUCCESS"`, `error` (null when the payload carries none), `stderr_tail`, `stdout_lines`; `stdout_tail` is empty. The `ProviderError` carries `raw_error=measurement.as_dict()`.
 
 ### Failure: non-zero exit without a result event
 `agy_exit_error` falls back to `stderr`, else the non-event `stdout` lines. One measurement line logged with `status=None`, `error=None`, both `stderr_tail` and `stdout_tail` filled (`stdout_tail` holds the non-event lines only). `ProviderError` carries `raw_error`.
@@ -122,7 +162,8 @@ When the error text contains `max_output_tokens`, `OutputCapExceededError` is ra
 
 - Adds edge: `SP-PROVIDER-ANTIGRAVITY-CLI` -> `SP-AGY-FAILURE-MEASUREMENT` (`client.py` imports `measure.py`). Declared by amending `SP-PROVIDER-ANTIGRAVITY-CLI` frontmatter `depends_on` (v0.4.5, #359).
 - No cycles: `SP-AGY-FAILURE-MEASUREMENT.depends_on` is empty (leaf module).
-- Shared edit of `client.py` (owned by `SP-PROVIDER-ANTIGRAVITY-CLI`) — precedent `SP-DIRECT-ANTIGRAVITY-ROUTE` v0.4.11.
+- `probe.py` also imports `measure.py` (`clip_agy_text` on the `--version` text), the same edge.
+- Shared edit of `client.py` and `probe.py` (owned by `SP-PROVIDER-ANTIGRAVITY-CLI`) — precedent `SP-DIRECT-ANTIGRAVITY-ROUTE` v0.4.11.
 
 ## Acceptance Criteria
 
@@ -132,10 +173,13 @@ When the error text contains `max_output_tokens`, `OutputCapExceededError` is ra
 - [x] AC4: Successful turn (`SUCCESS`, exit 0) → no `ANTIGRAVITY_FAILURE_MEASURE` line emitted. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_success_turn_emits_no_failure_measure`
 - [x] AC5: Caps enforced — `error` capped at 8000, `stderr_tail`/`stdout_tail` at 4000. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_caps_error_and_tails` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_keeps_error_head_and_stream_tails`
 - [x] AC6: Error classes unchanged — quota-style and auth-style texts raise plain `ProviderError` (not `SubscriptionLimitError`) with `raw_error` attached; `max_output_tokens` raises `OutputCapExceededError` with `raw_error`. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_measure_keeps_error_classes_unchanged`
-- [x] AC7: No secret shape of G6 reaches the log lines, `raw_error`, the exception message or the SSE, on each failure path; redaction precedes the cap. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_failure_text_is_redacted_everywhere` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_redacts_before_capping` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_error_message_redacts_before_truncating` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_redact_agy_text_masks_url_fragment`
+- [x] AC7: Redaction precedes every cap, and an opaque URL fragment is masked. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_redacts_before_capping` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_error_message_redacts_before_truncating` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_redact_agy_text_masks_url_fragment`
 - [x] AC8: A cut event line never reaches `stdout_tail`, which holds at most 20 lines. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_drops_a_cut_event_line` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_caps_stdout_tail_line_count`
 - [x] AC9: An exit message with empty `stderr` and a missing-result message carry the redacted non-event lines and no stream event. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_error_message_never_carries_stream_events`
 - [x] AC10: A non-string non-empty `error` is recorded as redacted, capped JSON; an empty one as None. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_with_non_string_error` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_agy_failure_caps_a_non_string_error`
+- [x] AC11: A canary of every pattern-table shape, planted in every inlet (`stderr`, plain `stdout` line, event line, `error` string, dict key and value, `status` string and dict, unknown payload key), reaches no log line, `raw_error`, exception message or SSE on any of the five failure paths; `status` is a string of at most 200 characters; the record of a non-zero exit with a `SUCCESS` result has `status="SUCCESS"` and an empty `stdout_tail`. `as_dict()` redacts a field its builder did not, and so do the tool-step and version messages. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_failure_canary_never_reaches_any_sink` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_measurement_as_dict_redacts_every_field` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_tool_name_and_version_text_are_redacted`
+- [x] AC12: Each row of the pattern table masks its sample and keeps its lookalike. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_redact_agy_text_table_masks_samples_and_keeps_lookalikes`
+- [x] AC13: A timeout and a tool step log no measurement and carry no `raw_error` (G3). `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_non_terminal_failures_emit_no_measure`
 
 ## Open Questions
 
