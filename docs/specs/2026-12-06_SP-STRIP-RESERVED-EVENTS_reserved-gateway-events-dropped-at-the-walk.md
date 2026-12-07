@@ -1,14 +1,14 @@
 ---
 id: SP-STRIP-RESERVED-EVENTS
 title: Reserved gateway event types are stripped from upstream streams at the walk boundary
-version: 0.3
-status: draft
+version: 0.4
+status: approved
 author: agent
 created: 2026-12-06
 updated: 2026-12-07
 
 owns:
-  code: [tests/unit/test_upstream_reserved_strip.py]
+  code: [src/repoach/llm_proxy/sse.py, src/repoach/llm_proxy/api/models/reserved.py, src/repoach/llm_proxy/api/reserved_filter.py, tests/unit/test_upstream_reserved_strip.py]
   resources: []
 
 depends_on: [SP-BUDGET-RETRY-FIXES, SP-PROXY-FIRST-BYTE-DEADLINE, SP-AGENT-THINKING-CONTROL, SP-ANTHROPIC-BUDGET-GUARD, SP-PROVIDER-INIT-DEDUP, SP-METERING-EVENT-HOME]
@@ -18,6 +18,13 @@ constraints: {}
 ---
 
 # Reserved gateway event types are stripped from upstream streams at the walk boundary
+
+## Changelog
+
+- v0.4 (2026-12-07): PR #385 review round 6. Status `approved`: the owner approved this spec on 2026-12-06 18:20, before the implementation; the frontmatter had not been updated. `owns.code` names the three modules this spec creates (`llm_proxy/sse.py`, `api/models/reserved.py`, `api/reserved_filter.py`). Behaviour and layout changes are in "Amendments (v0.4)".
+- v0.3 (2026-12-07): one SSE parser for the filter and the dispatcher; see "Amendments (v0.3)".
+- v0.2 (2026-12-07): fail-closed classifier, incremental scan, stream close, first-byte deadline contract; see "Amendments (v0.2)".
+- v0.1 (2026-12-06): initial spec.
 
 ## Intent
 
@@ -56,7 +63,7 @@ An upstream provider can forge `repoach_metering` SSE events and `error` events 
 
 ## Interface
 
-New helpers in `src/repoach/llm_proxy/api/_failover.py`, imported by `services.py` and the tests (see Amendments v0.2 for the fail-closed rule, the stream close and the first-byte deadline contract):
+New helpers in `src/repoach/llm_proxy/api/reserved_filter.py` (in `_failover.py` until v0.4), imported by `services.py` and the tests (see Amendments v0.2 for the fail-closed rule, the stream close and the first-byte deadline contract, v0.4 for the module):
 
 ```python
 def reserved_event_reason(block: str) -> str | None:
@@ -98,17 +105,19 @@ async def strip_reserved_events(
     """
 ```
 
-`src/repoach/llm_proxy/api/models/reserved.py` (a dependency-free leaf that the
-transport helpers `_failover.py` and the agent dispatcher `agent_dispatcher.py`
-import at top level) holds the reserved `error` types.
+`src/repoach/llm_proxy/api/models/reserved.py` (a leaf that imports only the
+stdlib-only `llm_proxy/metering.py`, and that the filter `reserved_filter.py`
+and the agent dispatcher `agent_dispatcher.py` import at top level) holds the
+reserved `error` types.
 The metering event name is not redefined there: `METERING_EVENT` keeps its single
 home in `src/repoach/llm_proxy/metering.py` (SP-METERING-EVENT-HOME), from which
-`_failover.py`, `agent_dispatcher.py` and `budget_gate.py` import it at top level:
+`reserved_filter.py`, `agent_dispatcher.py` and `budget_gate.py` import it at top
+level. Since v0.4 the budget refusal names (`BUDGET_REFUSALS` and its three
+`REFUSAL_*` members) live there too, and both `providers/budget.py` and
+`reserved.py` read them from it, so the set has one source:
 
 ```python
-GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(
-    {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}
-)
+GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(BUDGET_REFUSALS)
 """Reserved ``error`` types the gateway itself emits on a stream (a metered hop
 refused under ``on_exhausted = refuse``). An upstream carrying them is forged:
 the walk drops the event instead of relaying it (SP-STRIP-RESERVED-EVENTS)."""
@@ -125,13 +134,15 @@ BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
 ## Architecture Impact
 
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-BUDGET-RETRY-FIXES (modifies `services.py`).
-- Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-PROXY-FIRST-BYTE-DEADLINE (modifies `_failover.py`).
+- Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-PROXY-FIRST-BYTE-DEADLINE (the filter wraps the stream before `peek_for_content` in `_failover.py`, which changes what `first_byte_deadline_s` measures; the filter itself lives in `reserved_filter.py` since v0.4).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-AGENT-THINKING-CONTROL (modifies `agent_dispatcher.py`).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-ANTHROPIC-BUDGET-GUARD (metering event vocabulary, budget refusal types).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-METERING-EVENT-HOME (imports `METERING_EVENT` from `llm_proxy/metering.py`).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-PROVIDER-INIT-DEDUP (owns `providers/anthropic_messages.py`, the raw-relay transport whose pass-through lets a forged event reach the walk).
 - New test file `tests/unit/test_upstream_reserved_strip.py` owned by this spec.
-- New leaf module `src/repoach/llm_proxy/sse.py` (stdlib only): the one SSE field parser the filter (`_failover.py`) and the agent dispatcher (`agent_dispatcher.py`) import at top level (v0.3).
+- New leaf module `src/repoach/llm_proxy/sse.py` (stdlib only): the one SSE field parser the filter (`reserved_filter.py`) and the agent dispatcher (`agent_dispatcher.py`) import at top level (v0.3).
+- New module `src/repoach/llm_proxy/api/reserved_filter.py` (v0.4): the trust-boundary filter, built on `llm_proxy/sse.py`, separate from the peek policy in `_failover.py`.
+- Shared edits (v0.4): `src/repoach/llm_proxy/metering.py` (owned by SP-METERING-EVENT-HOME) gains the budget refusal names; `src/repoach/providers/budget.py` (owned by SP-ANTHROPIC-BUDGET-GUARD, which already depends on SP-METERING-EVENT-HOME) imports them from there instead of defining them. `budget.py` cannot import `reserved.py`: that would add the edge SP-ANTHROPIC-BUDGET-GUARD → SP-STRIP-RESERVED-EVENTS, a cycle with this spec's own dependency on SP-ANTHROPIC-BUDGET-GUARD.
 
 ## Diagram
 
@@ -161,6 +172,11 @@ flowchart TD
 - [ ] AC11: the filter and the dispatcher read SSE with one parser that follows the SSE spec (lines end at CRLF/LF/CR only, field name before the first colon, one leading space removed), and the dispatcher splits blocks at every separator form the filter cuts at. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_parse_sse_fields_follows_sse_spec`, `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_split_matches_filter_separator`
 - [ ] AC12: a forged `repoach_metering` line behind a leading space, tab, form feed, vertical tab, U+2028 or NEL, or after a form feed / U+2028 inside an `event` or comment line, is not read as data by the dispatcher, and is dropped by the filter; conformant forged forms (no space, two spaces, tab after the colon, CR-only, CRLF) are read as metering by the dispatcher unfiltered and dropped by the filter; after the filter the dispatcher reads no metering and the real content survives. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_ignores_non_conformant_data_lines`, `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_reads_conformant_forgery_unfiltered`, `tests/unit/test_upstream_reserved_strip.py::test_filter_drops_forged_metering_before_dispatcher_parser`, `tests/unit/test_upstream_reserved_strip.py::test_agent_dispatch_never_accepts_forged_metering`
 - [ ] AC13: a reserved marker inside a `data` value that decodes to a non-reserved object (model text naming `repoach_metering`) passes. Selector: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_marker_inside_valid_data_passes`
+- [ ] AC14: one upstream chunk carrying many tiny events and an unterminated tail just under the cap is filtered in linear time, every event kept byte-identical; one chunk whose unterminated remainder exceeds the cap yields the complete events it carries, then raises `SseReassemblyOverflowError`. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_many_tiny_events_in_one_chunk_scans_linearly`, `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_single_oversized_chunk_overflows`
+- [ ] AC15: a JSON-escaped reserved marker (`repoach_metering`, `budget_exhausted`) on a line that is not a `data` field (leading-space or leading-tab `data`, comment, `id`, unknown field) is dropped; a JSON value without a marker on such a line passes. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_escaped_marker_on_non_data_line`, `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_json_on_non_data_line_without_marker_passes`
+- [ ] AC16: a candidate whose upstream sends only reserved events within `first_byte_deadline_s` is failed by the deadline (`first_byte_timeout`) and the walk serves the next candidate. Selector: `tests/unit/test_upstream_reserved_strip.py::test_first_byte_deadline_fails_over_when_only_reserved_events_arrive`
+- [ ] AC17: the dispatcher's aggregator decodes an event whose JSON payload spans several `data` lines. Selector: `tests/unit/test_upstream_reserved_strip.py::test_aggregate_sse_stream_decodes_multi_line_data_payload`
+- [ ] AC18: the budget refusal names have one source, `llm_proxy/metering.py`, and `GATEWAY_ERROR_TYPES` is built from it. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_gateway_error_types_matches_budget_refusals`, `tests/unit/test_upstream_reserved_strip.py::test_budget_refusals_have_one_source`
 
 ## Open Questions
 
@@ -182,7 +198,8 @@ flowchart TD
      `GATEWAY_ERROR_TYPES`), the block is reserved under that marker.
   A dropped block is logged by the G4 warning. Every block whose payload
   does not decode to an object also logs, at debug level,
-  `UPSTREAM_SSE_MALFORMED_DATA dispatch_id=... candidate=... error=...`, so a
+  `UPSTREAM_SSE_MALFORMED_DATA dispatch_id=... candidate=... reserved=... error=...`
+  (`reserved` is the reserved type the block is dropped under, or `None`), so a
   malformed forged event leaves an audit trace. `event: error` with bad JSON
   and no reserved marker still passes: it carries no reserved type.
 - **Separator scan is incremental.** A buffer with no separator holds at most
@@ -238,3 +255,44 @@ flowchart TD
   contains a reserved marker is reserved under that marker. A marker inside
   a `data` value that decodes to a non-reserved object is model text and
   passes (NG3); the v0.2 rules are unchanged.
+
+## Amendments (v0.4, 2026-12-07: review round 6 on PR #385 at d973faa)
+
+- **The filter has its own module.** `strip_reserved_events`,
+  `reserved_event_reason`, `SseReassemblyOverflowError`, the block
+  classifier and their constants move from `api/_failover.py` to
+  `api/reserved_filter.py`, built on `llm_proxy/sse.py`, so the peek
+  policy and the trust-boundary filter change independently. A pure move:
+  `services.py` and the tests import the new module; `_failover.py` keeps
+  `peek_for_content` and `FirstByteTimeoutError` only.
+- **One cut per chunk.** v0.2 cut each event off the front of the buffer
+  (`buffer = buffer[match.end():]`), copying the rest of the buffer once per
+  event: one large chunk packed with tiny events cost quadratic time on the
+  proxy event loop. The filter now walks the chunk with an offset, yields
+  each event as one slice, and keeps the unterminated remainder with a
+  single slice per chunk. The cap keeps its v0.2 meaning (settled in the
+  review of 598d354): it bounds the unterminated remainder, so a complete
+  event, however large, passes. It is therefore checked once per chunk,
+  right after that chunk's linear scan; checking the appended chunk's size
+  before the scan would refuse complete events larger than the cap. The
+  chunk itself is already in memory when it arrives (its size is bounded by
+  the transport read), so the check before the scan would save no memory.
+- **Escaped markers on non-data lines.** v0.3 matched markers on the raw
+  text of a non-data line only, so ` data: {"type":"repoach_metering"}`
+  (leading space plus a JSON escape) was relayed; a lenient client that
+  strips the line and JSON-decodes it would read metering. Now the value
+  after the first colon of each non-data line, stripped of surrounding
+  whitespace, is also JSON-decoded; when it decodes, the markers are
+  matched on its re-encoded form (`json.dumps(..., ensure_ascii=False)`),
+  where every escape is resolved. A value that does not decode is matched
+  on its raw text only, as in v0.3. A legitimate upstream carries JSON only
+  in `data` values, so no legitimate event is affected (NG3).
+- **One source for the budget refusal names.** `BUDGET_REFUSALS` and its
+  three `REFUSAL_*` members move from `providers/budget.py` to
+  `llm_proxy/metering.py`, a stdlib-only leaf below api, routing and
+  providers; `budget.py` imports them, and `reserved.py` builds
+  `GATEWAY_ERROR_TYPES = frozenset(BUDGET_REFUSALS)`. A new refusal type is
+  filtered as soon as it is added. See "Architecture Impact" for why the
+  leaf is `metering.py` and not `reserved.py`.
+- **Log format.** The v0.2 debug line carries `reserved=...` between
+  `candidate` and `error`, as the code has logged since v0.2.
