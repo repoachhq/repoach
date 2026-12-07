@@ -10,6 +10,7 @@ the dedicated env file.
 from __future__ import annotations
 
 import os
+import shlex
 import signal
 import subprocess
 import time
@@ -287,3 +288,35 @@ def test_start_with_directory_provider_env_fails_closed(tmp_path: Path, start: S
     assert result.returncode == 1, result.stderr
     assert "not a readable file" in result.stderr
     assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
+
+
+def test_start_fails_closed_when_keys_file_is_swapped_after_check(
+    tmp_path: Path, start: Start
+) -> None:
+    """AC5: a directory swapped in after ``start``'s check is caught by the loader.
+
+    The ``PYTHON`` wrapper replaces the keys file on its first call, the port
+    selection, which runs after the guard and before the spawn.
+    """
+    env = _env(tmp_path, "swapped")
+    keys = _keys_file(tmp_path, f"{SENTINEL_KEY}={SENTINEL_VALUE}\n")
+    wrapper = tmp_path / "python_swapping_keys"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ -f "$JOB_PROXY_PROVIDER_ENV" ]; then\n'
+        '    rm "$JOB_PROXY_PROVIDER_ENV" && mkdir "$JOB_PROXY_PROVIDER_ENV"\n'
+        "fi\n"
+        f'exec {shlex.quote(env["PYTHON"])} "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    env["PYTHON"] = str(wrapper)
+    env["JOB_PROXY_PROVIDER_ENV"] = keys
+
+    result = start(env)
+    log = (tmp_path / "swapped" / "llm_proxy.log").read_text(encoding="utf-8")
+
+    assert Path(keys).is_dir()
+    assert result.returncode == 1, result.stderr
+    assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
+    assert "provider env file is not a readable file" in log
