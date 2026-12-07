@@ -1,14 +1,14 @@
 ---
 id: SP-ANTHROPIC-BUDGET-GUARD
 title: Every metered Anthropic call is priced, summed against a configured budget, and refused by name when the budget is reached
-version: 0.15
+version: 0.16
 status: approved
 author: agent
 created: 2026-11-15
-updated: 2026-12-06
+updated: 2026-12-07
 
 owns:
-  code: [src/repoach/providers/budget.py, src/repoach/providers/prices.py, src/repoach/llm_proxy/routing/budget_gate.py, src/repoach/cli/budget_cmds.py, tests/unit/test_budget_guard.py, tests/unit/test_budget_window.py, tests/unit/test_budget_gate_dispatch.py, tests/unit/test_budget_gemini.py, tests/unit/test_prices_current_models.py, tests/unit/test_anthropic_key_kind.py, tests/integration/test_budget_exhausted_names_the_refusal.py]
+  code: [src/repoach/providers/budget.py, src/repoach/llm_proxy/budget_refusals.py, src/repoach/providers/prices.py, src/repoach/llm_proxy/routing/budget_gate.py, src/repoach/cli/budget_cmds.py, tests/unit/test_budget_guard.py, tests/unit/test_budget_window.py, tests/unit/test_budget_gate_dispatch.py, tests/unit/test_budget_gemini.py, tests/unit/test_prices_current_models.py, tests/unit/test_anthropic_key_kind.py, tests/integration/test_budget_exhausted_names_the_refusal.py]
   resources: [db:table:anthropic_spend, format:budget-refusal-line]
 
 depends_on: [SP-USAGE-LEDGER, SP-PROVIDER-DIRECT-ANTHROPIC, SP-UNIVERSAL-PROVIDERS, SP-BREAKER-PROVIDER-SCOPE, SP-FAILOVER-SKIPS-BLOCKED-PROVIDER, SP-CREDITS-CHECK, SP-CHAIN-STATUS-DIGEST, SP-REVIEW-TRANSPORT-ERROR-VERDICT, SP-PROXY-STATE-PERSIST, SP-UNIVERSAL-INSTALL, SP-DB-PATH-XDG, SP-PROVIDER-INIT-DEDUP, SP-PROXY-FIRST-BYTE-DEADLINE, SP-ORCH-DOCSTRING, SP-RETRY-BACKOFF-DEDUP, SP-BUDGET-RETRY-FIXES, SP-PROVIDER-TRANSPORT-SPI, SP-DIRECT-ANTIGRAVITY-ROUTE, SP-METERING-EVENT-HOME]
@@ -21,6 +21,16 @@ constraints:
 ---
 
 # Every metered Anthropic call is priced, summed against a budget, and refused by name when the budget is reached
+
+## Amendment (0.16, 2026-12-07): the refusal names move to a leaf below api, routing and providers
+
+SP-STRIP-RESERVED-EVENTS v0.4 (PR #385): `REFUSAL_BUDGET_EXHAUSTED`,
+`REFUSAL_UNPRICED_MODEL`, `REFUSAL_LEDGER_UNWRITABLE` and `BUDGET_REFUSALS`
+now live in `src/repoach/llm_proxy/budget_refusals.py`, a stdlib-only leaf
+this spec owns. `providers/budget.py` imports them and keeps exporting
+them, so every existing import is unchanged; the reserved-event filter
+builds its `GATEWAY_ERROR_TYPES` from the same tuple instead of keeping a
+copy. Values, order and the refusal behaviour are unchanged.
 
 ## Amendment (0.15, 2026-12-06): METERING_EVENT moves below api and routing
 
