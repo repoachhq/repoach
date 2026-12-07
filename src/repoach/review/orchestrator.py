@@ -1306,8 +1306,11 @@ class ReviewTeamOrchestrator:
         is unsettled) and the verdict is derived from the ledger as a
         fresh run derives it. A posting run posts the stored outcomes
         through the forge's barrier, minus every comment whose finding
-        already opened a thread at the head (SP-REVIEW-NO-REPOST-REFUTED
-        0.2); a dry run's barrier refuses them.
+        has a root thread at the head, on this forge, that is still open
+        or was resolved by the bot or a maintainer; a thread resolved by
+        anyone else releases the comment, posted again and named
+        (SP-REVIEW-NO-REPOST-REFUTED, :meth:`_hold_back_reposts`). A dry
+        run's barrier refuses them.
         """
         outcomes = replayed_outcomes(run)
         spec = replayed_spec(run)
