@@ -48,7 +48,7 @@ An upstream provider can forge `repoach_metering` SSE events and `error` events 
   - any event whose `data.type == "repoach_metering"` or `event: repoach_metering`.
   - any `error` event (by `event: error` or `data.type == "error"`) whose `error.type` is one of the gateway's budget refusal types (`budget_exhausted`, `unpriced_model`, `budget_ledger_unwritable`).
 - G3: the gateway's own metering and error events are emitted *after* the filtered stream (by the walk itself) and therefore pass through unfiltered.
-- G4: a log line names every dropped event: `UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id=... candidate=... dropped=repoach_metering|budget_exhausted|... bytes=...`.
+- G4: a log line names every dropped event: `UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id=... candidate=... dropped=repoach_metering|budget_exhausted|... bytes=...`. Since v0.5 the first five drops of a stream get this line each and the rest one summary line (see "Amendments (v0.5)").
 
 ## Non-Goals
 

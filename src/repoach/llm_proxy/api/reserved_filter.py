@@ -6,7 +6,8 @@ reads it. It reassembles complete SSE events across arbitrary chunk
 boundaries, classifies each block with the one SSE parser the agent
 dispatcher reads blocks with (:mod:`repoach.llm_proxy.sse`), drops the event
 types only the gateway itself may emit (the ``repoach_metering`` event and the
-budget refusal ``error`` types), logs each drop, and caps the unterminated
+budget refusal ``error`` types), logs the drops (one line each for the
+first five of a stream, then one summary line), and caps the unterminated
 reassembly buffer.
 
 It lives apart from the peek policy in ``_failover.py`` so the failover
