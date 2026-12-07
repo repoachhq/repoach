@@ -1904,6 +1904,42 @@ async def test_agy_error_message_never_carries_stream_events(
         assert leaked not in surfaces
 
 
+@pytest.mark.parametrize(
+    ("exit_code", "message"),
+    [(3, "agy CLI exited 3:"), (0, "agy CLI emitted no result event:")],
+    ids=["nonzero-exit", "zero-exit"],
+)
+async def test_agy_error_message_with_only_event_lines_has_empty_detail(
+    fake_agy: FakeAgy, exit_code: int, message: str
+) -> None:
+    """With stderr empty and only events on stdout, the message and the tail are empty."""
+    fake_agy.configure(
+        lines=[
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            {"event": "message", "message": {"content": "model output echo"}},
+        ],
+        stderr="",
+        exit_code=exit_code,
+    )
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
+    finally:
+        logger.remove(sink_id)
+
+    assert type(exc) is ProviderError
+    assert str(exc) == message
+    assert _text_deltas(emitted) == [message]
+    assert exc.raw_error is not None
+    assert exc.raw_error["stdout_lines"] == 2
+    assert exc.raw_error["stdout_tail"] == ""
+    assert sum(m.startswith("ANTIGRAVITY_FAILURE_MEASURE:") for m in messages) == 1
+    surfaces = "\n".join([*messages, *_strings(exc.raw_error), str(exc), *emitted])
+    for leaked in ("model output echo", "conversation_id", '"event"'):
+        assert leaked not in surfaces
+
+
 def test_measure_agy_failure_stdout_tail_skips_json_event_lines() -> None:
     """stdout_tail keeps only lines that do not parse as JSON events (G5/A2)."""
     from repoach.llm_proxy.providers.antigravity.measure import measure_agy_failure
@@ -2248,23 +2284,31 @@ def test_redact_agy_text_table_masks_samples_and_keeps_lookalikes(
 
 
 @pytest.mark.parametrize(
-    ("lines", "sleep_after_s", "timeout_s", "error_class", "expected"),
+    ("scenario", "timeout_s", "error_class", "expected"),
     [
-        ([], 30.0, 2.0, ProviderError, "timed out"),
-        ([_tool_step("search_web")], 0.0, 30.0, AgyToolUseError, "tool step"),
+        ({"lines": [], "sleep_after_s": 30.0}, 2.0, ProviderError, "timed out"),
+        ({"lines": [_tool_step("search_web")]}, 30.0, AgyToolUseError, "tool step"),
+        ({"disable_after_version": True}, 30.0, ProviderError, "spawn failed"),
+        ({"lines": [_result_event(response="x" * 4096)]}, 30.0, AgyOutputLineError, "1024"),
+        ({"version_exit": 3}, 30.0, AgyVersionError, "--version exited 3"),
     ],
-    ids=["timeout", "tool-step"],
+    ids=["timeout", "tool-step", "spawn", "line-limit", "version"],
 )
 async def test_antigravity_non_terminal_failures_emit_no_measure(
     fake_agy: FakeAgy,
-    lines: list[Any],
-    sleep_after_s: float,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: dict[str, Any],
     timeout_s: float,
     error_class: type[ProviderError],
     expected: str,
 ) -> None:
-    """AC13: a failure outside the three terminal paths is not measured (G3)."""
-    fake_agy.configure(lines=lines, sleep_after_s=sleep_after_s)
+    """AC13: a failure outside the three terminal paths is not measured (G3).
+
+    The stdout line limit is lowered to 1 KiB so the line-limit case stays
+    small; the other cases print shorter lines.
+    """
+    monkeypatch.setattr(client, "AGY_STDOUT_LINE_LIMIT", 1024)
+    fake_agy.configure(**scenario)
     messages: list[str] = []
     sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
     try:
