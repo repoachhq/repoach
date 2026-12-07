@@ -33,8 +33,9 @@
 # provider API keys.  When set, ``start`` loads its entries into the spawned
 # proxy's environment ONLY, so those keys reach the proxy child and no
 # other process of the step.  The file is parsed line by line (never
-# sourced), so it is data, not code.  When unset, the proxy inherits the
-# caller's environment unchanged.
+# sourced), so it is data, not code.  A malformed line aborts the spawn and
+# ``start`` fails.  When unset, the proxy inherits the caller's environment
+# unchanged.
 #
 # The script uses bash, coreutils, awk, curl and the Python standard
 # library only; it imports nothing from repoach.
@@ -126,11 +127,18 @@ prove() {
 }
 
 # Export each KEY=VALUE line of the file "$1" into the current shell, skipping
-# blank lines and comments. The file is parsed, never sourced.
+# blank lines and comments. The file is parsed, never sourced. A line without
+# "=" or whose KEY is not an identifier exits the shell: export would print the
+# whole line, value included, so the error names the line number only.
 load_provider_env() {
-    local line
+    local line provider_line_number=0
     while IFS= read -r line || [ -n "$line" ]; do
+        provider_line_number=$((provider_line_number + 1))
         case "$line" in ''|'#'*) continue ;; esac
+        if [[ "$line" != *=* || ! "${line%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            err "malformed provider env file: line ${provider_line_number} is not KEY=VALUE"
+            exit 1
+        fi
         export "${line?}"
     done < "$1"
 }

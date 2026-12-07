@@ -1,7 +1,7 @@
 ---
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
-version: "0.4"
+version: "0.5"
 status: approved
 author: agent
 created: 2026-12-06
@@ -54,7 +54,8 @@ handle untrusted PR diffs.
 - G3: `job_proxy.sh start` with `JOB_PROXY_PROVIDER_ENV` set loads the
   file's KEY=VALUE entries into the spawned proxy's environment only —
   parsed line by line, never sourced, so the file is data, not code —
-  and fails closed when the file is set but unreadable. Unset, behavior
+  and fails closed when the file is set but unreadable or holds a
+  malformed line, without ever printing a line's content. Unset, behavior
   is unchanged (inherit).
 - G4: The embedded heredoc stays byte-identical to `scripts/job_proxy.sh`.
 
@@ -92,6 +93,10 @@ handle untrusted PR diffs.
   (parsed line by line, never sourced).
 - `start` exits 1 without spawning when the variable is set but the file is
   not readable.
+- `start` exits 1 without running the proxy when a line that is neither
+  blank nor a comment has no `=`, or its KEY (the text before the first
+  `=`) does not match `^[A-Za-z_][A-Za-z0-9_]*$`. The error names the line
+  number only.
 
 `.github/workflows/auto-review.yml`, jobs `review` and `auto_fix`, step
 `Start LLM proxy sidecar`:
@@ -112,13 +117,16 @@ handle untrusted PR diffs.
   on success.
 - Proxy child: sees the seven `REPOACH_*_API_KEY` values plus the inherited
   non-secret env. The keys file is read as data: blank lines and `#`
-  comments are skipped, every other line is exported as-is.
+  comments are skipped, every other well-formed line is exported as-is.
 ### Edge cases
 - A secret that is unset/empty lands as `KEY=` in the file: the proxy sees a
   blank key, i.e. the missing-key path (AuthenticationError at provider
   build, chain failover) — same as today's empty step env.
 - `JOB_PROXY_PROVIDER_ENV` set but file missing/unreadable: `start` exits 1
   before spawning anything.
+- A malformed line: the spawn subshell exits before `exec`, so no proxy
+  runs; the log, and the tail of it that `start` prints, name the line
+  number and never its content.
 ### Failure scenarios
 - `start` fails (foreign proxy, timeout): the step still removes the keys
   file and fails; the keys file does not remain in `$RUNNER_TEMP`.
@@ -151,12 +159,16 @@ handle untrusted PR diffs.
 - [ ] AC14: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_replaces_a_planted_keys_path` and `::test_sidecar_step_fails_closed_when_the_keys_path_reappears` — in both jobs, a planted 0644 file or symlink receives no key and the file handed to `start` is a fresh 0600 one; a symlink planted again before the write fails the step without calling `start`.
 - [ ] AC15: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_run_blocks_are_identical_apart_from_proxy_ready` — the sidecar `run:` blocks of `review` and `auto_fix` differ only by the `proxy_ready` line.
 - [ ] AC16: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_exports_an_empty_value_as_a_blank_key` — a `KEY=` line reaches the child set to "" and `start` exits 0.
+- [ ] AC17: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_with_malformed_line_fails_closed` — a line with an invalid or empty KEY, or without `=`, gives exit 1, no proxy env dump, the line number in the log and in stderr, and the line's value in none of stdout, stderr and the log.
 
 ## Open Questions
 - None.
 
 ## Changelog
 
+- v0.5 (2026-12-07): a malformed line of the keys file fails `start`
+  without printing it: bash's `export` error echoed the whole line, value
+  included, into the proxy log (AC17, PR #389 review).
 - v0.4 (2026-12-07): the keys write removes any entry already at the keys
   path and runs under `noclobber` (AC14, PR #389 review). AC15 pins the two
   sidecar blocks to each other; AC16 covers the empty-value edge case.

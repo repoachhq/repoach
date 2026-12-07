@@ -1,4 +1,4 @@
-"""SP-CI-PROVIDER-KEYS-PROXY-ONLY AC3-AC5, AC9, AC13, AC16:
+"""SP-CI-PROVIDER-KEYS-PROXY-ONLY AC3-AC5, AC9, AC13, AC16, AC17:
 JOB_PROXY_PROVIDER_ENV scopes the provider keys to the spawned proxy child,
 which also survives a hangup.
 
@@ -211,6 +211,37 @@ def test_start_provider_env_exports_an_empty_value_as_a_blank_key(
     assert result.returncode == 0, result.stderr
 
     assert _read_env_dump(env).get(SENTINEL_KEY) == ""
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        f"BAD NAME={SENTINEL_VALUE}",
+        SENTINEL_VALUE,
+        f"={SENTINEL_VALUE}",
+        f"CLÉ={SENTINEL_VALUE}",
+        "sentinel_key_without_equals",
+    ],
+    ids=["space-in-name", "bare-value", "empty-name", "non-ascii-name", "identifier-no-equals"],
+)
+def test_start_provider_env_with_malformed_line_fails_closed(
+    tmp_path: Path, start: Start, malformed: str
+) -> None:
+    """AC17: a malformed line stops the spawn and only its number is reported."""
+    env = _env(tmp_path, "malformed")
+    env["LC_ALL"] = "C.UTF-8"
+    env["JOB_PROXY_PROVIDER_ENV"] = _keys_file(tmp_path, f"# keys\n{malformed}\n")
+    secret = malformed.rpartition("=")[2]
+
+    result = start(env)
+    log = (tmp_path / "malformed" / "llm_proxy.log").read_text(encoding="utf-8")
+
+    assert result.returncode == 1, result.stderr
+    assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
+    for output in (result.stdout, result.stderr, log):
+        assert secret not in output
+    assert "line 2 is not KEY=VALUE" in log
+    assert "line 2 is not KEY=VALUE" in result.stderr
 
 
 def test_start_with_unreadable_provider_env_fails_closed(tmp_path: Path, start: Start) -> None:
