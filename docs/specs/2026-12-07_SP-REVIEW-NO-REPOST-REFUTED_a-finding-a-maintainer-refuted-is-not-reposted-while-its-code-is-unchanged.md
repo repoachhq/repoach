@@ -1,8 +1,8 @@
 ---
 id: SP-REVIEW-NO-REPOST-REFUTED
-title: A finding's thread is posted once per head; a replay or a fresh run at that head never posts it again, resolved or not
-version: 0.2
-status: draft
+title: A later run at the same head does not repost a finding whose thread is open or was resolved by the bot or a maintainer
+version: 0.3
+status: approved
 author: agent
 created: 2026-12-07
 updated: 2026-12-07
@@ -17,16 +17,19 @@ provides_to: []
 constraints: {}
 ---
 
-# A finding's thread is posted once per head
+# A later run at the same head does not repost a held thread
 
 ## Intent
 
 At an unchanged head, a review run (a cached replay or a fresh run)
-never opens a thread for a finding that already has a thread on the
-pull request at that head, whether that thread is open or resolved. A
-thread a maintainer resolved stays resolved, and the open-thread count
-the merge gate reads does not move. The held-back post is visible in
-the run's output.
+does not open a thread for a finding that an earlier run already
+threaded at that head, while that thread is open or after the bot or a
+maintainer resolved it. A thread a maintainer resolved stays resolved,
+and the open-thread count the merge gate reads does not move. A thread
+resolved by anyone else holds nothing back: the finding is posted
+again, as before, and named. The filter works across runs at one head;
+two reviewers raising the same finding inside one run are out of scope
+(NG6). Every held-back or released post is visible in the run's output.
 
 ## Context
 
@@ -53,14 +56,15 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
 | F5 | A fresh run writes its findings before posting, so a fresh run at a head with a recorded thread joins its comment to the same row | `orchestrator.py:997` (record) before `:1194` (post) |
 | F6 | A digest row (`provenance = digest`) opens no thread: `FindingPost.is_root` is false for it | `src/repoach/review/finding_posts.py:134-148` |
 | F7 | `forge.Comment` carries no commit sha, so the forge's own comments cannot say at which head a thread was opened; the ledger can (F3) | `src/repoach/forge/protocol.py:512-539` |
+| F8 | `detect_closed_threads` counts a resolved thread only when its resolver is the bot or a maintainer (`_resolver_counts`); a resolution by anyone else is reported and not recorded, and an unreadable permission records nothing | `src/repoach/review/finding_post_threads.py:262-342` (at `3d68e04`) |
 
-## Decisions (0.2, 2026-12-07)
+## Decisions (0.3, 2026-12-07)
 
 - D1. **Already threaded.** A thread-opening comment `c` of reviewer `L`
-  about to be posted at head `H` is held back when its finding
-  `posted_finding_id(rows at H, c, role=L)` (F4) has a `finding_posts`
-  row with `head_sha == H` that `is_root` (F6). The thread's resolution
-  does not matter: open or resolved, it is on the pull request.
+  about to be posted at head `H` is a hold-back candidate when its
+  finding `posted_finding_id(rows at H, c, role=L)` (F4) has a
+  `finding_posts` row with `head_sha == H` that `is_root` (F6). It is
+  held back when that row's thread holds (D6).
 - D2. **Head-scoped.** A row at another head holds nothing back: a new
   head posts the finding again, as today (cross-head rules are NG1).
 - D3. **Both paths.** The rule runs in `_publish_all`, which a fresh
@@ -76,14 +80,27 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   `thread_id`, `head_sha`), and prints `repost skipped: <role>
   <file>:<line> = #<finding_id>, thread <comment_id> already at <sha7>`
   on stderr. No finding status moves; no forge write is made for it.
+- D6. **Who resolved it.** The forge threads are read once per run
+  (`RepostThreadCheck`), on the first candidate. A candidate's thread
+  holds when it is open, or resolved by the bot or a maintainer, the
+  same rule as `detect_closed_threads` "counted" (F8). Anything else
+  releases the comment: it is posted as before, logs
+  `review_team.repost_released` and prints `repost released: <role>
+  <file>:<line> = #<finding_id>, thread <comment_id>: <reason>` on
+  stderr. The reasons: `thread resolved by <login>, neither the bot nor
+  a maintainer`; `permission of resolver <login> unreadable`; `thread
+  resolved by an unreported login`; `thread not listed by the forge`;
+  `review threads unreadable: <error>`. Fail-safe: a resolution whose
+  author cannot be shown to count never suppresses a finding.
 
 ## Goals
 
-- G1: a replay at `H` posts no thread for a finding with a root post at `H` (D1, D3).
+- G1: a replay at `H` posts no thread for a finding whose root post at `H` holds (D1, D3, D6).
 - G2: a fresh posting run at `H` does the same (D3).
-- G3: every held-back comment is in the JSON, the stderr lines and the log (D5).
+- G3: every held-back and every released comment is named on stderr and in the log; held-back ones are also in the JSON (D5, D6).
 - G4: a thread resolved by a maintainer stays resolved: the run makes no write on it and the open-thread count is unchanged.
 - G5: a new head whose code changed posts the finding again (D2).
+- G6: a thread resolved by someone who is neither the bot nor a maintainer, or whose resolver's permission cannot be read, does not stop the finding being posted at `H` (D6).
 
 ## Non-Goals
 
@@ -91,14 +108,18 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   (`similarity ≥ 0.85`) or a later head whose cited region is unchanged
   (0.1 D2, D4) is left to a future spec, after
   SP-REVIEW-SETTLED-STAYS-SETTLED lands `cited_region_changed`.
-- NG2: no maintainer-refutation semantics: who closed the thread and
-  whether a maintainer replied (0.1 D1) do not matter here; the rule is
-  "already on the PR at this head".
+- NG2: no maintainer-refutation semantics beyond the resolver rule
+  (D6): whether a maintainer replied in the thread (0.1 D1) does not
+  matter, and a counted resolution settles no finding (NG4); it only
+  stops the same thread being opened again at the same head.
 - NG3: no dedupe of the reviewer's verdict review body or of the
   archive comment (SP-POSTING-REPLAY-DEDUPES G2, G5, still draft).
 - NG4: no status change: a resolved thread still settles no finding
   (SP-FINDING-THREAD-IDS D2).
 - NG5: bot identity separation (0.1 NG1) stays a separate spec.
+- NG6: no dedupe inside one run. The ledger read happens before the
+  run posts, so two reviewers raising the same finding in one run each
+  post their comment, as today. Follow-up, not implemented here.
 
 ## Assumptions
 
@@ -108,6 +129,16 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   ledger is not seen and the comment is posted (Open Questions Q1).
 - A2: SP-FINDING-THREAD-IDS records the row in the posting step (F3),
   so a thread posted by this code is always recorded.
+
+## Known limitations
+
+- L1: a `backfill` row takes the finding's `head_sha`, not the head the
+  thread was opened at (`src/repoach/review/finding_post_threads.py:181`,
+  `src/repoach/review/thread_context.py:560`, at `3d68e04`). For such a row, D1 and D2
+  compare against the finding's head, so a backfilled thread can hold a
+  repost back at the finding's head although it was opened at another
+  one, or hold nothing back at the head it was really opened at. Not
+  fixed here; an issue tracks it.
 
 ## Interface
 
@@ -120,10 +151,27 @@ class RepostSkip:
     def as_json(self) -> dict[str, object]: ...
     def line_text(self) -> str: ...
 
+@dataclass(frozen=True)
+class RepostRelease:
+    role: str; file: str; line: int; finding_id: int
+    comment_id: str; reason: str
+    def line_text(self) -> str: ...
+
+@dataclass(frozen=True)
+class RepostSplit:
+    to_post: list[ReviewComment]; skipped: list[RepostSkip]
+    released: list[RepostRelease]
+
 def split_already_threaded(
     db_path: Path, *, pr_number: int, role: BotRole, head_sha: str,
     comments: Sequence[ReviewComment],
-) -> tuple[list[ReviewComment], list[RepostSkip]]: ...
+    release_reason: Callable[[FindingPost], str | None],
+) -> RepostSplit: ...
+
+# src/repoach/review/finding_post_threads.py
+class RepostThreadCheck:
+    def __init__(self, forge: Forge, *, pr_number: int) -> None: ...
+    def release_reason(self, post: FindingPost) -> str | None: ...
 
 # src/repoach/review/orchestrator.py (changed)
 TeamOutcome.repost_skipped: list[dict[str, object]]
@@ -132,10 +180,15 @@ ReviewTeamOrchestrator._hold_back_reposts(...)   # called per outcome in _publis
 ```
 
 Outputs: JSON `repost_skipped`; stderr `repost skipped: …` /
-`repost check unreadable for …`; log events `review_team.repost_skipped`,
-`review_team.repost_check_failed`.
+`repost released: …` / `repost check unreadable for …`; log events
+`review_team.repost_skipped`, `review_team.repost_released`,
+`review_team.repost_check_failed`,
+`review_team.repost_threads_unreadable`,
+`review_team.repost_resolver_unreadable`.
 
-Errors: none raised; `SQLAlchemyError` from the ledger read is D4.
+Errors: none raised; `SQLAlchemyError` from the ledger read is D4; a
+`ForgeError` from the threads or permission read releases the comment
+(D6).
 
 ## Behavior
 
@@ -145,30 +198,37 @@ PR #389 at `H = 46fc2dc`: the first posting run posts the tester's
 thread on `tests/unit/test_job_proxy_provider_env.py:306` and records
 its root post at `H`. A maintainer answers and resolves it. `rp-merge
 389` replays the run at `H`: `_publish_all` joins the stored comment to
-the same finding, finds its root post at `H`, holds it back and prints
-`repost skipped: tester tests/unit/test_job_proxy_provider_env.py:306 =
-#<id>, thread <comment> already at 46fc2dc`. No thread is opened; the
-gate reads 0 unresolved threads for it.
+the same finding, finds its root post at `H`, reads the thread resolved
+by a maintainer, holds the comment back and prints `repost skipped:
+tester tests/unit/test_job_proxy_provider_env.py:306 = #<id>, thread
+<comment> already at 46fc2dc`. No thread is opened; the gate reads 0
+unresolved threads for it.
 
 ### Edge cases
 
 - The thread is still open → held back too; the count stays 1.
+- The thread was resolved by the PR author (not a maintainer) → posted
+  again and `repost released: … thread resolved by <login>, neither the
+  bot nor a maintainer` is printed.
 - A digest row for the finding at `H` → not a thread, the comment is posted.
 - A root post at an older head only → posted at `H` (D2).
 - The comment joins no finding (off the diff, F4) → posted as today.
 - `head_sha` unknown (per-comment fallback path) → nothing held back.
+- Two reviewers raise the same finding in one run → both posted (NG6).
 
 ### Failure scenarios
 
 - The ledger read fails → posted as today, the failure is named (D4).
+- The resolver's permission, or the forge threads, cannot be read →
+  posted as today, the reason is named (D6).
 
 ## Architecture Impact
 
-- Adds dependency: SP-REVIEW-NO-REPOST-REFUTED -> SP-FINDING-THREAD-IDS (`finding_posts`, `posted_finding_id`; the new helper lives in its `finding_post_record.py`).
+- Adds dependency: SP-REVIEW-NO-REPOST-REFUTED -> SP-FINDING-THREAD-IDS (`finding_posts`, `posted_finding_id`, `_resolver_counts`; the new helpers live in its `finding_post_record.py` and `finding_post_threads.py`).
 - Adds dependency: -> SP-FINDINGS-BRIDGE-DOCFIX (`finding_fingerprint` through `posted_finding_id`).
 - Adds dependency: -> SP-ORCH-DOCSTRING (`_publish_all`, `TeamOutcome`).
 - Adds dependency: -> SP-OPEN-THREADS-BLOCK-THE-MERGE (the test reads `review_threads.unresolved`).
-- Adds dependency: -> SP-UNIVERSAL-FORGE (the test drives `GitHubForge`).
+- Adds dependency: -> SP-UNIVERSAL-FORGE (the test drives `GitHubForge`; `Forge.review_threads`, `Forge.is_maintainer`).
 - Adds dependency: -> SP-RETRY-BACKOFF-DEDUP (owner of `review/reviewer.py`; the test builds `ReviewerOutcome` / `ReviewComment`).
 - No new table, column or enum value: `LEDGER_FORMAT` unchanged.
 - Amends nothing in SP-REVIEW-SETTLED-STAYS-SETTLED (0.1's NG1 narrowing is withdrawn with 0.1 D1-D8).
@@ -181,7 +241,10 @@ flowchart TD
     J -->|no| P[posted as today]
     J -->|yes| R{finding has a root post at H?}
     R -->|no| P
-    R -->|yes, open or resolved| S[held back: JSON, stderr, log; no write]
+    R -->|yes| T{its thread on the forge}
+    T -->|open| S[held back: JSON, stderr, log; no write]
+    T -->|resolved by the bot or a maintainer| S
+    T -->|resolved by anyone else, or unreadable| L[posted, released line named]
 ```
 
 ## Acceptance Criteria
@@ -205,6 +268,22 @@ flowchart TD
 - [x] AC6 (G2, D3): a forced fresh posting run at `H` (`--force`, the
   reviewers called again) holds the comment back the same way —
   `pytest -q tests/integration/test_no_repost_at_same_head.py::test_a_forced_fresh_run_at_the_same_head_does_not_repost_a_resolved_thread`.
+- [x] AC7 (G6, D6): a thread at `H` resolved by the PR author, not a
+  maintainer → the replay at `H` posts the finding again,
+  `repost_skipped` is empty and the `repost released` line names the
+  resolver —
+  `pytest -q tests/integration/test_no_repost_at_same_head.py::test_a_thread_resolved_by_a_non_maintainer_does_not_hold_the_finding_back`.
+- [x] AC8 (G6, D6): the resolver's permission cannot be read → the
+  finding is posted and the reason named —
+  `pytest -q tests/integration/test_no_repost_at_same_head.py::test_an_unreadable_resolver_permission_posts_the_finding_and_names_it`.
+- [x] AC9 (D4): the ledger read of the repost check fails → the comment
+  is posted, `repost_skipped` is empty and `repost check unreadable for
+  tester: OperationalError` is printed —
+  `pytest -q tests/integration/test_no_repost_at_same_head.py::test_an_unreadable_ledger_posts_the_comment_and_names_the_failure`.
+- [x] AC10 (D6): the split holds back on a maintainer's resolution and
+  releases, named, on a non-maintainer's, an unreadable permission or
+  unreadable threads; a comment joining no finding keeps its order —
+  `pytest -q tests/unit/test_finding_posts.py -k "resolved_by_a_maintainer or resolved_by_a_non_maintainer or unreadable_resolver_permission or unreadable_review_threads or mixed_list"`.
 
 ## Open Questions
 
@@ -229,3 +308,11 @@ flowchart TD
   refutation semantics NG2.
 - 0.2 (2026-12-07): same-head, any-resolution rule on the
   `finding_posts` ledger; implemented with this revision.
+- 0.3 (2026-12-07): approved (owner authorized the fix 2026-12-07
+  21:17; approved by the owner's delegate). A resolution holds a repost
+  back only when the bot or a maintainer resolved the thread (D6, the
+  `detect_closed_threads` rule): with 0.2 any resolver, the PR author
+  included, could silence a finding at its head. Fail-safe on an
+  unreadable resolver. D4 gets a test (AC9). Wording narrowed to
+  "across runs at one head"; a same-run duplicate is NG6. The backfill
+  head is a known limitation (L1).
