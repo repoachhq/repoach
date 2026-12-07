@@ -469,10 +469,11 @@ def test_cli_degradation_matrix_anthropic_head_unreachable_proxy(
     assert "no probes recorded" in result.stdout
     assert "Traceback" not in result.stderr
     # Check that all three tiers render with explicit UNMONITORED degradation
-    for tier in ("opus", "sonnet", "haiku"):
-        assert tier in result.stdout
-        assert "UNMONITORED" in result.stdout
-        assert "anthropic/claude-" in result.stdout
+    tier_lines = {line.split()[0]: line for line in result.stdout.splitlines() if " head=" in line}
+    assert sorted(tier_lines) == ["haiku", "opus", "sonnet"]
+    for tier, line in tier_lines.items():
+        assert f"head=anthropic/claude-{tier}-5-5" in line
+        assert "UNMONITORED" in line
 
 
 _REPO = Path(__file__).resolve().parents[2]
