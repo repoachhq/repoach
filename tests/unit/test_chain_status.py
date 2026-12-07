@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,6 +30,18 @@ from repoach.health.model_health import (
 )
 from repoach.health.store import record_probes
 from repoach.llm_proxy.config.settings import Settings
+
+
+@contextmanager
+def _unreachable_proxy_url() -> Iterator[str]:
+    """Yield a loopback URL whose port is bound but never listening.
+
+    Connections are refused, and no other process can take the port while
+    the socket stays open.
+    """
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        yield f"http://127.0.0.1:{reserved.getsockname()[1]}"
 
 
 def _make_handler(
@@ -334,23 +348,24 @@ def test_cli_degradation_matrix_unreachable_proxy_and_empty_db(tmp_path: Path) -
     """
     db = tmp_path / "nonexistent"
     runner = CliRunner()
-    result = runner.invoke(
-        app,
-        [
-            "chain-status",
-            "--proxy-url",
-            "http://127.0.0.1:19999",
-            "--db-path",
-            str(db),
-        ],
-        env={
-            **os.environ,
-            "REPOACH_OPENROUTER_API_KEY": "",
-            "MODEL_OPUS": "nvidia_nim/z-ai/glm-5.2",
-            "MODEL_SONNET": "nvidia_nim/deepseek-ai/deepseek-v4-pro",
-            "MODEL_HAIKU": "nvidia_nim/z-ai/glm-5.2",
-        },
-    )
+    with _unreachable_proxy_url() as proxy_url:
+        result = runner.invoke(
+            app,
+            [
+                "chain-status",
+                "--proxy-url",
+                proxy_url,
+                "--db-path",
+                str(db),
+            ],
+            env={
+                **os.environ,
+                "REPOACH_OPENROUTER_API_KEY": "",
+                "MODEL_OPUS": "nvidia_nim/z-ai/glm-5.2",
+                "MODEL_SONNET": "nvidia_nim/deepseek-ai/deepseek-v4-pro",
+                "MODEL_HAIKU": "nvidia_nim/z-ai/glm-5.2",
+            },
+        )
     assert result.exit_code == 0, f"expected exit 0, got {result.exit_code}; stderr={result.stderr}"
     assert "proxy: unreachable" in result.stdout
     assert "no probes in window" in result.stdout
@@ -445,17 +460,13 @@ def test_cli_degradation_matrix_anthropic_head_unreachable_proxy(
     """
     db = tmp_path / "nonexistent"
     runner = CliRunner()
-    # Bound but never listening: connections are refused, and no other
-    # process can take the port while the socket stays open.
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        port = reserved.getsockname()[1]
+    with _unreachable_proxy_url() as proxy_url:
         result = runner.invoke(
             app,
             [
                 "chain-status",
                 "--proxy-url",
-                f"http://127.0.0.1:{port}",
+                proxy_url,
                 "--db-path",
                 str(db),
             ],
