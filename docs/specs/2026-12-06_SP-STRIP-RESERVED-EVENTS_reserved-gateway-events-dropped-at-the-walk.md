@@ -106,15 +106,17 @@ async def strip_reserved_events(
 ```
 
 `src/repoach/llm_proxy/api/models/reserved.py` (a leaf that imports only the
-stdlib-only `llm_proxy/metering.py`, and that the filter `reserved_filter.py`
-and the agent dispatcher `agent_dispatcher.py` import at top level) holds the
-reserved `error` types.
+stdlib-only `llm_proxy/budget_refusals.py`, and that the filter
+`reserved_filter.py` and the agent dispatcher `agent_dispatcher.py` import at
+top level) holds the reserved `error` types.
 The metering event name is not redefined there: `METERING_EVENT` keeps its single
 home in `src/repoach/llm_proxy/metering.py` (SP-METERING-EVENT-HOME), from which
 `reserved_filter.py`, `agent_dispatcher.py` and `budget_gate.py` import it at top
 level. Since v0.4 the budget refusal names (`BUDGET_REFUSALS` and its three
-`REFUSAL_*` members) live there too, and both `providers/budget.py` and
-`reserved.py` read them from it, so the set has one source:
+`REFUSAL_*` members) live in the stdlib-only leaf
+`src/repoach/llm_proxy/budget_refusals.py`, owned by SP-ANTHROPIC-BUDGET-GUARD
+(its v0.16), and both `providers/budget.py` and `reserved.py` read them from
+it, so the set has one source:
 
 ```python
 GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(BUDGET_REFUSALS)
@@ -142,7 +144,7 @@ BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
 - New test file `tests/unit/test_upstream_reserved_strip.py` owned by this spec.
 - New leaf module `src/repoach/llm_proxy/sse.py` (stdlib only): the one SSE field parser the filter (`reserved_filter.py`) and the agent dispatcher (`agent_dispatcher.py`) import at top level (v0.3).
 - New module `src/repoach/llm_proxy/api/reserved_filter.py` (v0.4): the trust-boundary filter, built on `llm_proxy/sse.py`, separate from the peek policy in `_failover.py`.
-- Shared edits (v0.4): `src/repoach/llm_proxy/metering.py` (owned by SP-METERING-EVENT-HOME) gains the budget refusal names; `src/repoach/providers/budget.py` (owned by SP-ANTHROPIC-BUDGET-GUARD, which already depends on SP-METERING-EVENT-HOME) imports them from there instead of defining them. `budget.py` cannot import `reserved.py`: that would add the edge SP-ANTHROPIC-BUDGET-GUARD → SP-STRIP-RESERVED-EVENTS, a cycle with this spec's own dependency on SP-ANTHROPIC-BUDGET-GUARD.
+- Shared edits (v0.4): the budget refusal names move from `src/repoach/providers/budget.py` to the new leaf `src/repoach/llm_proxy/budget_refusals.py`, both owned by SP-ANTHROPIC-BUDGET-GUARD (its v0.16 amendment); `models/reserved.py` imports the leaf over the existing edge SP-STRIP-RESERVED-EVENTS → SP-ANTHROPIC-BUDGET-GUARD. Two other homes were rejected: `reserved.py` itself, because `budget.py` importing it would add the edge SP-ANTHROPIC-BUDGET-GUARD → SP-STRIP-RESERVED-EVENTS, a cycle with this spec's dependency on SP-ANTHROPIC-BUDGET-GUARD; and `llm_proxy/metering.py`, whose owner SP-METERING-EVENT-HOME pins it to the event name alone (`test_the_event_name_lives_in_the_metering_module` asserts `__all__ == ["METERING_EVENT"]`).
 
 ## Diagram
 
@@ -176,7 +178,7 @@ flowchart TD
 - [ ] AC15: a JSON-escaped reserved marker (`repoach_metering`, `budget_exhausted`) on a line that is not a `data` field (leading-space or leading-tab `data`, comment, `id`, unknown field) is dropped; a JSON value without a marker on such a line passes. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_escaped_marker_on_non_data_line`, `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_json_on_non_data_line_without_marker_passes`
 - [ ] AC16: a candidate whose upstream sends only reserved events within `first_byte_deadline_s` is failed by the deadline (`first_byte_timeout`) and the walk serves the next candidate. Selector: `tests/unit/test_upstream_reserved_strip.py::test_first_byte_deadline_fails_over_when_only_reserved_events_arrive`
 - [ ] AC17: the dispatcher's aggregator decodes an event whose JSON payload spans several `data` lines. Selector: `tests/unit/test_upstream_reserved_strip.py::test_aggregate_sse_stream_decodes_multi_line_data_payload`
-- [ ] AC18: the budget refusal names have one source, `llm_proxy/metering.py`, and `GATEWAY_ERROR_TYPES` is built from it. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_gateway_error_types_matches_budget_refusals`, `tests/unit/test_upstream_reserved_strip.py::test_budget_refusals_have_one_source`
+- [ ] AC18: the budget refusal names have one source, `llm_proxy/budget_refusals.py`, and `GATEWAY_ERROR_TYPES` is built from it. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_gateway_error_types_matches_budget_refusals`, `tests/unit/test_upstream_reserved_strip.py::test_budget_refusals_have_one_source`
 
 ## Open Questions
 
@@ -288,11 +290,12 @@ flowchart TD
   on its raw text only, as in v0.3. A legitimate upstream carries JSON only
   in `data` values, so no legitimate event is affected (NG3).
 - **One source for the budget refusal names.** `BUDGET_REFUSALS` and its
-  three `REFUSAL_*` members move from `providers/budget.py` to
-  `llm_proxy/metering.py`, a stdlib-only leaf below api, routing and
-  providers; `budget.py` imports them, and `reserved.py` builds
+  three `REFUSAL_*` members move from `providers/budget.py` to the new
+  `llm_proxy/budget_refusals.py`, a stdlib-only leaf below api, routing and
+  providers, owned by SP-ANTHROPIC-BUDGET-GUARD; `budget.py` imports them
+  (and still exports them), and `reserved.py` builds
   `GATEWAY_ERROR_TYPES = frozenset(BUDGET_REFUSALS)`. A new refusal type is
   filtered as soon as it is added. See "Architecture Impact" for why the
-  leaf is `metering.py` and not `reserved.py`.
+  leaf is neither `reserved.py` nor `metering.py`.
 - **Log format.** The v0.2 debug line carries `reserved=...` between
   `candidate` and `error`, as the code has logged since v0.2.
