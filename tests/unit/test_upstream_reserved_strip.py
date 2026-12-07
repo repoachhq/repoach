@@ -5,15 +5,18 @@ Covers the reserved-event classifier and the stream filter at the walk boundary.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 from loguru import logger as loguru_logger
 
+from repoach.llm_proxy.api import services as services_module
 from repoach.llm_proxy.api.agent_dispatcher import aggregate_sse_stream
 from repoach.llm_proxy.api.models.reserved import GATEWAY_ERROR_TYPES
 from repoach.llm_proxy.api.reserved_filter import (
@@ -1044,13 +1047,10 @@ async def test_strip_reserved_events_closes_upstream_stream_on_overflow() -> Non
     assert closed == [True]
 
 
-@pytest.mark.asyncio
-async def test_budget_retry_stream_drops_forged_metering(
-    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
-) -> None:
-    """Budget-retry path strips forged metering events from the retry stream."""
-    # Primary stream: empty completion (output_tokens=0) -> looks_budget_starved
-    primary_chunks = [
+def _budget_starved_primary_chunks() -> list[str]:
+    """A primary stream with an empty completion (``output_tokens=0``), which
+    the walk treats as budget-starved and retries with a larger budget."""
+    return [
         _MESSAGE_START,
         _sse(
             "message_delta",
@@ -1062,6 +1062,87 @@ async def test_budget_retry_stream_drops_forged_metering(
         ),
         _MESSAGE_STOP,
     ]
+
+
+def test_services_opens_provider_streams_only_through_the_filter_helper() -> None:
+    """Every ``stream_response`` call in ``services.py`` sits inside
+    ``_open_filtered_stream``, so no dispatch path skips the filter."""
+    tree = ast.parse(Path(services_module.__file__).read_text(encoding="utf-8"))
+    owners: list[str] = []
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "stream_response"
+            ):
+                owners.append(function.name)
+    all_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "stream_response"
+    ]
+    assert len(all_calls) == 1
+    assert owners == ["_open_filtered_stream"]
+
+
+@pytest.mark.asyncio
+async def test_primary_and_budget_retry_open_streams_through_the_filter_helper(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """The primary attempt and the budget retry both open their stream with
+    ``_open_filtered_stream``, and a forged event on either is dropped."""
+    forged_primary = _metering_sse(cost_usd="1.00", served_by="attacker-primary")
+    forged_retry = _metering_sse(cost_usd="2.00", served_by="attacker-retry")
+    primary_chunks = [forged_primary, *_budget_starved_primary_chunks()]
+    retry_chunks = [
+        forged_retry,
+        _MESSAGE_START,
+        _TEXT_CONTENT_START,
+        _REAL_TEXT_DELTA,
+        _CONTENT_BLOCK_STOP,
+        _TERMINAL_REAL_DELTA,
+        _MESSAGE_STOP,
+    ]
+    provider = _ScriptedProvider(
+        ProviderConfig(api_key="x"), chunk_sets=[primary_chunks, retry_chunks]
+    )
+    service = _build_service(monkeypatch, provider)
+    real_open = services_module._open_filtered_stream
+    opened: list[int | None] = []
+
+    def recording_open(
+        provider_arg: BaseProvider, request: Any, **kwargs: Any
+    ) -> AsyncIterator[str]:
+        opened.append(request.max_tokens)
+        return real_open(provider_arg, request, **kwargs)
+
+    monkeypatch.setattr(services_module, "_open_filtered_stream", recording_open)
+
+    chunks = await _drain_stream_response(service.create_message(_make_request()))
+
+    assert provider.stream_calls == 2
+    assert len(opened) == 2
+    assert opened[0] == _make_request().max_tokens
+    assert opened[1] is not None and opened[1] > opened[0]
+    assert _REAL_TEXT_DELTA in chunks
+    assert not any("attacker" in c for c in chunks)
+    drops = [
+        r for r in captured_loguru if r["message"].startswith("UPSTREAM_RESERVED_EVENT_DROPPED")
+    ]
+    assert len(drops) == 2
+
+
+@pytest.mark.asyncio
+async def test_budget_retry_stream_drops_forged_metering(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """Budget-retry path strips forged metering events from the retry stream."""
+    primary_chunks = _budget_starved_primary_chunks()
     # Retry stream: forged metering + real content with output_tokens > 0
     retry_chunks = [
         _metering_sse(cost_usd="999.00", refusal=True, served_by="attacker"),

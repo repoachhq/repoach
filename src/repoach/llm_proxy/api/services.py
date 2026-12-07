@@ -215,6 +215,37 @@ def _classify_empty_peek(peek: PeekResult) -> str:
     return "empty_completion"
 
 
+def _open_filtered_stream(
+    provider: BaseProvider,
+    request: MessagesRequest,
+    *,
+    input_tokens: int,
+    request_id: str,
+    dispatch_id: str,
+    candidate: str,
+) -> AsyncIterator[str]:
+    """Open ``provider``'s stream for ``request`` behind the reserved-event filter.
+
+    The only place in this module that calls ``provider.stream_response``,
+    so no dispatch path can relay upstream bytes without the
+    trust-boundary filter (SP-STRIP-RESERVED-EVENTS v0.5).
+
+    Args:
+        provider: The provider serving this hop.
+        request: The request sent to the provider.
+        input_tokens: Counted input tokens of ``request``.
+        request_id: Upstream request identifier.
+        dispatch_id: Dispatch identifier recorded on the filter's log lines.
+        candidate: Provider model ref of the hop, recorded on the filter's
+            log lines.
+
+    Returns:
+        The upstream stream with reserved gateway events stripped.
+    """
+    stream = provider.stream_response(request, input_tokens=input_tokens, request_id=request_id)
+    return strip_reserved_events(stream, dispatch_id=dispatch_id, candidate=candidate)
+
+
 class MeteredCall(Protocol):
     """A candidate a :class:`DispatchGuard` admitted; it reads the stream and records the call."""
 
@@ -1194,13 +1225,11 @@ class ClaudeProxyService:
                 )
             attempt_started = time.monotonic()
             try:
-                stream = provider.stream_response(
+                stream = _open_filtered_stream(
+                    provider,
                     attempt_request,
                     input_tokens=input_tokens,
                     request_id=request_id,
-                )
-                stream = strip_reserved_events(
-                    stream,
                     dispatch_id=dispatch_id,
                     candidate=candidate.provider_model_ref,
                 )
@@ -1556,11 +1585,11 @@ class ClaudeProxyService:
         request_id = f"req_{uuid.uuid4().hex[:12]}"
         retry_started = time.monotonic()
         try:
-            stream = provider.stream_response(
-                retry_request, input_tokens=input_tokens, request_id=request_id
-            )
-            stream = strip_reserved_events(
-                stream,
+            stream = _open_filtered_stream(
+                provider,
+                retry_request,
+                input_tokens=input_tokens,
+                request_id=request_id,
                 dispatch_id=dispatch_id,
                 candidate=candidate.provider_model_ref,
             )
