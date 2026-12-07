@@ -2,7 +2,7 @@
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
 version: "0.2"
-status: draft
+status: approved
 author: agent
 created: 2026-12-06
 updated: 2026-12-07
@@ -62,7 +62,7 @@ handle untrusted PR diffs.
 - No key rotation or proxy-side key handling change.
 - The `claude_code/*` chain tails stay as restored by #330.
 - No isolation of the running proxy's environment from other processes of
-  the runner uid (see Residual Risk); tracked in issue FOLLOWUP_ISSUE.
+  the runner uid (see Residual Risk); tracked in issue #405.
 
 ## Residual Risk
 - The proxy child keeps the seven keys in its environment for as long as it
@@ -70,7 +70,7 @@ handle untrusted PR diffs.
   as the same uid, so they can read `/proc/<pid>/environ`, with the pid
   taken from `llm_proxy.pid`, and recover the keys. This spec removes the
   keys from the environment those steps inherit; it does not stop a
-  deliberate same-uid read. Follow-up: issue FOLLOWUP_ISSUE.
+  deliberate same-uid read. Follow-up: issue #405.
 
 ## Assumptions
 - A1: The seven provider secrets are admin-set API tokens without single
