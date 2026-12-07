@@ -2,7 +2,7 @@
 id: SP-FORGE-MARKER-TRUST
 title: Forge marker trust mapping and explicit login injection
 version: 0.2
-status: draft
+status: approved
 author: coder
 created: 2026-12-06
 updated: 2026-12-07
