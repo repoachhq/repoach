@@ -25,7 +25,6 @@ from ..metering import METERING_EVENT
 from ..sse import SSE_EVENT_SEPARATOR, decode_json_object, decode_sse_data, parse_sse_fields
 from .models.reserved import GATEWAY_ERROR_TYPES
 
-
 _SEPARATOR_LOOKBACK_CHARS = 3
 """How far before the old end of the buffer the separator scan resumes.
 
@@ -62,6 +61,13 @@ _MAX_REASSEMBLY_BUFFER_CHARS = 1_048_576
 A stream that never emits a separator would otherwise grow the reassembly buffer
 without bound. When the cap is reached the candidate is failed instead of
 buffered further.
+
+The cap bounds the remainder left once a chunk's complete events are cut, so
+a complete event of any size passes. It is checked once per chunk, right
+after that chunk's scan: the scan walks the chunk with an offset and the
+remainder is kept with one slice, so a chunk costs time linear in its length
+plus the remainder, however many events it packs (SP-STRIP-RESERVED-EVENTS
+v0.4).
 """
 
 
@@ -272,15 +278,17 @@ async def strip_reserved_events(
         async for chunk in stream:
             scan_from = max(0, len(buffer) - _SEPARATOR_LOOKBACK_CHARS)
             buffer += chunk
+            event_start = 0
             while True:
                 match = SSE_EVENT_SEPARATOR.search(buffer, scan_from)
                 if match is None or _separator_may_continue(buffer, match.end()):
                     break
-                evt = buffer[: match.end()]
-                buffer = buffer[match.end() :]
-                scan_from = 0
+                evt = buffer[event_start : match.end()]
+                event_start = scan_from = match.end()
                 if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate):
                     yield evt
+            if event_start:
+                buffer = buffer[event_start:]
             if len(buffer) > _MAX_REASSEMBLY_BUFFER_CHARS:
                 logger.warning(
                     "UPSTREAM_SSE_BUFFER_OVERFLOW dispatch_id={} candidate={} buffered_chars={}",

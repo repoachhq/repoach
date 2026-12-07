@@ -6,6 +6,7 @@ Covers the reserved-event classifier and the stream filter at the walk boundary.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -858,6 +859,47 @@ async def test_strip_reserved_events_buffer_overflow() -> None:
     ]
     assert len(out) == 1
     assert out[0] == large_evt
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_many_tiny_events_in_one_chunk_scans_linearly() -> None:
+    """One chunk packing many small complete events, far above the cap in
+    total, is filtered in linear time, every event kept byte-identical.
+
+    Cutting each event off the front of the buffer copied the rest of the
+    buffer once per event: here 120 000 copies of 3 MB on average, about
+    360 GB of copying on the proxy event loop (over ten seconds of CPU). One
+    cut per chunk takes under a second; the bound leaves room for a slow CI
+    runner.
+    """
+    event = ":" + "x" * 47 + "\n\n"
+    count = 120_000
+    tail = "data: " + "x" * 47
+    chunk = event * count + tail
+    assert len(chunk) > 5 * 1_048_576
+
+    started = time.process_time()
+    out = [c async for c in strip_reserved_events(_aiter([chunk]), dispatch_id="d1", candidate="c")]
+    elapsed = time.process_time() - started
+
+    assert out == [event] * count + [tail]
+    assert elapsed < 4.0, f"filtering one packed chunk took {elapsed:.2f}s of CPU"
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_single_oversized_chunk_overflows() -> None:
+    """One chunk whose unterminated remainder exceeds the cap yields the
+    complete events it carries, then fails the candidate."""
+    real = _sse("message_start", {"type": "message_start"})
+    forged = _metering_sse(cost_usd="999.00")
+    chunk = real + forged + "data: " + "x" * 1_048_576
+    out: list[str] = []
+
+    with pytest.raises(SseReassemblyOverflowError):
+        async for c in strip_reserved_events(_aiter([chunk]), dispatch_id="d1", candidate="c"):
+            out.append(c)
+
+    assert out == [real]
 
 
 @pytest.mark.asyncio
