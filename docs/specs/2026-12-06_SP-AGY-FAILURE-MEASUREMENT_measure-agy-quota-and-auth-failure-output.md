@@ -27,14 +27,14 @@ constraints:
 
 ## Changelog
 
-- v0.4.1 (2026-12-07, PR #388 review): every test this spec's change added is listed in an AC. AC9 covers a `stdout` of event lines only, AC11 the `--version` `stderr`, AC13 the five unmeasured kinds of G3. No behavior change.
+- v0.4.1 (2026-12-07, PR #388 review): every test this spec's change added is listed in an AC. AC9 covers a `stdout` of event lines only, AC11 the `--version` `stderr`, AC13 the five unmeasured kinds of G3. Intent and G2 say on which paths the line is emitted. No behavior change.
 - v0.4 (2026-12-07, PR #388 review, owner decision): G6 becomes one invariant over every string that leaves a failed turn, with a threat model, a closed pattern table and its stop rule; the bare `4/0` OAuth code enters the table, other shapes are a non-goal (#403). `status` is redacted and capped (G2). Behavior covers a non-zero exit with a `SUCCESS` result. `clip_agy_text` replaces `redact_agy_error`. AC11 to AC13.
 - v0.3.1 (2026-12-07, PR #388 review): no stream event reaches an exit or missing-result error message: their stdout fallback is the non-event lines (G6, AC9). A non-string non-empty `error` is recorded as redacted, capped JSON instead of None (G2, AC10). `agy_exit_error` takes an `AgyTurnOutput`, whose payload is derived from its stdout.
 - v0.3 (2026-12-07, PR #388 review): Q1 settled: the text `agy` printed on a failed turn is redacted before it is capped, logged, attached or put in an error message (G6, AC7; NG4, A3 rewritten). `stdout_tail` also drops cut event lines and blank lines and keeps at most 20 lines (G2, A2, AC8). Status `approved`.
 
 ## Intent
 
-Instrument every failed `agy` turn so the CLI's actual failure output (exit code, result `status`, full `error` text, `stderr`/`stdout` tails) is recorded once as a structured log line and attached to the raised `ProviderError`. This satisfies the measurement half of issue #359: a real-account run by the owner with an exhausted quota and an unauthenticated headless turn will automatically capture what `agy` prints, enabling a follow-up spec to map them to named, provider-scoped errors (SP-PROVIDER-ANTIGRAVITY-CLI NG5).
+Instrument an `agy` turn that ends in a non-zero exit, a missing result event or a non-`SUCCESS` status (G3) so the CLI's actual failure output (exit code, result `status`, full `error` text, `stderr`/`stdout` tails) is recorded once as a structured log line and attached to the raised `ProviderError`. This satisfies the measurement half of issue #359: a real-account run by the owner with an exhausted quota and an unauthenticated headless turn will automatically capture what `agy` prints, enabling a follow-up spec to map them to named, provider-scoped errors (SP-PROVIDER-ANTIGRAVITY-CLI NG5).
 
 ## Context
 
@@ -43,7 +43,7 @@ SP-PROVIDER-ANTIGRAVITY-CLI D2 maps quota and auth failures to a plain `Provider
 ## Goals
 
 - G1: New leaf module `measure.py` owning `AgyFailureMeasurement`, `measure_agy_failure`, `redact_agy_text`, `clip_agy_text`, `non_event_text` and constants; imports only stdlib, `loguru` and the unowned `repoach.core.redaction`.
-- G2: One structured log line per failed turn at `WARNING` level under tag `ANTIGRAVITY_FAILURE_MEASURE`, JSON payload with `returncode`, `status` (redacted, first 200 chars; a non-string value as JSON with its strings redacted; a missing one as null), `error` (up to 8000 chars from the start; a non-string non-empty value such as `{"code":429}` as JSON with its strings redacted; a missing or empty one as null), `stderr_tail` (4000 chars), `stdout_tail` (only when no result event parsed; blank lines and lines opening with `{` are dropped, last 20 lines, 4000 chars), `stdout_lines`.
+- G2: One structured log line per non-zero exit, missing result event or non-`SUCCESS` status (the paths of G3) at `WARNING` level under tag `ANTIGRAVITY_FAILURE_MEASURE`, JSON payload with `returncode`, `status` (redacted, first 200 chars; a non-string value as JSON with its strings redacted; a missing one as null), `error` (up to 8000 chars from the start; a non-string non-empty value such as `{"code":429}` as JSON with its strings redacted; a missing or empty one as null), `stderr_tail` (4000 chars), `stdout_tail` (only when no result event parsed; blank lines and lines opening with `{` are dropped, last 20 lines, 4000 chars), `stdout_lines`.
 - G3: Measurement attached as `raw_error` of the raised `ProviderError` on the three terminal failure paths: non-zero exit, missing result event, non-`SUCCESS` status. The error classes are unchanged (D2 mapping untouched); message and SSE text differ only by G6 redaction. No other failure (timeout, spawn, tool step, line limit, version) gets a measurement.
 - G4: Successful turns emit no measurement.
 - G5: Caps bound log size; no prompt/response text logged (when a result event exists, `stdout` contributes only line count).

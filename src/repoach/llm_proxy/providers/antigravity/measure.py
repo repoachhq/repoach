@@ -2,11 +2,13 @@
 
 D2 of SP-PROVIDER-ANTIGRAVITY-CLI maps quota/auth failures to a plain
 ProviderError until their text is measured (#359). This module captures,
-on every failed turn, the failure output — exit code, result status, error
-text (redacted, capped at 8000 chars), stderr/stdout tails — as one log line
+on a non-zero exit, a missing result event or a non-``SUCCESS`` status (G3),
+the failure output — exit code, result status, error text (redacted, capped
+at 8000 chars), stderr/stdout tails — as one log line
 (ANTIGRAVITY_FAILURE_MEASURE) and as the raw_error of the raised
 ProviderError, so a real-account run records what agy actually prints and a
-follow-up spec can map it to named errors (NG5).
+follow-up spec can map it to named errors (NG5). A timeout, spawn, tool-step,
+line-limit or version failure is not measured.
 
 Invariant (G6): no string derived from ``agy`` output or from the result
 payload reaches a log line, ``raw_error``, an exception message or the SSE
@@ -28,7 +30,11 @@ from loguru import logger
 from repoach.core.redaction import redact_error
 
 AGY_MEASURE_LOG_TAG = "ANTIGRAVITY_FAILURE_MEASURE"
-"""Log tag of the one structured line every failed agy turn emits."""
+"""Log tag of the one structured line an agy turn emits on the failures of G3.
+
+Those are a non-zero exit, a missing result event and a non-``SUCCESS``
+status.
+"""
 
 AGY_MEASURE_ERROR_MAX_CHARS = 8000
 """Maximum characters of the result error text kept in the measurement."""
@@ -158,6 +164,13 @@ def non_event_text(stdout: str) -> str:
     killed ``agy``: either may carry model output or a prompt echo, so both
     are dropped (G5/A2), as are blank lines. At most
     :data:`AGY_MEASURE_STDOUT_TAIL_LINES` remaining lines are kept.
+
+    Args:
+        stdout: Everything the turn printed on stdout.
+
+    Returns:
+        The kept lines joined by newlines, not redacted; empty when no line
+        is kept.
     """
     kept = [
         line for line in stdout.splitlines() if line.strip() and not line.lstrip().startswith("{")
