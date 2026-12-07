@@ -28,7 +28,7 @@ constraints:
 
 ## Changelog
 
-- v0.4.5 (2026-12-06): `depends_on` gains `SP-AGY-FAILURE-MEASUREMENT`; `client.py` imports `measure.py` for structured failure output measurement (issue #359 instrumentation). The measurement logs one structured line per failed turn and attaches it to the raised `ProviderError`; D2 mapping unchanged. NG5 now points at `SP-AGY-FAILURE-MEASUREMENT` as the measurement spec.
+- v0.4.5 (2026-12-06): `depends_on` gains `SP-AGY-FAILURE-MEASUREMENT`; `client.py` imports `measure.py` for structured failure output measurement (issue #359 instrumentation), and `probe.py` imports it too (`clip_agy_text`). The measurement logs one structured line per failed turn and attaches it to the raised `ProviderError`. Error text changes: `agy` text quoted in error messages is redacted, and stream events are dropped from the stdout fallback. D2 mapping (error classes) unchanged. NG5 now points at `SP-AGY-FAILURE-MEASUREMENT` as the measurement spec.
 - v0.4.4 (2026-12-04): split ``client.py`` into sibling modules (``framing.py`` for prompt flattening and per-turn nonce delimiters G12/D11, and ``probe.py`` for version parsing and problem checks). Pure refactor; no behaviour change. Updated ``owns.code`` (#360).
 - v0.4.3 (2026-12-04): the group-kill runner bounds its post-kill pipe drain (`KILL_DRAIN_TIMEOUT_S`, PR #361 review round 4); no AC tick changed.
 - v0.4.2 (2026-12-04): new `probe.py` exports the synchronous preflight helpers `run_agy_version_probe(cli, *, timeout_s)` and `run_in_own_session(argv, *, env, cwd, timeout_s)` for `SP-DIRECT-ANTIGRAVITY-ROUTE` (they moved from `providers/select.py`, PR #361 review round 3). The transport (`client.py`, async `_probe_version`) is unchanged; no AC tick changed.
