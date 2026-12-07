@@ -138,6 +138,7 @@ handle untrusted PR diffs.
 - [ ] AC10: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_fails_and_removes_keys_when_start_fails` — in both jobs, the run block against a helper exiting 3 exits 3, leaves no keys file and writes no `proxy_ready=true`.
 - [ ] AC11: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_succeeds_and_removes_keys_when_start_succeeds` — in both jobs, a helper exiting 0 gives exit 0 and no keys file; the file was 0600 and `start` kept the step's umask; `review` writes `proxy_ready=true`, `auto_fix` has no such output.
 - [ ] AC12: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_removes_keys_when_the_shell_is_terminated` — in both jobs, a step shell terminated during `start` leaves no keys file.
+- [ ] AC13: `tests/unit/test_job_proxy_provider_env.py::test_start_without_provider_env_inherits_caller_keys` — without the variable, a key set in the caller's environment reaches the child.
 
 ## Open Questions
 - None.
@@ -146,7 +147,8 @@ handle untrusted PR diffs.
 
 - v0.3 (2026-12-07): AC10-AC12 run the sidecar block and check its
   behavior on a failed, successful and terminated start. `umask 077` is
-  scoped to the keys write (PR #389 review).
+  scoped to the keys write. AC13 covers inheritance without the variable
+  (PR #389 review).
 - v0.2 (2026-12-07): G2 is enforced on every exit path by an `EXIT` trap,
   and `chains.env` is sourced before the keys file is written (PR #389
   review). The residual `/proc/<pid>/environ` exposure is stated as a risk

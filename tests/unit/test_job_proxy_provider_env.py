@@ -141,6 +141,17 @@ def test_start_without_provider_env_ignores_the_file(tmp_path: Path, start: Star
     )
 
 
+def test_start_without_provider_env_inherits_caller_keys(tmp_path: Path, start: Start) -> None:
+    """AC13 (G3): without JOB_PROXY_PROVIDER_ENV the child inherits the caller's keys."""
+    env = _env(tmp_path, "inherit")
+    env[SENTINEL_KEY] = SENTINEL_VALUE
+
+    result = start(env)
+    assert result.returncode == 0, result.stderr
+
+    assert _read_env_dump(env).get(SENTINEL_KEY) == SENTINEL_VALUE
+
+
 def test_start_provider_env_skips_blank_and_comment_lines(tmp_path: Path, start: Start) -> None:
     """AC9: comments and blank lines are skipped, values are exported as-is."""
     value = "head=tail with  spaces=="
