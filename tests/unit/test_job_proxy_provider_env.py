@@ -1,5 +1,5 @@
-"""SP-CI-PROVIDER-KEYS-PROXY-ONLY AC3-AC5: JOB_PROXY_PROVIDER_ENV scopes the
-provider keys to the spawned proxy child.
+"""SP-CI-PROVIDER-KEYS-PROXY-ONLY AC3-AC5, AC9: JOB_PROXY_PROVIDER_ENV scopes
+the provider keys to the spawned proxy child.
 
 The fake proxy package dumps the REPOACH_* entries of its own environment to
 a file, so the test can assert exactly which process received the keys from
@@ -9,63 +9,60 @@ the dedicated env file.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
+
+import pytest
 
 from tests.job_proxy_fakes import HELPER, ROOT, helper_env
 
 SENTINEL_KEY = "REPOACH_ANTHROPIC_API_KEY"
 SENTINEL_VALUE = "sentinel-key-from-provider-env"
+_PROVIDER_KEYS = (
+    "REPOACH_NVIDIA_NIM_API_KEY",
+    "REPOACH_OPENROUTER_API_KEY",
+    "REPOACH_DEEPSEEK_API_KEY",
+    "REPOACH_KIMI_API_KEY",
+    "REPOACH_GROQ_API_KEY",
+    "REPOACH_CEREBRAS_API_KEY",
+    "REPOACH_ANTHROPIC_API_KEY",
+)
+_DUMP_PROXY_MAIN = r"""
+import http.server
+import json
+import os
+
+dump = os.environ.get("JOB_PROXY_TEST_ENV_DUMP")
+if dump:
+    with open(dump, "w", encoding="utf-8") as fh:
+        for name, value in sorted(os.environ.items()):
+            if name.startswith("REPOACH_"):
+                fh.write(name + "=" + value + "\n")
+
+port = int(os.environ["REPOACH_PROXY_PORT"])
+host = os.environ.get("REPOACH_PROXY_HOST", "127.0.0.1")
 
 
-def _write_dump_proxy_main(path: Path) -> None:
-    # The f.write line in the generated source must contain literal
-    # backslash-n so that when the fake proxy runs, it writes actual newlines.
-    # Use a raw string for that line WITHOUT trailing newline in the raw string.
-    line_fh_write = r"                fh.write(name + '=' + value + '\n')"
-    content = (
-        ""
-        "import http.server\n"
-        "import json\n"
-        "import os\n"
-        "\n"
-        "dump = os.environ.get('JOB_PROXY_TEST_ENV_DUMP')\n"
-        "if dump:\n"
-        "    with open(dump, 'w', encoding='utf-8') as fh:\n"
-        "        for name, value in sorted(os.environ.items()):\n"
-        "            if name.startswith('REPOACH_') or name == 'JOB_PROXY_TEST_ENV_DUMP':\n"
-        + line_fh_write
-        + "\n"
-        "\n"
-        "port = int(os.environ['REPOACH_PROXY_PORT'])\n"
-        "host = os.environ.get('REPOACH_PROXY_HOST', '127.0.0.1')\n"
-        "\n"
-        "class Handler(http.server.BaseHTTPRequestHandler):\n"
-        "    def do_GET(self):\n"
-        "        self.send_response(200)\n"
-        "        self.send_header('Content-Type', 'application/json')\n"
-        "        self.end_headers()\n"
-        "        self.wfile.write(json.dumps({'status': 'healthy'}).encode())\n"
-        "\n"
-        "    def log_message(self, *args):\n"
-        "        return\n"
-        "\n"
-        "http.server.HTTPServer((host, port), Handler).serve_forever()\n"
-    )
-    path.write_text(content, encoding="utf-8")
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"status": "healthy"}).encode())
+
+    def log_message(self, *args):
+        return
 
 
-def _write_dump_proxy(tmp_path: Path) -> Path:
-    pkg = tmp_path / "shadow_src" / "repoach" / "llm_proxy"
-    pkg.mkdir(parents=True)
-    (pkg.parent / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "__init__.py").write_text("", encoding="utf-8")
-    _write_dump_proxy_main(pkg / "__main__.py")
-    return pkg.parent.parent
+http.server.HTTPServer((host, port), Handler).serve_forever()
+"""
+
+Start = Callable[[dict[str, str]], subprocess.CompletedProcess[str]]
 
 
-def _start(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_helper(command: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(HELPER), "start"],
+        ["bash", str(HELPER), command],
         env=env,
         cwd=ROOT,
         capture_output=True,
@@ -75,97 +72,100 @@ def _start(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _read_env_dump(dump_path: Path) -> dict[str, str]:
-    env = {}
-    if dump_path.exists():
-        for line in dump_path.read_text(encoding="utf-8").splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                env[k] = v.rstrip("\n")
+@pytest.fixture
+def start() -> Iterator[Start]:
+    """Run ``job_proxy.sh start`` and always ``stop`` what it started."""
+    started: list[dict[str, str]] = []
+
+    def _start(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        started.append(env)
+        return _run_helper("start", env)
+
+    yield _start
+    for env in started:
+        _run_helper("stop", env)
+
+
+def _env(tmp_path: Path, name: str) -> dict[str, str]:
+    """Helper env running the dump proxy, with no provider key inherited."""
+    pkg = tmp_path / "shadow_src" / "repoach" / "llm_proxy"
+    pkg.mkdir(parents=True)
+    (pkg.parent / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__main__.py").write_text(_DUMP_PROXY_MAIN, encoding="utf-8")
+    env = helper_env(tmp_path, name, "token", pythonpath=str(pkg.parent.parent))
+    env["JOB_PROXY_TEST_ENV_DUMP"] = str(tmp_path / "child_env.txt")
+    env.pop("JOB_PROXY_PROVIDER_ENV", None)
+    for key in _PROVIDER_KEYS:
+        env.pop(key, None)
     return env
 
 
-def test_start_injects_provider_env_into_the_proxy_child(tmp_path: Path) -> None:
-    """With JOB_PROXY_PROVIDER_ENV set, the proxy child gets the keys from the file."""
+def _read_env_dump(env: dict[str, str]) -> dict[str, str]:
+    lines = Path(env["JOB_PROXY_TEST_ENV_DUMP"]).read_text(encoding="utf-8").splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+def _keys_file(tmp_path: Path, content: str) -> str:
     keys = tmp_path / "provider.env"
-    keys.write_text(f"{SENTINEL_KEY}={SENTINEL_VALUE}\n", encoding="utf-8")
-    dump = tmp_path / "child_env.txt"
+    keys.write_text(content, encoding="utf-8")
+    return str(keys)
 
-    env = helper_env(tmp_path, "with_keys", "token", pythonpath=str(_write_dump_proxy(tmp_path)))
-    env["JOB_PROXY_PROVIDER_ENV"] = str(keys)
-    env["JOB_PROXY_TEST_ENV_DUMP"] = str(dump)
-    # Ensure no provider keys in the parent env
-    for name in (
-        "REPOACH_NVIDIA_NIM_API_KEY",
-        "REPOACH_OPENROUTER_API_KEY",
-        "REPOACH_DEEPSEEK_API_KEY",
-        "REPOACH_KIMI_API_KEY",
-        "REPOACH_GROQ_API_KEY",
-        "REPOACH_CEREBRAS_API_KEY",
-        "REPOACH_ANTHROPIC_API_KEY",
-    ):
-        env.pop(name, None)
 
-    result = _start(env)
+def test_start_injects_provider_env_into_the_proxy_child(tmp_path: Path, start: Start) -> None:
+    """With JOB_PROXY_PROVIDER_ENV set, the proxy child gets the keys from the file."""
+    env = _env(tmp_path, "with_keys")
+    env["JOB_PROXY_PROVIDER_ENV"] = _keys_file(tmp_path, f"{SENTINEL_KEY}={SENTINEL_VALUE}\n")
+
+    result = start(env)
     assert result.returncode == 0, result.stderr
 
-    child_env = _read_env_dump(dump)
+    child_env = _read_env_dump(env)
     assert child_env.get(SENTINEL_KEY) == SENTINEL_VALUE, (
         f"Expected {SENTINEL_KEY}={SENTINEL_VALUE!r} in child env, got {child_env.get(SENTINEL_KEY)!r}"
     )
 
-    # Cleanup
-    stop_env = dict(env)
-    stop_env["JOB_PROXY_DIR"] = str(tmp_path / "with_keys")
-    subprocess.run(
-        ["bash", str(HELPER), "stop"], env=stop_env, cwd=ROOT, check=False, capture_output=True
-    )
 
-
-def test_start_without_provider_env_ignores_the_file(tmp_path: Path) -> None:
+def test_start_without_provider_env_ignores_the_file(tmp_path: Path, start: Start) -> None:
     """Without JOB_PROXY_PROVIDER_ENV, the proxy child does not read the file."""
-    keys = tmp_path / "provider.env"
-    keys.write_text(f"{SENTINEL_KEY}={SENTINEL_VALUE}\n", encoding="utf-8")
-    dump = tmp_path / "child_env.txt"
+    _keys_file(tmp_path, f"{SENTINEL_KEY}={SENTINEL_VALUE}\n")
+    env = _env(tmp_path, "without_keys")
 
-    env = helper_env(tmp_path, "without_keys", "token", pythonpath=str(_write_dump_proxy(tmp_path)))
-    # No JOB_PROXY_PROVIDER_ENV set
-    env["JOB_PROXY_TEST_ENV_DUMP"] = str(dump)
-    for name in (
-        "REPOACH_NVIDIA_NIM_API_KEY",
-        "REPOACH_OPENROUTER_API_KEY",
-        "REPOACH_DEEPSEEK_API_KEY",
-        "REPOACH_KIMI_API_KEY",
-        "REPOACH_GROQ_API_KEY",
-        "REPOACH_CEREBRAS_API_KEY",
-        "REPOACH_ANTHROPIC_API_KEY",
-    ):
-        env.pop(name, None)
-
-    result = _start(env)
+    result = start(env)
     assert result.returncode == 0, result.stderr
 
-    child_env = _read_env_dump(dump)
+    child_env = _read_env_dump(env)
+    assert "REPOACH_PROXY_PORT" in child_env
     assert SENTINEL_KEY not in child_env, (
         f"Expected {SENTINEL_KEY!r} NOT in child env (file should be ignored), but found {child_env.get(SENTINEL_KEY)!r}"
     )
 
-    stop_env = dict(env)
-    stop_env["JOB_PROXY_DIR"] = str(tmp_path / "without_keys")
-    subprocess.run(
-        ["bash", str(HELPER), "stop"], env=stop_env, cwd=ROOT, check=False, capture_output=True
+
+def test_start_provider_env_skips_blank_and_comment_lines(tmp_path: Path, start: Start) -> None:
+    """AC9: comments and blank lines are skipped, values are exported as-is."""
+    value = "head=tail with  spaces=="
+    env = _env(tmp_path, "parser")
+    env["JOB_PROXY_PROVIDER_ENV"] = _keys_file(
+        tmp_path, f"# REPOACH_GROQ_API_KEY=commented-out\n\n{SENTINEL_KEY}={value}"
     )
 
+    result = start(env)
+    assert result.returncode == 0, result.stderr
 
-def test_start_with_unreadable_provider_env_fails_closed(tmp_path: Path) -> None:
+    child_env = _read_env_dump(env)
+    assert child_env.get(SENTINEL_KEY) == value
+    assert "REPOACH_GROQ_API_KEY" not in child_env
+
+
+def test_start_with_unreadable_provider_env_fails_closed(tmp_path: Path, start: Start) -> None:
     """JOB_PROXY_PROVIDER_ENV set but file missing/unreadable → exit 1, nothing spawned."""
-    env = helper_env(tmp_path, "fail_closed", "token", pythonpath=str(_write_dump_proxy(tmp_path)))
+    env = _env(tmp_path, "fail_closed")
     env["JOB_PROXY_PROVIDER_ENV"] = str(tmp_path / "missing.env")
 
-    result = _start(env)
+    result = start(env)
     assert result.returncode == 1
     assert "JOB_PROXY_PROVIDER_ENV" in result.stderr
-    assert "not readable" in result.stderr or "is set but not readable" in result.stderr
+    assert "is set but not readable" in result.stderr
 
-    # No pid file should have been created
     assert not (tmp_path / "fail_closed" / "llm_proxy.pid").exists()
+    assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
