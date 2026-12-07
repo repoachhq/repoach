@@ -698,6 +698,26 @@ def test_gateway_error_types_matches_budget_refusals() -> None:
     assert frozenset(BUDGET_REFUSALS) == GATEWAY_ERROR_TYPES
 
 
+def test_budget_refusals_have_one_source() -> None:
+    """The guard and the reserved vocabulary read one tuple from one leaf,
+    so a refusal type added to the guard is filtered without a second edit."""
+    import repoach.llm_proxy.api.models.reserved as reserved
+    import repoach.llm_proxy.budget_refusals as leaf
+    import repoach.providers.budget as budget
+
+    assert budget.BUDGET_REFUSALS is leaf.BUDGET_REFUSALS
+    assert reserved.BUDGET_REFUSALS is leaf.BUDGET_REFUSALS
+    assert budget.REFUSAL_BUDGET_EXHAUSTED is leaf.REFUSAL_BUDGET_EXHAUSTED
+    assert budget.REFUSAL_UNPRICED_MODEL is leaf.REFUSAL_UNPRICED_MODEL
+    assert budget.REFUSAL_LEDGER_UNWRITABLE is leaf.REFUSAL_LEDGER_UNWRITABLE
+    assert frozenset(leaf.BUDGET_REFUSALS) == reserved.GATEWAY_ERROR_TYPES
+    assert leaf.BUDGET_REFUSALS == (
+        "budget_exhausted",
+        "unpriced_model",
+        "budget_ledger_unwritable",
+    )
+
+
 # ---------------------------------------------------------------------------
 # New tests for review threads (SP-STRIP-RESERVED-EVENTS hardening)
 # ---------------------------------------------------------------------------

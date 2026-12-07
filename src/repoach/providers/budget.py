@@ -75,6 +75,12 @@ from ..core.anthropic_keys import (
 from ..core.config import configured_env_value
 from ..core.logging import get_logger
 from ..core.sqlite_schema_init import ensure_schema_created
+from ..llm_proxy.budget_refusals import (
+    BUDGET_REFUSALS,
+    REFUSAL_BUDGET_EXHAUSTED,
+    REFUSAL_LEDGER_UNWRITABLE,
+    REFUSAL_UNPRICED_MODEL,
+)
 from ..project.config import (
     BUDGET_ENV_NAMES,
     BUDGET_ENV_ONLY_VAR,
@@ -126,17 +132,6 @@ BUDGET_DB_PATH_VAR = "REPOACH_BUDGET_DB_PATH"
 """Pins the ``anthropic_spend`` database; both routes naming one file share one total (A2)."""
 
 WORKSPACE_HEADER = "anthropic-workspace-id"
-
-REFUSAL_BUDGET_EXHAUSTED = "budget_exhausted"
-REFUSAL_UNPRICED_MODEL = "unpriced_model"
-REFUSAL_LEDGER_UNWRITABLE = "budget_ledger_unwritable"
-
-BUDGET_REFUSALS: tuple[str, ...] = (
-    REFUSAL_BUDGET_EXHAUSTED,
-    REFUSAL_UNPRICED_MODEL,
-    REFUSAL_LEDGER_UNWRITABLE,
-)
-"""Every reason a metered call is refused before dispatch."""
 
 UPPER_BOUND_NOTE = "upper bound, call incomplete"
 """The end of the ``price_source`` of a row recorded at its upper bound (D11, :func:`record_upper_bound`)."""

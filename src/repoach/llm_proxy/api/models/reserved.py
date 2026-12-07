@@ -14,12 +14,15 @@ routing packages (SP-METERING-EVENT-HOME). This module holds the reserved
 This module is a dependency-free leaf on purpose: both the reserved-event
 filter (:mod:`repoach.llm_proxy.api.reserved_filter`) and the agent dispatcher
 (:mod:`repoach.llm_proxy.api.agent_dispatcher`) import it at top level
-without a cycle.
+without a cycle. Its only import is the stdlib-only
+:mod:`repoach.llm_proxy.budget_refusals`, the one home of the budget guard's
+refusal names, so the reserved set cannot drift from the names the guard
+emits (SP-STRIP-RESERVED-EVENTS v0.4).
 """
 
-GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(
-    {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}
-)
+from ...budget_refusals import BUDGET_REFUSALS
+
+GATEWAY_ERROR_TYPES: frozenset[str] = frozenset(BUDGET_REFUSALS)
 """Reserved ``error`` types the gateway itself emits on a stream (a metered hop
 refused under ``on_exhausted = refuse``). An upstream carrying them is forged:
 the walk drops the event instead of relaying it (SP-STRIP-RESERVED-EVENTS)."""
