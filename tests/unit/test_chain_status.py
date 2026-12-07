@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -444,24 +445,29 @@ def test_cli_degradation_matrix_anthropic_head_unreachable_proxy(
     """
     db = tmp_path / "nonexistent"
     runner = CliRunner()
-    result = runner.invoke(
-        app,
-        [
-            "chain-status",
-            "--proxy-url",
-            "http://127.0.0.1:19999",
-            "--db-path",
-            str(db),
-        ],
-        env={
-            **os.environ,
-            "REPOACH_OPENROUTER_API_KEY": "",
-            "REPOACH_ANTHROPIC_API_KEY": "",
-            "MODEL_OPUS": "anthropic/claude-opus-5-5,claude_code/opus",
-            "MODEL_SONNET": "anthropic/claude-sonnet-5-5,claude_code/sonnet",
-            "MODEL_HAIKU": "anthropic/claude-haiku-5-5,claude_code/haiku",
-        },
-    )
+    # Bound but never listening: connections are refused, and no other
+    # process can take the port while the socket stays open.
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+        result = runner.invoke(
+            app,
+            [
+                "chain-status",
+                "--proxy-url",
+                f"http://127.0.0.1:{port}",
+                "--db-path",
+                str(db),
+            ],
+            env={
+                **os.environ,
+                "REPOACH_OPENROUTER_API_KEY": "",
+                "REPOACH_ANTHROPIC_API_KEY": "",
+                "MODEL_OPUS": "anthropic/claude-opus-5-5,claude_code/opus",
+                "MODEL_SONNET": "anthropic/claude-sonnet-5-5,claude_code/sonnet",
+                "MODEL_HAIKU": "anthropic/claude-haiku-5-5,claude_code/haiku",
+            },
+        )
     assert result.exit_code == 0, f"expected exit 0, got {result.exit_code}; stderr={result.stderr}"
     assert "proxy: unreachable" in result.stdout
     # Each tier shows the anthropic head as UNMONITORED (non-NIM)
