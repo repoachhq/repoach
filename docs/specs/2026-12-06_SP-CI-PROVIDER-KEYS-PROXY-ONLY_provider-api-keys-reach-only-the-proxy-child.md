@@ -1,11 +1,11 @@
 ---
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
-version: "0.1"
+version: "0.2"
 status: draft
 author: agent
 created: 2026-12-06
-updated: 2026-12-06
+updated: 2026-12-07
 
 owns:
   code: [tests/unit/test_job_proxy_provider_env.py]
@@ -46,7 +46,9 @@ handle untrusted PR diffs.
   step's `run:` block.
 - G2: The sidecar step writes the seven keys to a `umask 077` file under
   `$RUNNER_TEMP`, passes its path to `job_proxy.sh start` via
-  `JOB_PROXY_PROVIDER_ENV`, and removes the file whatever the start result.
+  `JOB_PROXY_PROVIDER_ENV`, and removes the file whatever the start result:
+  an `EXIT` trap set right before the write covers every exit path, and
+  `chains.env` is sourced before the file exists.
 - G3: `job_proxy.sh start` with `JOB_PROXY_PROVIDER_ENV` set loads the
   file's KEY=VALUE entries into the spawned proxy's environment only —
   parsed line by line, never sourced, so the file is data, not code —
@@ -59,6 +61,16 @@ handle untrusted PR diffs.
 - No change to which secrets exist or to the `bots` Environment binding.
 - No key rotation or proxy-side key handling change.
 - The `claude_code/*` chain tails stay as restored by #330.
+- No isolation of the running proxy's environment from other processes of
+  the runner uid (see Residual Risk); tracked in issue FOLLOWUP_ISSUE.
+
+## Residual Risk
+- The proxy child keeps the seven keys in its environment for as long as it
+  runs, until the job's last `Stop LLM proxy sidecar` step. Later steps run
+  as the same uid, so they can read `/proc/<pid>/environ`, with the pid
+  taken from `llm_proxy.pid`, and recover the keys. This spec removes the
+  keys from the environment those steps inherit; it does not stop a
+  deliberate same-uid read. Follow-up: issue FOLLOWUP_ISSUE.
 
 ## Assumptions
 - A1: The seven provider secrets are admin-set API tokens without single
@@ -80,7 +92,8 @@ handle untrusted PR diffs.
 `Start LLM proxy sidecar`:
 - `env:` keeps only non-provider settings (`REPOACH_ANTHROPIC_AUTH_TOKEN`,
   `REPOACH_BREAKER_PROBE_SEED_DB`, `HTTP_READ_TIMEOUT`).
-- `run:` writes `$RUNNER_TEMP/job_proxy_provider.env` (umask 077) with the
+- `run:` sources `chains.env`, sets `trap 'rm -f "$keys"' EXIT`, then
+  writes `$RUNNER_TEMP/job_proxy_provider.env` (umask 077) with the
   seven `printf '%s=%s\n' '<KEY>' '${{ secrets.<SECRET> }}'` lines, then runs
   `JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start`,
   captures the exit code, `rm -f "$keys"`, and fails the step on non-zero.
@@ -100,7 +113,9 @@ handle untrusted PR diffs.
   before spawning anything.
 ### Failure scenarios
 - `start` fails (foreign proxy, timeout): the step still removes the keys
-  file and fails; no key material remains in `$RUNNER_TEMP`.
+  file and fails; the keys file does not remain in `$RUNNER_TEMP`.
+- Any other exit of the step shell after the write: the `EXIT` trap removes
+  the keys file. Sourcing `chains.env` fails: the file was never written.
 
 ## Architecture Impact
 - Modifies files owned by SP-JOB-PROXY-IS-PRIVATE-TO-ITS-JOB
@@ -116,6 +131,16 @@ handle untrusted PR diffs.
 - [ ] AC5: `tests/unit/test_job_proxy_provider_env.py::test_start_with_unreadable_provider_env_fails_closed` — set-but-unreadable file → exit 1, nothing spawned.
 - [ ] AC6: `tests/unit/test_routing_refs.py::test_chains_env_entries_resolve_to_registered_providers` — every entry of the three committed `MODEL_*` chains resolves against `PROVIDER_DESCRIPTORS`.
 - [ ] AC7: `tests/unit/test_chain_status.py::test_cli_degradation_matrix_anthropic_head_unreachable_proxy` — anthropic heads + blanked `REPOACH_ANTHROPIC_API_KEY` + unreachable proxy still exit 0 with explicit degradation lines.
+- [ ] AC8: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_steps_remove_the_keys_file_on_every_exit` — in both jobs `chains.env` is sourced before the keys file is written, and the only `trap` of the block removes the file on `EXIT` and is set before the write.
+- [ ] AC9: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_skips_blank_and_comment_lines` — comment and blank lines are skipped; a value holding `=` and spaces reaches the child unchanged.
 
 ## Open Questions
 - None.
+
+## Changelog
+
+- v0.2 (2026-12-07): G2 is enforced on every exit path by an `EXIT` trap,
+  and `chains.env` is sourced before the keys file is written (PR #389
+  review). The residual `/proc/<pid>/environ` exposure is stated as a risk
+  and a Non-Goal. AC8 and AC9 are added.
+- v0.1 (2026-12-06): initial version.
