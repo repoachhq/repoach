@@ -13,8 +13,13 @@
 #   repoach doctor      in an empty git repository, provider ollama
 #   repoach init --ci gitlab --print   pins repoach==VERSION
 # PIPX, when set, names the pipx command (default: pipx).
+#
+# The scratch tree is created under umask 077: pipx >= 1.19 refuses to
+# save its metadata when any directory on PIPX_HOME's path is writable by
+# group or others, and an inherited umask 002 makes PIPX_HOME/venvs 0775.
 
 set -euo pipefail
+umask 077
 
 python_bin=""
 expect=""
