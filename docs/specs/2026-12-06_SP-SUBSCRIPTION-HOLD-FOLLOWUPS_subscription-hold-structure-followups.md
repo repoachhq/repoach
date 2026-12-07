@@ -1,11 +1,11 @@
 ---
 id: SP-SUBSCRIPTION-HOLD-FOLLOWUPS
 title: "Subscription-hold follow-ups from #347: presentation beside the breaker, a typed held-chain error, narration out of the walk, TTL paired to its error"
-version: 0.1
-status: draft
+version: 0.2
+status: approved
 author: agent
 created: 2026-12-06
-updated: 2026-12-06
+updated: 2026-12-07
 
 owns:
   code: []
@@ -18,6 +18,10 @@ constraints: {}
 ---
 
 # Subscription-hold follow-ups from #347
+
+## Amendment (0.2, 2026-12-06): approved
+
+Approved by the owner on 2026-12-06. The implementation ships in #387.
 
 ## Intent
 
@@ -155,9 +159,9 @@ flowchart LR
 
 ## Acceptance Criteria
 
-- [ ] AC1: `pytest -q tests/unit/test_health_breaker.py::test_hold_statuses_groups_by_provider_and_names_the_longest tests/unit/test_claude_code_usage_limit.py::test_review_error_line_and_status_line_name_the_time` → green; `grep -rn "hold_statuses\|status_line" src/repoach/llm_proxy/providers/` → 0 hits.
+- [ ] AC1: `pytest -q tests/unit/test_health_breaker.py::test_hold_statuses_groups_by_provider_and_names_the_longest tests/unit/test_health_breaker.py::test_hold_statuses_is_empty_without_a_subscription_hold tests/unit/test_claude_code_usage_limit.py::test_review_error_line_and_status_line_name_the_time` → green; `grep -rn "hold_statuses\|status_line" src/repoach/llm_proxy/providers/` → 0 hits.
 - [ ] AC2: `pytest -q tests/unit/test_capability_gateway_dispatcher.py::test_dispatcher_maps_subscription_detail_to_agent_error tests/unit/test_capability_gateway_dispatcher.py::test_dispatcher_maps_in_band_subscription_error_to_agent_error tests/unit/test_capability_gateway_dispatcher.py::test_dispatcher_reraises_non_matching_http_exception` → green (one test each: `ChainHeldError` branch, SSE `failure.type` branch, non-matching `HTTPException` re-raised).
-- [ ] AC3: `pytest -q tests/unit/test_claude_code_usage_limit.py::test_a_chain_whose_held_tail_was_filtered_names_the_hold` → green (exercises the extracted `_exhaustion_cause` helper).
+- [ ] AC3: `pytest -q tests/unit/test_claude_code_usage_limit.py::test_a_chain_whose_held_tail_was_filtered_names_the_hold tests/unit/test_health_breaker.py::test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail tests/unit/test_health_breaker.py::test_exhaustion_cause_returns_none_when_the_lost_tail_is_not_held tests/unit/test_health_breaker.py::test_exhaustion_cause_returns_none_when_the_lost_tail_is_held_for_another_reason tests/unit/test_health_breaker.py::test_exhaustion_cause_names_the_held_tail_the_chain_lost` → green (exercises the extracted `_exhaustion_cause` helper).
 - [ ] AC4: `pytest -q tests/unit/test_health_breaker.py::test_trip_breaker_derives_the_hold_from_the_subscription_error tests/unit/test_health_breaker.py::test_trip_breaker_fails_a_subscription_reason_without_its_error tests/unit/test_health_breaker.py::test_trip_breaker_disabled_ignores_subscription_reason_without_error` → green.
 - [ ] AC5: `repoach arch check --base origin/develop` → `edge-honesty: ok`.
 
