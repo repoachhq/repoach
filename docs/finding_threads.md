@@ -59,6 +59,24 @@ wrote.
   the next run finds it directly. A thread someone else opened at that
   line is answered as before but never linked.
 - **Thread closures** (below).
+- **No repost across runs at one head** (SP-REVIEW-NO-REPOST-REFUTED):
+  before a posting run (fresh or replayed) posts a thread-opening
+  comment at head H, it joins the comment to its finding the same way
+  and holds it back when that finding already has a root post at H
+  whose thread is open, or was resolved by the bot or a maintainer (the
+  rule closures are counted by, below). Each one is printed `repost
+  skipped: <role> <file>:<line> = #<id>, thread <comment> already at
+  <sha7>` and listed under `repost_skipped` in the JSON. A thread
+  resolved by anyone else, or whose resolver's permission or threads
+  cannot be read, holds nothing back: the comment is posted and
+  `repost released: <role> <file>:<line> = #<id>, thread <comment>:
+  <reason>` is printed. A finding posted again this way has several
+  root posts at H: it is held back when any one of them holds, and
+  released only when every one does, with one `repost released` line
+  per thread. If the ledger cannot be read, the comment is
+  posted and `repost check unreadable for <role>: <ExceptionName>` is
+  printed. A root post at another head holds nothing back, and two
+  reviewers raising the same finding in one run both post.
 
 The auto-challenge pass answers comments posted in the same run, from
 the ids that run received, and reads nothing here.

@@ -8,7 +8,10 @@ at the finding's exact file and line, and no other finding claiming it
 when a recorded thread is found resolved on the forge by the bot or a
 maintainer, and by whom. It changes no finding status: a resolved thread
 is not a settled finding. Only ``/resolve``, a fix at head or the refuter
-settle one.
+settle one. :class:`RepostThreadCheck` applies the same resolver rule
+before a post: a recorded thread at the head holds a repost back only
+while it is open or after the bot or a maintainer resolved it
+(SP-REVIEW-NO-REPOST-REFUTED 0.3).
 """
 
 from __future__ import annotations
@@ -270,6 +273,84 @@ def _resolver_counts(forge: Forge, login: str, cache: dict[str, bool]) -> bool:
     if login not in cache:
         cache[login] = forge.is_maintainer(login)
     return cache[login]
+
+
+class RepostThreadCheck:
+    """Whether a recorded root post's thread still holds a repost back (SP-REVIEW-NO-REPOST-REFUTED 0.3 D6).
+
+    An open thread holds the repost back. A resolved one holds it back
+    only when the resolver counts as :func:`detect_closed_threads` counts
+    it: the bot or a maintainer (:func:`_resolver_counts`). Anything else
+    releases the comment with a named reason, so it is posted as before:
+    resolved by someone else, a resolver the forge did not report, a
+    permission that could not be read, a thread the forge no longer
+    lists, or threads that could not be read at all. The forge threads
+    are read once, on the first question; the permissions once per login.
+    """
+
+    def __init__(self, forge: Forge, *, pr_number: int) -> None:
+        """Bind the check to one pull request; nothing is read yet.
+
+        Args:
+            forge: The forge the pull request lives on.
+            pr_number: The pull / merge request.
+        """
+        self._forge = forge
+        self._pr_number = pr_number
+        self._threads: list[ReviewThread] | None = None
+        self._error: str | None = None
+        self._maintainers: dict[str, bool] = {}
+
+    def _read(self) -> list[ReviewThread] | None:
+        """The pull request's threads, read once; ``None`` when unreadable."""
+        if self._threads is None and self._error is None:
+            try:
+                self._threads = self._forge.review_threads(self._pr_number)
+            except ForgeError as exc:
+                self._error = redact_error(exc.message)[:200]
+                _log.warning(
+                    "review_team.repost_threads_unreadable",
+                    pr_number=self._pr_number,
+                    error=self._error,
+                    consequence="the comments with a thread at this head are posted again",
+                )
+        return self._threads
+
+    def release_reason(self, post: FindingPost) -> str | None:
+        """Why ``post``'s thread holds nothing back, else ``None`` (it holds the repost back).
+
+        Args:
+            post: A recorded root post at the head being posted.
+
+        Returns:
+            ``None`` for an open thread or one resolved by the bot or a
+            maintainer; otherwise the reason the comment is posted again.
+        """
+        threads = self._read()
+        if threads is None:
+            return f"review threads unreadable: {self._error}"
+        thread = _match(post, threads)
+        if thread is None:
+            return "thread not listed by the forge"
+        if not thread.resolved:
+            return None
+        login = thread.resolved_by
+        if not login:
+            return "thread resolved by an unreported login"
+        try:
+            counted = _resolver_counts(self._forge, login, self._maintainers)
+        except ForgeError as exc:
+            _log.warning(
+                "review_team.repost_resolver_unreadable",
+                pr_number=self._pr_number,
+                login=login,
+                error=redact_error(exc.message)[:200],
+                consequence="the comment is posted again",
+            )
+            return f"permission of resolver {login} unreadable"
+        if counted:
+            return None
+        return f"thread resolved by {login}, neither the bot nor a maintainer"
 
 
 def detect_closed_threads(

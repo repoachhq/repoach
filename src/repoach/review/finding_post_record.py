@@ -5,6 +5,10 @@ the forge answered; this module finds the finding each comment states
 (:func:`posted_finding_id`, by fingerprint at the posted head), pairs a
 batched review's created comments with their drafts (:func:`pair_posted`)
 and writes the ``finding_posts`` rows (:func:`record_posted_comments`).
+Before a post, :func:`split_already_threaded` holds back every comment
+whose finding already opened a thread at the same head that is still
+open or was resolved by the bot or a maintainer
+(SP-REVIEW-NO-REPOST-REFUTED 0.3).
 It is apart from :mod:`repoach.review.finding_posts` because it reads
 the findings bridge, which imports :mod:`repoach.review.thread_context`,
 itself a reader of ``finding_posts``.
@@ -12,7 +16,8 @@ itself a reader of ``finding_posts``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,6 +27,7 @@ from ..forge.protocol import Comment, InlineCommentDraft
 from .finding_posts import (
     FindingPost,
     FindingPostIntegrityError,
+    fetch_finding_posts,
     forge_kind,
     record_finding_post,
     thread_id_of,
@@ -99,6 +105,192 @@ def pair_posted(
         unclaimed.remove(chosen)
         pairs.append((comment, chosen))
     return pairs
+
+
+@dataclass(frozen=True)
+class RepostSkip:
+    """A thread-opening comment not posted: its finding already has a thread at this head.
+
+    SP-REVIEW-NO-REPOST-REFUTED 0.3 G3: the thread is open, or was
+    resolved by the bot or a maintainer (D6).
+
+    Attributes:
+        role: The reviewer whose comment was held back.
+        file: The comment's file.
+        line: The comment's line.
+        finding_id: The ``pr_findings`` row the comment states.
+        comment_id: The root comment of the thread already on the forge.
+        thread_id: Its forge thread handle, when recorded.
+        head_sha: The head both the thread and the comment are at.
+    """
+
+    role: str
+    file: str
+    line: int
+    finding_id: int
+    comment_id: str
+    thread_id: str | None
+    head_sha: str
+
+    def as_json(self) -> dict[str, object]:
+        """The ``repost_skipped`` entry of the ``review pr`` JSON."""
+        return {
+            "role": self.role,
+            "file": self.file,
+            "line": self.line,
+            "finding_id": self.finding_id,
+            "comment_id": self.comment_id,
+            "thread_id": self.thread_id,
+            "head_sha": self.head_sha,
+        }
+
+    def line_text(self) -> str:
+        """``repost skipped: <role> <file>:<line> = #<id>, thread <comment> already at <sha7>``."""
+        return (
+            f"repost skipped: {self.role} {self.file}:{self.line} = #{self.finding_id}, "
+            f"thread {self.comment_id} already at {self.head_sha[:7]}"
+        )
+
+
+@dataclass(frozen=True)
+class RepostRelease:
+    """A comment posted again although its finding has a root post at this head.
+
+    SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: the recorded thread holds no
+    repost back because it was resolved by someone who is neither the
+    bot nor a maintainer, or because who resolved it could not be read.
+
+    Attributes:
+        role: The reviewer whose comment is posted.
+        file: The comment's file.
+        line: The comment's line.
+        finding_id: The ``pr_findings`` row the comment states.
+        comment_id: The root comment of the recorded thread.
+        reason: Why that thread holds nothing back.
+    """
+
+    role: str
+    file: str
+    line: int
+    finding_id: int
+    comment_id: str
+    reason: str
+
+    def line_text(self) -> str:
+        """``repost released: <role> <file>:<line> = #<id>, thread <comment>: <reason>``."""
+        return (
+            f"repost released: {self.role} {self.file}:{self.line} = #{self.finding_id}, "
+            f"thread {self.comment_id}: {self.reason}"
+        )
+
+
+@dataclass(frozen=True)
+class RepostSplit:
+    """What :func:`split_already_threaded` decided for one reviewer's comments.
+
+    Attributes:
+        to_post: The comments to post, in order.
+        skipped: One entry per comment held back.
+        released: One entry per recorded root thread at the head that
+            released a comment posted again; a comment released by
+            several roots has one entry per root.
+    """
+
+    to_post: list[ReviewComment]
+    skipped: list[RepostSkip]
+    released: list[RepostRelease]
+
+
+def split_already_threaded(
+    db_path: Path,
+    *,
+    forge_name: str,
+    pr_number: int,
+    role: BotRole,
+    head_sha: str,
+    comments: Sequence[ReviewComment],
+    release_reason: Callable[[FindingPost], str | None],
+) -> RepostSplit:
+    """Hold back every comment whose finding already has a holding thread at ``head_sha``.
+
+    SP-REVIEW-NO-REPOST-REFUTED D1-D3, D6, D7. A comment is joined to its
+    finding exactly as :func:`record_posted_comments` joins it after the
+    post (:func:`posted_finding_id`). When that finding has a recorded
+    root post (``finding_posts``, :attr:`~repoach.review.finding_posts.FindingPost.is_root`)
+    whose ``head_sha`` is ``head_sha`` and whose ``forge`` is the kind of
+    ``forge_name``, ``release_reason`` is asked about each such post:
+    ``None`` means its thread holds the comment back (open, or resolved
+    by the bot or a maintainer). A finding released once has two or more
+    roots at one head, so the comment is held back when any of them
+    holds, and posted again only when every one releases it, each named
+    with its reason. A post at another head or on another forge does not
+    hold a comment back.
+
+    Args:
+        db_path: The ledger database.
+        forge_name: :attr:`~repoach.forge.protocol.Forge.name` of the
+            current run.
+        pr_number: The pull / merge request.
+        role: The reviewer that raised the comments.
+        head_sha: The head the comments would be posted at.
+        comments: The reviewer's thread-opening comments, in order.
+        release_reason: Why a recorded root post holds nothing back, or
+            ``None`` when it does.
+
+    Returns:
+        The comments to post, the ones held back and the ones released.
+
+    Raises:
+        sqlalchemy.exc.SQLAlchemyError: The findings or posts could not be read.
+    """
+    rows = [
+        finding
+        for finding in fetch_findings(db_path, pr_number)
+        if finding.head_sha == head_sha and finding.id is not None
+    ]
+    forge = forge_kind(forge_name)
+    roots: dict[int, list[FindingPost]] = {}
+    for post in fetch_finding_posts(db_path, pr_number):
+        if post.forge == forge and post.head_sha == head_sha and post.is_root:
+            roots.setdefault(post.finding_id, []).append(post)
+    split = RepostSplit(to_post=[], skipped=[], released=[])
+    for comment in comments:
+        finding_id = posted_finding_id(
+            rows, comment, role=role, pr_number=pr_number, head_sha=head_sha
+        )
+        threaded = roots.get(finding_id, []) if finding_id is not None else []
+        if finding_id is None or not threaded:
+            split.to_post.append(comment)
+            continue
+        judged = [(root, release_reason(root)) for root in threaded]
+        holding = next((root for root, reason in judged if reason is None), None)
+        if holding is None:
+            split.to_post.append(comment)
+            split.released.extend(
+                RepostRelease(
+                    role=role.value,
+                    file=comment.file,
+                    line=comment.line,
+                    finding_id=finding_id,
+                    comment_id=root.comment_id,
+                    reason=reason,
+                )
+                for root, reason in judged
+                if reason is not None
+            )
+            continue
+        split.skipped.append(
+            RepostSkip(
+                role=role.value,
+                file=comment.file,
+                line=comment.line,
+                finding_id=finding_id,
+                comment_id=holding.comment_id,
+                thread_id=holding.thread_id,
+                head_sha=head_sha,
+            )
+        )
+    return split
 
 
 def record_posted_comments(
