@@ -119,6 +119,8 @@ def test_start_injects_provider_env_into_the_proxy_child(tmp_path: Path, start: 
 
     result = start(env)
     assert result.returncode == 0, result.stderr
+    assert SENTINEL_VALUE not in result.stdout
+    assert SENTINEL_VALUE not in result.stderr
 
     child_env = _read_env_dump(env)
     assert child_env.get(SENTINEL_KEY) == SENTINEL_VALUE, (
