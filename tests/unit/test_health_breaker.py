@@ -917,6 +917,7 @@ def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
     entries = [
         ("claude_code/opus", "subscription_exhausted", 100.0),
         ("claude_code/sonnet", "subscription_exhausted", 3600.0),
+        ("claude_code/haiku", "subscription_exhausted", 200.0),
         ("groq/x", "timeout", 50.0),
     ]
 
@@ -935,6 +936,18 @@ def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
     # Verify the actual values
     assert holds[0]["until"] == "2026-01-01T13:00:00+00:00"
     assert holds[0]["line"] == "claude_code: subscription_exhausted until 13:00 UTC"
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [[], [("groq/x", "timeout", 50.0)]],
+    ids=["no_entry", "other_reason"],
+)
+def test_hold_statuses_is_empty_without_a_subscription_hold(
+    entries: list[tuple[str, str, float]],
+) -> None:
+    """Only a subscription_exhausted entry is listed as a hold."""
+    assert hold_statuses(entries, now=datetime(2026, 1, 1, 12, 0, tzinfo=UTC)) == []
 
 
 def test_status_line_formats_wall_clock() -> None:
@@ -978,6 +991,26 @@ def test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail(
 
     assert service._exhaustion_cause([], request) is None
     assert service._exhaustion_cause(chain, request) is None
+
+
+def test_exhaustion_cause_returns_none_when_the_lost_tail_is_not_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chain that lost its tail has no sentence unless the tail is held."""
+    service, request, chain, _tail = _tailed_chain(monkeypatch)
+
+    assert not get_breaker().snapshot(time.monotonic())
+    assert service._exhaustion_cause(chain[:-1], request) is None
+
+
+def test_exhaustion_cause_returns_none_when_the_lost_tail_is_held_for_another_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tail held for a reason other than a subscription limit has no sentence."""
+    service, request, chain, tail = _tailed_chain(monkeypatch)
+    get_breaker().hold(tail, now=time.monotonic(), ttl_s=3600.0, reason="timeout")
+
+    assert service._exhaustion_cause(chain[:-1], request) is None
 
 
 def test_exhaustion_cause_names_the_held_tail_the_chain_lost(
