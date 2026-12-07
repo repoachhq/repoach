@@ -84,6 +84,7 @@ if sys.argv[1:] == ["--version"]:
     append(record)
     time.sleep(config["version_sleep_s"])
     sys.stdout.write(config["version"] + "\\n")
+    sys.stderr.write(config["version_stderr"])
     if config["disable_after_version"]:
         os.chmod(__file__, 0o644)
     sys.exit(config["version_exit"])
@@ -170,6 +171,7 @@ class FakeAgy:
         *,
         version: str = "1.5.10",
         version_exit: int = 0,
+        version_stderr: str = "",
         lines: list[Any] | None = None,
         stderr: str = "",
         exit_code: int = 0,
@@ -195,6 +197,7 @@ class FakeAgy:
             "stderr": stderr,
             "version": version,
             "version_exit": version_exit,
+            "version_stderr": version_stderr,
             "version_sleep_s": version_sleep_s,
             "close_stdin": close_stdin,
             "lines": lines if lines is not None else [_result_event()],
@@ -2136,8 +2139,14 @@ async def test_agy_failure_canary_never_reaches_any_sink(
     assert [secret for secret in _AGY_SECRETS if secret in surfaces] == []
     assert _AGY_REPLY_MARKER not in surfaces
     assert sum(m.startswith("ANTIGRAVITY_FAILURE_MEASURE:") for m in messages) == 1
+    assert "***" in str(exc)
+    if with_stderr:
+        assert "***" in record["stderr_tail"]
+    else:
+        assert record["stderr_tail"] == ""
     if result is None:
         assert record["status"] is None
+        assert record["error"] is None
         assert "***" in record["stdout_tail"]
     else:
         assert isinstance(record["status"], str)
@@ -2145,6 +2154,12 @@ async def test_agy_failure_canary_never_reaches_any_sink(
         assert record["stdout_tail"] == ""
         if result["result"]["status"] == "SUCCESS":
             assert record["status"] == "SUCCESS"
+        else:
+            assert "***" in record["status"]
+        if result["result"]["error"]:
+            assert "***" in record["error"]
+        else:
+            assert record["error"] is None
 
 
 def test_agy_measurement_as_dict_redacts_every_field() -> None:
@@ -2157,7 +2172,12 @@ def test_agy_measurement_as_dict_redacts_every_field() -> None:
         stdout_tail=_AGY_SECRET_TEXT,
         stdout_lines=1,
     )
-    surfaces = "\n".join(_strings(record.as_dict()))
+    data = record.as_dict()
+    text_fields = ("status", "error", "stderr_tail", "stdout_tail")
+    assert set(data) == {"returncode", "stdout_lines", *text_fields}
+    for name in text_fields:
+        assert "***" in data[name]
+    surfaces = "\n".join(_strings(data))
     assert [secret for secret in _AGY_SECRETS if secret in surfaces] == []
 
 
@@ -2169,10 +2189,14 @@ async def test_agy_tool_name_and_version_text_are_redacted(fake_agy: FakeAgy) ->
     assert "tool step '***'" in str(exc)
     assert secret not in "\n".join([str(exc), *emitted])
 
-    for version_exit in (0, 1):
-        fake_agy.configure(version=secret, version_exit=version_exit)
+    for configured in (
+        {"version": secret},
+        {"version_exit": 1, "version_stderr": secret},
+    ):
+        fake_agy.configure(**configured)
         emitted, exc = await _collect_until_error(_provider(fake_agy), make_request())
         assert type(exc) is AgyVersionError
+        assert "***" in str(exc)
         assert secret not in "\n".join([str(exc), *emitted])
     assert agy_version_problem(secret) == "agy --version printed no X.Y.Z: '***'"
 
@@ -2260,6 +2284,7 @@ def test_measure_agy_failure_redacts_before_capping() -> None:
     """A secret straddling the cap is masked whole, not cut into a readable remainder."""
     stderr = "ya29." + "t" * 40 + " " + "x" * (AGY_MEASURE_STDERR_TAIL_CHARS - 20)
     m = measure_agy_failure(returncode=1, stdout="", stderr=stderr, result_payload=None, req_tag="")
+    assert "***" in m.stderr_tail
     assert "ttt" not in m.stderr_tail
 
 
