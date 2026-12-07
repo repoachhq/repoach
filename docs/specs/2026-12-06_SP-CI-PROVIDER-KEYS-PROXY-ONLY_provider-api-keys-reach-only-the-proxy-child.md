@@ -1,7 +1,7 @@
 ---
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
-version: "0.7"
+version: "0.8"
 status: approved
 author: agent
 created: 2026-12-06
@@ -55,9 +55,9 @@ handle untrusted PR diffs.
 - G3: `job_proxy.sh start` with `JOB_PROXY_PROVIDER_ENV` set loads the
   file's KEY=VALUE entries into the spawned proxy's environment only —
   parsed line by line, never sourced, so the file is data, not code —
-  and fails closed when the file is set but unreadable or holds a
-  malformed line, without ever printing a line's content. Unset, behavior
-  is unchanged (inherit).
+  and fails closed when the variable is set but the path is not a regular
+  readable file, or the file holds a malformed line, without ever printing
+  a line's content. Unset, behavior is unchanged (inherit).
 - G4: The embedded heredoc stays byte-identical to `scripts/job_proxy.sh`.
 
 ## Non-Goals
@@ -92,8 +92,8 @@ handle untrusted PR diffs.
 - `JOB_PROXY_PROVIDER_ENV` (env, optional): path to a KEY=VALUE file whose
   entries `start` loads into the spawned proxy child's environment only
   (parsed line by line, never sourced).
-- `start` exits 1 without spawning when the variable is set but the file is
-  not readable.
+- `start` exits 1 without spawning when the variable is set but the path is
+  not a regular readable file.
 - `start` exits 1 without running the proxy when a line that is neither
   blank nor a comment has no `=`, or its KEY (the text before the first
   `=`) does not match `^[A-Za-z_][A-Za-z0-9_]*$`. The error names the line
@@ -123,8 +123,11 @@ handle untrusted PR diffs.
 - A secret that is unset/empty lands as `KEY=` in the file: the proxy sees a
   blank key, i.e. the missing-key path (AuthenticationError at provider
   build, chain failover) — same as today's empty step env.
-- `JOB_PROXY_PROVIDER_ENV` set but file missing/unreadable: `start` exits 1
-  before spawning anything.
+- `JOB_PROXY_PROVIDER_ENV` set but the path is not a regular readable file
+  (missing, a directory, no read permission): `start` exits 1 before
+  spawning anything.
+- The path stops being a regular readable file after that check: the spawn
+  subshell exits before `exec`, so no proxy runs.
 - A malformed line: the spawn subshell exits before `exec`, so no proxy
   runs; the log, and the tail of it that `start` prints, name the line
   number and never its content.
@@ -148,7 +151,7 @@ handle untrusted PR diffs.
 - [ ] AC2: `tests/unit/test_job_proxy_workflow_wiring.py::test_embedded_helper_is_byte_identical_to_the_script` — the heredoc in both jobs equals `scripts/job_proxy.sh` after the change.
 - [ ] AC3: `tests/unit/test_job_proxy_provider_env.py::test_start_injects_provider_env_into_the_proxy_child` — the spawned proxy's environment contains the sentinel key from the file.
 - [ ] AC4: `tests/unit/test_job_proxy_provider_env.py::test_start_without_provider_env_ignores_the_file` — without the variable the child does not get the file's key.
-- [ ] AC5: `tests/unit/test_job_proxy_provider_env.py::test_start_with_unreadable_provider_env_fails_closed` — set-but-unreadable file → exit 1, nothing spawned. A path that is not a regular readable file (a directory included) fails closed (`::test_start_with_directory_provider_env_fails_closed`).
+- [ ] AC5: `tests/unit/test_job_proxy_provider_env.py::test_start_with_unreadable_provider_env_fails_closed` — set but missing path → exit 1, nothing spawned. A path that is not a regular readable file (a directory included) fails closed (`::test_start_with_directory_provider_env_fails_closed`), as does a regular file without read permission, with no pid file (`::test_start_with_unreadable_regular_provider_env_fails_closed`, skipped for root) and a file swapped for a directory after `start`'s check (`::test_start_fails_closed_when_keys_file_is_swapped_after_check`).
 - [ ] AC6: `tests/unit/test_routing_refs.py::test_chains_env_entries_resolve_to_registered_providers` — every entry of the three committed `MODEL_*` chains resolves against `PROVIDER_DESCRIPTORS`.
 - [ ] AC7: `tests/unit/test_chain_status.py::test_cli_degradation_matrix_anthropic_head_unreachable_proxy` — anthropic heads + blanked `REPOACH_ANTHROPIC_API_KEY` + unreachable proxy still exit 0 with explicit degradation lines.
 - [ ] AC8: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_steps_remove_the_keys_file_on_every_exit` — in both jobs `chains.env` is sourced before the keys file is written, and the only `trap` of the block removes the file on `EXIT` and is set before the write.
@@ -168,6 +171,10 @@ handle untrusted PR diffs.
 
 ## Changelog
 
+- v0.8 (2026-12-07): amendment, no behavior change: G3, Interface and Edge
+  cases say "not a regular readable file", and AC5 names the tests for a
+  file without read permission and for a swap after `start`'s check
+  (PR #389 review).
 - v0.7 (2026-12-07): amendment: `start` requires a regular readable keys
   file, and the loader exits when it cannot open one, so a directory fails
   closed by an explicit check (AC5, PR #389 review).
