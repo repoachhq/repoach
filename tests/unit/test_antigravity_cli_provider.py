@@ -50,6 +50,7 @@ from repoach.llm_proxy.providers.antigravity.measure import (
     AGY_MEASURE_ERROR_MAX_CHARS,
     AGY_MEASURE_STATUS_MAX_CHARS,
     AGY_MEASURE_STDERR_TAIL_CHARS,
+    AGY_MEASURE_STDOUT_TAIL_CHARS,
     AGY_MEASURE_STDOUT_TAIL_LINES,
     AgyFailureMeasurement,
     measure_agy_failure,
@@ -2223,10 +2224,10 @@ def test_redact_agy_text_table_masks_samples_and_keeps_lookalikes(
 
 
 @pytest.mark.parametrize(
-    ("lines", "sleep_after_s", "error_class", "expected"),
+    ("lines", "sleep_after_s", "timeout_s", "error_class", "expected"),
     [
-        ([], 30.0, ProviderError, "timed out"),
-        ([_tool_step("search_web")], 0.0, AgyToolUseError, "tool step"),
+        ([], 30.0, 2.0, ProviderError, "timed out"),
+        ([_tool_step("search_web")], 0.0, 30.0, AgyToolUseError, "tool step"),
     ],
     ids=["timeout", "tool-step"],
 )
@@ -2234,6 +2235,7 @@ async def test_antigravity_non_terminal_failures_emit_no_measure(
     fake_agy: FakeAgy,
     lines: list[Any],
     sleep_after_s: float,
+    timeout_s: float,
     error_class: type[ProviderError],
     expected: str,
 ) -> None:
@@ -2243,7 +2245,7 @@ async def test_antigravity_non_terminal_failures_emit_no_measure(
     sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
     try:
         _, exc = await _collect_until_error(
-            _provider(fake_agy, subprocess_timeout=2.0), make_request()
+            _provider(fake_agy, subprocess_timeout=timeout_s), make_request()
         )
     finally:
         logger.remove(sink_id)
@@ -2259,6 +2261,46 @@ def test_measure_agy_failure_redacts_before_capping() -> None:
     stderr = "ya29." + "t" * 40 + " " + "x" * (AGY_MEASURE_STDERR_TAIL_CHARS - 20)
     m = measure_agy_failure(returncode=1, stdout="", stderr=stderr, result_payload=None, req_tag="")
     assert "ttt" not in m.stderr_tail
+
+
+@pytest.mark.parametrize(
+    ("field", "cap", "keep_end"),
+    [
+        ("error", AGY_MEASURE_ERROR_MAX_CHARS, False),
+        ("status", AGY_MEASURE_STATUS_MAX_CHARS, False),
+        ("stderr_tail", AGY_MEASURE_STDERR_TAIL_CHARS, True),
+        ("stdout_tail", AGY_MEASURE_STDOUT_TAIL_CHARS, True),
+    ],
+)
+def test_measure_agy_failure_redacts_before_capping_every_field(
+    field: str, cap: int, keep_end: bool
+) -> None:
+    """A secret across any field's cap is masked whole before the cut.
+
+    The cut falls inside the token, where the remainder no longer has its
+    shape: a head cap keeps too few characters after ``1//``, a tail cap
+    drops the ``ya29.`` prefix.
+    """
+    text = "ya29." + "t" * 40 + " " + "x" * (cap - 20) if keep_end else _straddling(cap)
+    payload = {field: text} if field in ("error", "status") else None
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        m = measure_agy_failure(
+            returncode=1,
+            stdout=text if field == "stdout_tail" else "",
+            stderr=text if field == "stderr_tail" else "",
+            result_payload=payload,
+            req_tag="",
+        )
+    finally:
+        logger.remove(sink_id)
+
+    record = m.as_dict()
+    assert "***" in record[field]
+    surfaces = "\n".join([*messages, *_strings(record)])
+    assert len(messages) == 1
+    assert "ttt" not in surfaces
 
 
 @pytest.mark.parametrize("error_text", ["max_output_tokens", "quota exceeded"])
