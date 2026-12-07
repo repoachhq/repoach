@@ -109,11 +109,18 @@ def decode_json_object(text: str) -> SseData:
     Returns:
         The object, or the reason the text is not one. The decode error is
         returned, not swallowed: callers log it.
+
+    Besides :class:`json.JSONDecodeError`, :func:`json.loads` refuses
+    hostile text with a plain :class:`ValueError` (an integer over the
+    interpreter's digit limit) or a :class:`RecursionError` (deep nesting).
+    Both are returned as the decode error too, so an upstream payload can
+    never raise past the reserved-event filter or the dispatcher; the
+    filter then fails closed on it (SP-STRIP-RESERVED-EVENTS v0.5).
     """
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
-        return SseData(payload=None, error=f"JSONDecodeError: {exc}")
+    except (ValueError, RecursionError) as exc:
+        return SseData(payload=None, error=f"{type(exc).__name__}: {exc}")
     if not isinstance(parsed, dict):
         return SseData(payload=None, error=f"not a JSON object: {type(parsed).__name__}")
     return SseData(payload=parsed, error=None)

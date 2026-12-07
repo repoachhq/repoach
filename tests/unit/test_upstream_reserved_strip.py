@@ -1597,3 +1597,95 @@ async def test_agent_dispatch_never_accepts_forged_metering(
     assert response.metering is None
     assert response.content[0].text == "Hello"
     assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+_HOSTILE_DEPTH = 100_000
+"""Nesting deep enough for json.loads to raise RecursionError on every
+supported interpreter."""
+
+_HOSTILE_JSON_VALUES: dict[str, str] = {
+    "int-over-digit-limit": "1" * 5_000,
+    "deep-nesting": "[" * _HOSTILE_DEPTH + "]" * _HOSTILE_DEPTH,
+}
+"""Values json.loads refuses with an error that is not a JSONDecodeError:
+ValueError (integer over the 4300-digit limit) and RecursionError."""
+
+_HOSTILE_ERRORS: dict[str, str] = {
+    "int-over-digit-limit": "ValueError",
+    "deep-nesting": "RecursionError",
+}
+
+
+def _hostile_block(type_name: str, hostile: str) -> str:
+    if type_name == METERING_EVENT:
+        return f'data: {{"type": "{METERING_EVENT}", "cost_usd": {hostile}}}\n\n'
+    if type_name == "budget_exhausted":
+        return (
+            'event: error\ndata: {"type": "error", "error": '
+            f'{{"type": "budget_exhausted", "n": {hostile}}}}}\n\n'
+        )
+    return (
+        'event: content_block_delta\ndata: {"type": "content_block_delta", '
+        f'"index": 0, "n": {hostile}}}\n\n'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reserved", [METERING_EVENT, "budget_exhausted"])
+@pytest.mark.parametrize("hostile", list(_HOSTILE_JSON_VALUES), ids=list(_HOSTILE_JSON_VALUES))
+async def test_reserved_event_reason_unparseable_hostile_payload_with_marker_is_dropped(
+    captured_loguru: list[Any], reserved: str, hostile: str
+) -> None:
+    """A payload json.loads refuses with ValueError or RecursionError and
+    that carries a reserved marker is dropped and logged; nothing raises."""
+    block = _hostile_block(reserved, _HOSTILE_JSON_VALUES[hostile])
+
+    assert reserved_event_reason(block) == reserved
+
+    chunks = [_MESSAGE_START, block, _MESSAGE_STOP]
+    out = [c async for c in strip_reserved_events(_aiter(chunks), dispatch_id="d1", candidate="c")]
+
+    assert out == [_MESSAGE_START, _MESSAGE_STOP]
+    assert _find_drop(captured_loguru, reserved) is not None
+    malformed = [
+        r["message"]
+        for r in captured_loguru
+        if r["message"].startswith("UPSTREAM_SSE_MALFORMED_DATA")
+    ]
+    assert len(malformed) == 1
+    assert f"reserved={reserved} error={_HOSTILE_ERRORS[hostile]}: " in malformed[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hostile", list(_HOSTILE_JSON_VALUES), ids=list(_HOSTILE_JSON_VALUES))
+async def test_reserved_event_reason_unparseable_hostile_payload_without_marker_is_relayed(
+    captured_loguru: list[Any], hostile: str
+) -> None:
+    """The same hostile payload without a reserved marker is relayed
+    byte-identical and logged at debug; the dispatcher skips it without
+    raising and still reads the real content."""
+    block = _hostile_block("content_block_delta", _HOSTILE_JSON_VALUES[hostile])
+
+    assert reserved_event_reason(block) is None
+
+    out = [
+        c
+        async for c in strip_reserved_events(
+            _aiter(_stream_with(block)), dispatch_id="d1", candidate="c"
+        )
+    ]
+
+    assert out == _stream_with(block)
+    assert _drop_lines(captured_loguru) == []
+    malformed = [
+        r["message"]
+        for r in captured_loguru
+        if r["message"].startswith("UPSTREAM_SSE_MALFORMED_DATA")
+    ]
+    assert len(malformed) == 1
+    assert f"reserved=None error={_HOSTILE_ERRORS[hostile]}: " in malformed[0]
+
+    aggregated = await aggregate_sse_stream(_aiter(out))
+
+    assert _aggregated_text(aggregated) == "Hello"
+    assert aggregated["metering"] is None
