@@ -1107,6 +1107,55 @@ async def _raising_upstream(chunks: list[str], error: Exception) -> AsyncIterato
     raise error
 
 
+@pytest.mark.asyncio
+async def test_strip_reserved_events_closes_upstream_on_cancel() -> None:
+    """Cancelling the consumer while the filter awaits the upstream closes it.
+
+    The upstream is a plain object, not a generator, so the cancel does not
+    finalize it by itself: only the filter's ``aclose()`` call sets
+    ``closed``.
+    """
+    real = _sse("message_start", {"type": "message_start"})
+    upstream = _BlockingUpstream([real])
+    got_real = asyncio.Event()
+
+    async def consume() -> None:
+        async for _ in strip_reserved_events(upstream, dispatch_id="d1", candidate="c"):
+            got_real.set()
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(got_real.wait(), timeout=5)
+    assert not upstream.closed
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert upstream.closed
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_propagates_upstream_error_without_flushing_partial_tail(
+    captured_loguru: list[Any],
+) -> None:
+    """An upstream that raises mid-event propagates its error; the complete
+    event before it is relayed, the partial tail is neither relayed nor
+    classified."""
+    real = _sse("message_start", {"type": "message_start"})
+    partial = 'event: content_block_delta\ndata: {"type": "content_block_delta", "ind'
+    upstream_error = ConnectionResetError("upstream reset mid-event")
+    out: list[str] = []
+
+    with pytest.raises(ConnectionResetError, match="upstream reset mid-event"):
+        async for c in strip_reserved_events(
+            _raising_upstream([real, partial], upstream_error), dispatch_id="d1", candidate="c"
+        ):
+            out.append(c)
+
+    assert out == [real]
+    assert not any(r["message"].startswith("UPSTREAM_SSE_MALFORMED_DATA") for r in captured_loguru)
+
+
 _TINY_FORGED_COMMENT = f": {METERING_EVENT}\n\n"
 
 
