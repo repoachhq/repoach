@@ -1,7 +1,7 @@
 ---
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
-version: "0.6"
+version: "0.7"
 status: approved
 author: agent
 created: 2026-12-06
@@ -148,7 +148,7 @@ handle untrusted PR diffs.
 - [ ] AC2: `tests/unit/test_job_proxy_workflow_wiring.py::test_embedded_helper_is_byte_identical_to_the_script` — the heredoc in both jobs equals `scripts/job_proxy.sh` after the change.
 - [ ] AC3: `tests/unit/test_job_proxy_provider_env.py::test_start_injects_provider_env_into_the_proxy_child` — the spawned proxy's environment contains the sentinel key from the file.
 - [ ] AC4: `tests/unit/test_job_proxy_provider_env.py::test_start_without_provider_env_ignores_the_file` — without the variable the child does not get the file's key.
-- [ ] AC5: `tests/unit/test_job_proxy_provider_env.py::test_start_with_unreadable_provider_env_fails_closed` — set-but-unreadable file → exit 1, nothing spawned.
+- [ ] AC5: `tests/unit/test_job_proxy_provider_env.py::test_start_with_unreadable_provider_env_fails_closed` — set-but-unreadable file → exit 1, nothing spawned. A path that is not a regular readable file (a directory included) fails closed (`::test_start_with_directory_provider_env_fails_closed`).
 - [ ] AC6: `tests/unit/test_routing_refs.py::test_chains_env_entries_resolve_to_registered_providers` — every entry of the three committed `MODEL_*` chains resolves against `PROVIDER_DESCRIPTORS`.
 - [ ] AC7: `tests/unit/test_chain_status.py::test_cli_degradation_matrix_anthropic_head_unreachable_proxy` — anthropic heads + blanked `REPOACH_ANTHROPIC_API_KEY` + unreachable proxy still exit 0 with explicit degradation lines.
 - [ ] AC8: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_steps_remove_the_keys_file_on_every_exit` — in both jobs `chains.env` is sourced before the keys file is written, and the only `trap` of the block removes the file on `EXIT` and is set before the write.
@@ -168,6 +168,9 @@ handle untrusted PR diffs.
 
 ## Changelog
 
+- v0.7 (2026-12-07): amendment: `start` requires a regular readable keys
+  file, and the loader exits when it cannot open one, so a directory fails
+  closed by an explicit check (AC5, PR #389 review).
 - v0.6 (2026-12-07): amendment, no behavior change: AC17 states and pins
   that a whitespace-only line of the keys file is malformed. The
   materialization step writes that file with LF endings only (PR #389

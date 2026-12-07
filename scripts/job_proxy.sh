@@ -127,11 +127,18 @@ prove() {
 }
 
 # Export each KEY=VALUE line of the file "$1" into the current shell, skipping
-# blank lines and comments. The file is parsed, never sourced. A line without
+# blank lines and comments. The file is parsed, never sourced. A file that
+# cannot be opened, or whose opened descriptor is not a regular file (swapped
+# after start checked it), exits the shell. A line without
 # "=" or whose KEY is not an identifier exits the shell: export would print the
 # whole line, value included, so the error names the line number only.
 load_provider_env() {
     local line provider_line_number=0
+    exec 3< "$1" || exit 1
+    if [ ! -f /dev/fd/3 ]; then
+        err "provider env file is not a readable file: $1"
+        exit 1
+    fi
     while IFS= read -r line || [ -n "$line" ]; do
         provider_line_number=$((provider_line_number + 1))
         case "$line" in ''|'#'*) continue ;; esac
@@ -140,15 +147,16 @@ load_provider_env() {
             exit 1
         fi
         export "${line?}"
-    done < "$1"
+    done <&3
+    exec 3<&-
 }
 
 start() {
     mkdir -p "$dir"
     local port instance base_url pid rc message deadline rand provider_env proxy_module
     provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
-    if [ -n "$provider_env" ] && [ ! -r "$provider_env" ]; then
-        err "JOB_PROXY_PROVIDER_ENV is set but not readable: $provider_env"
+    if [ -n "$provider_env" ] && { [ ! -f "$provider_env" ] || [ ! -r "$provider_env" ]; }; then
+        err "JOB_PROXY_PROVIDER_ENV is set but not a readable file: $provider_env"
         return 1
     fi
     port="$("$py" -c 'import socket, sys

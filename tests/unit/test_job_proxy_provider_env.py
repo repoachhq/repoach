@@ -269,7 +269,21 @@ def test_start_with_unreadable_provider_env_fails_closed(tmp_path: Path, start: 
     result = start(env)
     assert result.returncode == 1
     assert "JOB_PROXY_PROVIDER_ENV" in result.stderr
-    assert "is set but not readable" in result.stderr
+    assert "is set but not a readable file" in result.stderr
 
     assert not (tmp_path / "fail_closed" / "llm_proxy.pid").exists()
+    assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
+
+
+def test_start_with_directory_provider_env_fails_closed(tmp_path: Path, start: Start) -> None:
+    """AC5: a directory is readable but not a keys file → exit 1, no proxy runs."""
+    env = _env(tmp_path, "directory")
+    keys_dir = tmp_path / "keys.d"
+    keys_dir.mkdir()
+    env["JOB_PROXY_PROVIDER_ENV"] = str(keys_dir)
+
+    result = start(env)
+
+    assert result.returncode == 1, result.stderr
+    assert "not a readable file" in result.stderr
     assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
