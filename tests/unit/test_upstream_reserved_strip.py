@@ -843,6 +843,38 @@ async def test_strip_reserved_events_mixed_ending_separator(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("byte_by_byte", [False, True], ids=["one-chunk", "byte-by-byte"])
+@pytest.mark.parametrize("final", ["kept", "forged"])
+@pytest.mark.parametrize("sep", ["\r\r", "\r\n\r"], ids=["cr-cr", "crlf-cr"])
+async def test_strip_reserved_events_stream_ending_on_cr_separator(
+    captured_loguru: list[Any], sep: str, final: str, byte_by_byte: bool
+) -> None:
+    """A stream that ends right after a separator ending on CR flushes the
+    held final event at stream end: kept byte-identical, or dropped.
+
+    The CR may be the first half of a CRLF the next chunk completes, so the
+    filter holds the cut (``_separator_may_continue``); with no next chunk
+    the held event is classified and flushed at stream end.
+    """
+    first = _sse("message_start", {"type": "message_start"})
+    if final == "kept":
+        last = f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}{sep}"
+    else:
+        last = f"event: {METERING_EVENT}\ndata: {json.dumps({'type': METERING_EVENT})}{sep}"
+    text = first + last
+    chunks = list(text) if byte_by_byte else [text]
+
+    out = [c async for c in strip_reserved_events(_aiter(chunks), dispatch_id="d1", candidate="c")]
+
+    if final == "kept":
+        assert out == [first, last]
+        assert _drop_lines(captured_loguru) == []
+    else:
+        assert out == [first]
+        assert _find_drop(captured_loguru, METERING_EVENT) is not None
+
+
+@pytest.mark.asyncio
 async def test_strip_reserved_events_buffer_overflow() -> None:
     """A stream with no separator exceeding the cap raises SseReassemblyOverflowError."""
     # Build a huge event without any separator (just data: lines)
