@@ -276,6 +276,23 @@ def test_start_with_unreadable_provider_env_fails_closed(tmp_path: Path, start: 
     assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode 000 file anyway")
+def test_start_with_unreadable_regular_provider_env_fails_closed(
+    tmp_path: Path, start: Start
+) -> None:
+    """AC5: a regular file without read permission → exit 1, nothing spawned."""
+    env = _env(tmp_path, "mode_000")
+    keys = Path(_keys_file(tmp_path, f"{SENTINEL_KEY}={SENTINEL_VALUE}\n"))
+    keys.chmod(0o000)
+    env["JOB_PROXY_PROVIDER_ENV"] = str(keys)
+
+    result = start(env)
+
+    assert result.returncode == 1, result.stderr
+    assert not (tmp_path / "mode_000" / "llm_proxy.pid").exists()
+    assert not Path(env["JOB_PROXY_TEST_ENV_DUMP"]).exists()
+
+
 def test_start_with_directory_provider_env_fails_closed(tmp_path: Path, start: Start) -> None:
     """AC5: a directory is readable but not a keys file → exit 1, no proxy runs."""
     env = _env(tmp_path, "directory")
