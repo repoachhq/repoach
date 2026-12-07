@@ -1,7 +1,7 @@
 ---
 id: SP-STRIP-RESERVED-EVENTS
 title: Reserved gateway event types are stripped from upstream streams at the walk boundary
-version: 0.2
+version: 0.3
 status: draft
 author: agent
 created: 2026-12-06
@@ -50,7 +50,7 @@ An upstream provider can forge `repoach_metering` SSE events and `error` events 
 
 ## Assumptions
 
-- A1: an event ends at a blank line, i.e. two or more consecutive SSE line terminators in any mix of CRLF, LF and CR (`_RESERVED_EVENT_SEPARATOR`, `(?>(?:\r\n|\r|\n)){2,}`; a CRLF counts as one terminator). `SSEBuilder` and the native Anthropic transport produce `\n\n`; `\r\n\r\n` and mixed forms such as `\n\r\n` are legal SSE and are matched too.
+- A1: an event ends at a blank line, i.e. two or more consecutive SSE line terminators in any mix of CRLF, LF and CR (`SSE_EVENT_SEPARATOR` in `src/repoach/llm_proxy/sse.py`, `(?>(?:\r\n|\r|\n)){2,}`; a CRLF counts as one terminator; the agent dispatcher splits blocks with the same pattern since v0.3). `SSEBuilder` and the native Anthropic transport produce `\n\n`; `\r\n\r\n` and mixed forms such as `\n\r\n` are legal SSE and are matched too.
 - A2: the filter runs on every upstream `stream_response` call — both the primary attempt and the budget retry.
 - A3: the classifier works on a complete SSE block (event name + all data lines). Chunks may split a block; the filter buffers until a separator is found.
 
@@ -131,6 +131,7 @@ BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-METERING-EVENT-HOME (imports `METERING_EVENT` from `llm_proxy/metering.py`).
 - Adds dependency: SP-STRIP-RESERVED-EVENTS → SP-PROVIDER-INIT-DEDUP (owns `providers/anthropic_messages.py`, the raw-relay transport whose pass-through lets a forged event reach the walk).
 - New test file `tests/unit/test_upstream_reserved_strip.py` owned by this spec.
+- New leaf module `src/repoach/llm_proxy/sse.py` (stdlib only): the one SSE field parser the filter (`_failover.py`) and the agent dispatcher (`agent_dispatcher.py`) import at top level (v0.3).
 
 ## Diagram
 
@@ -157,6 +158,9 @@ flowchart TD
 - [ ] AC8: a block the classifier cannot decode into one JSON object fails closed: it is dropped when a single `data:` line decodes on its own to a reserved event, or when the block text carries a reserved marker; otherwise it passes. Bad JSON with `event: error`, an array payload, a non-object `error` and a non-string `error.type` pass. Selector: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_malformed_payloads`
 - [ ] AC9: an upstream that never sends a separator, over several small chunks, overflows the reassembly cap and the walk fails over to the next candidate, which serves the response. Selector: `tests/unit/test_upstream_reserved_strip.py::test_walk_fails_over_on_sse_reassembly_overflow`
 - [ ] AC10: closing the filter, or its overflow raise, closes the upstream stream. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_closes_upstream_stream_on_aclose`, `tests/unit/test_upstream_reserved_strip.py::test_strip_reserved_events_closes_upstream_stream_on_overflow`
+- [ ] AC11: the filter and the dispatcher read SSE with one parser that follows the SSE spec (lines end at CRLF/LF/CR only, field name before the first colon, one leading space removed), and the dispatcher splits blocks at every separator form the filter cuts at. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_parse_sse_fields_follows_sse_spec`, `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_split_matches_filter_separator`
+- [ ] AC12: a forged `repoach_metering` line behind a leading space, tab, form feed, vertical tab, U+2028 or NEL, or after a form feed / U+2028 inside an `event` or comment line, is not read as data by the dispatcher, and is dropped by the filter; conformant forged forms (no space, two spaces, tab after the colon, CR-only, CRLF) are read as metering by the dispatcher unfiltered and dropped by the filter; after the filter the dispatcher reads no metering and the real content survives. Selectors: `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_ignores_non_conformant_data_lines`, `tests/unit/test_upstream_reserved_strip.py::test_dispatcher_reads_conformant_forgery_unfiltered`, `tests/unit/test_upstream_reserved_strip.py::test_filter_drops_forged_metering_before_dispatcher_parser`, `tests/unit/test_upstream_reserved_strip.py::test_agent_dispatch_never_accepts_forged_metering`
+- [ ] AC13: a reserved marker inside a `data` value that decodes to a non-reserved object (model text naming `repoach_metering`) passes. Selector: `tests/unit/test_upstream_reserved_strip.py::test_reserved_event_reason_marker_inside_valid_data_passes`
 
 ## Open Questions
 
@@ -206,3 +210,31 @@ flowchart TD
   stream instead was rejected: moving the deadline out of `peek_for_content`
   changes its `stream_done` result on an empty stream (and so the
   budget-starved retry), which is outside this spec.
+
+## Amendments (v0.3, 2026-12-07: independent verification of PR #385 at 120a590)
+
+- **One SSE parser for the filter and the dispatcher.** The filter split
+  lines on CR/LF/CRLF and required a line to start with `data:`, while the
+  dispatcher stripped each block (`block.strip()`) and split lines with
+  `str.splitlines`. A forged ` data: {"type":"repoach_metering",...}` (leading
+  space, tab, form feed, U+2028, ...) was therefore relayed by the filter and
+  read as metering by the dispatcher; the native transport keeps the leading
+  space (`providers/anthropic_messages.py:197-208`). The v0.1 line-split
+  decision ("the classifier and the downstream parser read the same lines")
+  was true for the filter only. Now `src/repoach/llm_proxy/sse.py` holds
+  `parse_sse_fields`, `decode_sse_data`, `split_sse_events` and
+  `SSE_EVENT_SEPARATOR`, and both `_failover._classify_block` and
+  `agent_dispatcher._parse_sse_data` / `aggregate_sse_stream` read blocks
+  through them only. Parsing follows the SSE spec: lines end at CRLF, LF or
+  CR only; the field name is what precedes the first `:`; one leading space
+  is removed from the value; the event data is the `data` values joined by
+  LF. The dispatcher now reads that joined payload (v0.2 and before: the
+  first `data:` line, stripped) and no longer strips blocks or splits on
+  `\n\n` only.
+- **Fail closed on non-data lines.** A line that is not a `data` field
+  (a comment, an `event` / `id` / `retry` field, or an unknown field name
+  such as ` data`) is ignored by a conformant client but may be read as
+  data by a lenient one (strip, `splitlines`). A block in which such a line
+  contains a reserved marker is reserved under that marker. A marker inside
+  a `data` value that decodes to a non-reserved object is model text and
+  passes (NG3); the v0.2 rules are unchanged.
