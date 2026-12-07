@@ -582,8 +582,9 @@ class GitHubForge:
                 authored by to be honoured (SP-EVIDENCE-SENTINEL-AUTHOR).
                 Injected by the caller — the factory
                 :func:`repoach.forge.select.select_forge` resolves it —
-                because this adapter never reads global settings. Empty
-                trusts no marker (fail-closed).
+                because this constructor never reads global settings.
+                Empty trusts no marker, ``merge_login`` included
+                (fail-closed).
             read_only: Refuse every write from the start
                 (SP-DRY-RUN-NEVER-POSTS); :attr:`barrier` can also be
                 closed later.

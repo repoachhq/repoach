@@ -447,7 +447,8 @@ class GitLabForge:
             glab_path: Override the ``glab`` binary location.
             timeout_s: Per-call timeout.
             bot_username: The username whose markers are trusted; empty
-                trusts no marker.
+                trusts no marker, ``merge_username`` included
+                (fail-closed).
             merge_username: The merge identity's username, injected
                 beside ``bot_username``; trusted for the marker that
                 :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps

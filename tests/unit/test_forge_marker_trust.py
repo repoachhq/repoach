@@ -46,8 +46,8 @@ def test_role_login_is_admitted_for_the_mapped_marker_only() -> None:
 
 
 def test_marker_trust_logins_fails_closed_on_empty_logins() -> None:
-    """D3: an empty bot or role login admits nobody, never widens trust."""
-    assert marker_trust_logins("", MERGE_ATTEMPTS_MARKER, ROLES) == {MERGE}
+    """D3: an empty bot login admits nobody; an empty role login adds nobody."""
+    assert marker_trust_logins("", MERGE_ATTEMPTS_MARKER, ROLES) == frozenset()
     assert marker_trust_logins(BOT, MERGE_ATTEMPTS_MARKER, {}) == {BOT}
     assert marker_trust_logins(BOT, MERGE_ATTEMPTS_MARKER, {MERGE_IDENTITY_ROLE: ""}) == {BOT}
     assert marker_trust_logins("", MERGE_ATTEMPTS_MARKER, {}) == frozenset()

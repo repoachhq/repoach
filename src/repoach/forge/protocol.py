@@ -64,7 +64,8 @@ The bot identity may carry every marker. A marker listed here also admits
 the login the forge holds under that role, and no other marker admits it:
 today only :data:`MERGE_ATTEMPTS_MARKER` admits the merge identity
 (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). A forge holding no login for
-a role trusts nobody extra for the marker — the mapping fails closed
+a role trusts nobody extra for the marker, and a forge holding no bot login
+trusts nobody for any marker — the mapping fails closed
 (SP-FORGE-MARKER-TRUST).
 """
 
@@ -995,12 +996,14 @@ def marker_trust_logins(
             keyed by role name (e.g. :data:`MERGE_IDENTITY_ROLE`).
 
     Returns:
-        The non-empty logins admitted for ``marker``: ``bot_username``
-        always, plus the login of the role :data:`MARKER_TRUST_ROLES`
-        maps ``marker`` to, when the forge holds a non-empty one. An
-        empty bot or role login admits nobody (SP-FORGE-MARKER-TRUST).
+        The empty set when ``bot_username`` is empty, whatever the marker
+        and the role logins. Otherwise ``bot_username``, plus the login
+        of the role :data:`MARKER_TRUST_ROLES` maps ``marker`` to, when
+        the forge holds a non-empty one (SP-FORGE-MARKER-TRUST).
     """
-    logins = {bot_username} if bot_username else set()
+    if not bot_username:
+        return frozenset()
+    logins = {bot_username}
     role = MARKER_TRUST_ROLES.get(marker)
     if role is not None:
         extra = role_logins.get(role) or ""
@@ -1015,8 +1018,9 @@ def marker_author(
     """Whether ``author`` may have authored the comment ``marker`` opens.
 
     Fail-closed twin of :func:`marker_trust_logins`: a missing or empty
-    author never matches, and an empty login in the mapping never widens
-    trust (SP-EVIDENCE-SENTINEL-AUTHOR, SP-FORGE-MARKER-TRUST).
+    author never matches, an empty bot login admits nobody, and an empty
+    role login never widens trust (SP-EVIDENCE-SENTINEL-AUTHOR,
+    SP-FORGE-MARKER-TRUST).
 
     Args:
         bot_username: The bot identity.

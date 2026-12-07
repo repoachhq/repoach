@@ -354,9 +354,9 @@ def test_merge_attempts_marker_ignores_comments_without_author() -> None:
     """SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9, fail-closed path.
 
     A marker comment whose ``user`` is missing, null or has no login is
-    never trusted; with an empty review-bot login and a merge identity
-    set, the merge identity alone is trusted, and for the merge-attempts
-    marker only.
+    never trusted; with an empty review-bot login nobody is trusted for
+    any marker, a set merge identity included (SP-FORGE-MARKER-TRUST
+    Behavior 4).
     """
     comments: list[dict[str, object]] = [
         {"id": 8, "body": f"{MERGE_ATTEMPTS_MARKER}\nno user"},
@@ -373,12 +373,12 @@ def test_merge_attempts_marker_ignores_comments_without_author() -> None:
     assert [c["id"] for c in both._marked_raw(42, MERGE_ATTEMPTS_MARKER)[0]] == [11, 12]
     assert both._marked_raw(42, _MARKER)[0] == []
 
-    merge_only = _TwoIdentityGitHubForge(canned, bot_login="", merge_login=_MERGE_LOGIN)
-    found, error = merge_only._marked_raw(42, MERGE_ATTEMPTS_MARKER)
+    no_bot = _TwoIdentityGitHubForge(canned, bot_login="", merge_login=_MERGE_LOGIN)
+    found, error = no_bot._marked_raw(42, MERGE_ATTEMPTS_MARKER)
     assert error is None
-    assert [c["id"] for c in found] == [12]
-    assert merge_only._marked_raw(42, _MARKER)[0] == []
-    assert merge_only._find_archive_comment(42) is None
+    assert found == []
+    assert no_bot._marked_raw(42, _MARKER)[0] == []
+    assert no_bot._find_archive_comment(42) is None
 
 
 class _RecordingTwoIdentityGitHubForge(_TwoIdentityGitHubForge):

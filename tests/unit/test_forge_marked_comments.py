@@ -124,18 +124,18 @@ class Store:
 
 
 def _forge(
-    kind: str, tmp_path: Path, store: Store, *, merge: str = ""
+    kind: str, tmp_path: Path, store: Store, *, bot: str = BOT, merge: str = ""
 ) -> GitHubForge | GitLabForge:
     binary = tmp_path / kind
     binary.write_text("")
     if kind == "gh":
         forge: GitHubForge | GitLabForge = GitHubForge(
-            cwd=tmp_path, gh_path=str(binary), bot_login=BOT, merge_login=merge
+            cwd=tmp_path, gh_path=str(binary), bot_login=bot, merge_login=merge
         )
         forge._spawn = store.github
     else:
         forge = GitLabForge(
-            cwd=tmp_path, glab_path=str(binary), bot_username=BOT, merge_username=merge
+            cwd=tmp_path, glab_path=str(binary), bot_username=bot, merge_username=merge
         )
         forge._spawn = store.gitlab
     return forge
@@ -286,3 +286,15 @@ def test_the_merge_attempts_marker_trusts_the_injected_merge_identity(
 
     empty = _forge(kind, tmp_path, store, merge="")
     assert empty.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER) is None
+
+
+def test_an_empty_bot_login_trusts_no_marker_on_either_forge(tmp_path: Path) -> None:
+    """SP-FORGE-MARKER-TRUST Behavior 4: a set merge login admits nothing without a bot."""
+    store = Store()
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nmerge", author=MERGE_ID)
+    store.add(f"{ARCHIVE_MARKER}\nmerge archive", author=MERGE_ID)
+
+    for kind in FORGES:
+        forge = _forge(kind, tmp_path, store, bot="", merge=MERGE_ID)
+        assert forge.find_marked_comment(PR, MERGE_ATTEMPTS_MARKER) is None, kind
+        assert forge.find_marked_comment(PR, ARCHIVE_MARKER) is None, kind

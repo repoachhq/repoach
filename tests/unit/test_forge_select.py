@@ -207,6 +207,7 @@ def test_factory_injects_the_merge_actor_into_the_gitlab_forge(
     """The GitLab adapter receives the same injected merge identity (parity with GitHub)."""
     _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
     monkeypatch.setenv("REPOACH_MERGE_ACTOR", "repoach-merge[bot]")
+    monkeypatch.setenv("REPOACH_REVIEW_BOT_LOGIN", "token-user")
     config._settings = None
     root = _repo(tmp_path, "git@gitlab.com:o/r.git")
 
