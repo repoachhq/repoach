@@ -257,13 +257,78 @@ def reserved_event_reason(block: str) -> str | None:
     return _classify_block(block).reason
 
 
-def _keep_block(block: str, *, dispatch_id: str, candidate: str) -> bool:
+_LOGGED_DROPS_PER_STREAM = 5
+"""How many drops of one stream are logged one WARNING line each.
+
+An upstream decides how many reserved blocks it sends, so one line per drop
+would let it set the volume of WARNING logs. Past this many, drops are
+counted and :meth:`_DropLog.summarize` records them in one line when the
+stream ends (SP-STRIP-RESERVED-EVENTS v0.5). Five keeps a whole forged
+sequence (metering plus a refusal, a few events) logged line by line.
+"""
+
+
+class _DropLog:
+    """Per-stream record of dropped blocks, with WARNING lines capped.
+
+    Args:
+        dispatch_id: Dispatch identifier recorded on the log lines.
+        candidate: Provider model ref of the filtered hop.
+    """
+
+    def __init__(self, *, dispatch_id: str, candidate: str) -> None:
+        self._dispatch_id = dispatch_id
+        self._candidate = candidate
+        self._by_type: dict[str, int] = {}
+        self._dropped = 0
+        self._suppressed_bytes = 0
+
+    def record(self, reason: str, size: int) -> None:
+        """Count one dropped block; log it while under the per-stream cap.
+
+        Args:
+            reason: The reserved type the block was dropped under.
+            size: The block's size in UTF-8 bytes.
+        """
+        self._dropped += 1
+        self._by_type[reason] = self._by_type.get(reason, 0) + 1
+        if self._dropped > _LOGGED_DROPS_PER_STREAM:
+            self._suppressed_bytes += size
+            return
+        logger.warning(
+            "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
+            self._dispatch_id,
+            self._candidate,
+            reason,
+            size,
+        )
+
+    def summarize(self) -> None:
+        """Log one summary line when drops went unlogged, else nothing."""
+        suppressed = self._dropped - _LOGGED_DROPS_PER_STREAM
+        if suppressed <= 0:
+            return
+        logger.warning(
+            "UPSTREAM_RESERVED_EVENT_DROP_SUMMARY dispatch_id={} candidate={} dropped={} "
+            "logged={} suppressed={} suppressed_bytes={} by_type={}",
+            self._dispatch_id,
+            self._candidate,
+            self._dropped,
+            _LOGGED_DROPS_PER_STREAM,
+            suppressed,
+            self._suppressed_bytes,
+            ",".join(f"{name}:{count}" for name, count in sorted(self._by_type.items())),
+        )
+
+
+def _keep_block(block: str, *, dispatch_id: str, candidate: str, drops: _DropLog) -> bool:
     """Classify one SSE block, log what the filter saw, and say whether to relay it.
 
     Args:
         block: One SSE event, separator included when the stream sent one.
         dispatch_id: Dispatch identifier recorded on the log lines.
         candidate: Provider model ref of the filtered hop.
+        drops: The stream's drop record, which logs or counts a drop.
 
     Returns:
         True to relay the block, False when it is reserved and dropped.
@@ -279,13 +344,7 @@ def _keep_block(block: str, *, dispatch_id: str, candidate: str) -> bool:
         )
     if verdict.reason is None:
         return True
-    logger.warning(
-        "UPSTREAM_RESERVED_EVENT_DROPPED dispatch_id={} candidate={} dropped={} bytes={}",
-        dispatch_id,
-        candidate,
-        verdict.reason,
-        len(block.encode()),
-    )
+    drops.record(verdict.reason, len(block.encode()))
     return False
 
 
@@ -295,7 +354,13 @@ async def strip_reserved_events(
     dispatch_id: str,
     candidate: str,
 ) -> AsyncIterator[str]:
-    """Reassemble SSE events from ``stream``, drop reserved ones, log each drop.
+    """Reassemble SSE events from ``stream``, drop reserved ones, log the drops.
+
+    The first :data:`_LOGGED_DROPS_PER_STREAM` drops are logged one
+    ``UPSTREAM_RESERVED_EVENT_DROPPED`` line each; when there were more, one
+    ``UPSTREAM_RESERVED_EVENT_DROP_SUMMARY`` line counts them all when the
+    stream ends, however it ends (stream end, close, cancel, overflow or
+    upstream error).
 
     Args:
         stream: Raw upstream chunks; a chunk boundary may fall anywhere,
@@ -327,6 +392,7 @@ async def strip_reserved_events(
     and is failed by the deadline (SP-STRIP-RESERVED-EVENTS v0.2).
     """
     buffer = ""
+    drops = _DropLog(dispatch_id=dispatch_id, candidate=candidate)
     try:
         async for chunk in stream:
             scan_from = max(0, len(buffer) - _SEPARATOR_LOOKBACK_CHARS)
@@ -338,7 +404,7 @@ async def strip_reserved_events(
                     break
                 evt = buffer[event_start : match.end()]
                 event_start = scan_from = match.end()
-                if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate):
+                if _keep_block(evt, dispatch_id=dispatch_id, candidate=candidate, drops=drops):
                     yield evt
             if event_start:
                 buffer = buffer[event_start:]
@@ -353,9 +419,12 @@ async def strip_reserved_events(
                     f"no SSE event separator within {_MAX_REASSEMBLY_BUFFER_CHARS} chars "
                     f"(dispatch_id={dispatch_id} candidate={candidate})"
                 )
-        if buffer and _keep_block(buffer, dispatch_id=dispatch_id, candidate=candidate):
+        if buffer and _keep_block(
+            buffer, dispatch_id=dispatch_id, candidate=candidate, drops=drops
+        ):
             yield buffer
     finally:
+        drops.summarize()
         aclose = getattr(stream, "aclose", None)
         if aclose is not None:
             await aclose()

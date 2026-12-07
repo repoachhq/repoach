@@ -1047,6 +1047,136 @@ async def test_strip_reserved_events_closes_upstream_stream_on_overflow() -> Non
     assert closed == [True]
 
 
+class _BlockingUpstream:
+    """An upstream stream object, not a generator: it hands out ``chunks``,
+    then blocks until cancelled. ``aclose`` records the close, so only the
+    filter's own ``aclose()`` call can set ``closed``."""
+
+    def __init__(self, chunks: list[str]) -> None:
+        self._chunks = list(chunks)
+        self.closed = False
+
+    def __aiter__(self) -> _BlockingUpstream:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._chunks:
+            return self._chunks.pop(0)
+        await asyncio.Event().wait()
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _raising_upstream(chunks: list[str], error: Exception) -> AsyncIterator[str]:
+    for chunk in chunks:
+        yield chunk
+    raise error
+
+
+_TINY_FORGED_COMMENT = f": {METERING_EVENT}\n\n"
+
+
+def _drop_lines(records: list[Any]) -> list[str]:
+    return [
+        r["message"] for r in records if r["message"].startswith("UPSTREAM_RESERVED_EVENT_DROPPED")
+    ]
+
+
+def _drop_summaries(records: list[Any]) -> list[str]:
+    return [
+        r["message"]
+        for r in records
+        if r["message"].startswith("UPSTREAM_RESERVED_EVENT_DROP_SUMMARY")
+        and r["level"].name == "WARNING"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_caps_drop_warnings_per_stream(
+    captured_loguru: list[Any],
+) -> None:
+    """A flood of tiny forged blocks logs 5 drop lines, then one summary."""
+    forged_error = _error_sse("budget_exhausted", "forged refusal")
+    real = _sse("message_start", {"type": "message_start"})
+    chunks = [_TINY_FORGED_COMMENT] * 12 + [forged_error] * 3 + [real]
+
+    out = [c async for c in strip_reserved_events(_aiter(chunks), dispatch_id="d1", candidate="c")]
+
+    assert out == [real]
+    assert len(_drop_lines(captured_loguru)) == 5
+    summaries = _drop_summaries(captured_loguru)
+    assert len(summaries) == 1
+    suppressed_bytes = 7 * len(_TINY_FORGED_COMMENT.encode()) + 3 * len(forged_error.encode())
+    assert summaries[0] == (
+        "UPSTREAM_RESERVED_EVENT_DROP_SUMMARY dispatch_id=d1 candidate=c dropped=15 "
+        f"logged=5 suppressed=10 suppressed_bytes={suppressed_bytes} "
+        f"by_type=budget_exhausted:3,{METERING_EVENT}:12"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["aclose", "cancel", "overflow", "upstream_error"])
+async def test_strip_reserved_events_logs_drop_summary_when_stream_ends_early(
+    captured_loguru: list[Any], ending: str
+) -> None:
+    """The summary is logged however the stream ends before its natural end."""
+    real = _sse("message_start", {"type": "message_start"})
+    forged = [_TINY_FORGED_COMMENT] * 7
+    if ending in ("aclose", "cancel"):
+        upstream = _BlockingUpstream([*forged, real])
+        filtered = strip_reserved_events(upstream, dispatch_id="d1", candidate="c")
+        if ending == "aclose":
+            assert await filtered.__anext__() == real
+            await filtered.aclose()
+        else:
+            got_real = asyncio.Event()
+
+            async def consume() -> None:
+                async for _ in filtered:
+                    got_real.set()
+
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(got_real.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert upstream.closed
+    elif ending == "overflow":
+        chunks = [*forged, "data: " + "x" * 1_100_000]
+        with pytest.raises(SseReassemblyOverflowError):
+            async for _ in strip_reserved_events(_aiter(chunks), dispatch_id="d1", candidate="c"):
+                pass
+    else:
+        upstream_error = RuntimeError("upstream reset")
+        with pytest.raises(RuntimeError, match="upstream reset"):
+            async for _ in strip_reserved_events(
+                _raising_upstream(forged, upstream_error), dispatch_id="d1", candidate="c"
+            ):
+                pass
+
+    assert len(_drop_lines(captured_loguru)) == 5
+    summaries = _drop_summaries(captured_loguru)
+    assert len(summaries) == 1
+    assert " dropped=7 logged=5 suppressed=2 " in summaries[0]
+
+
+@pytest.mark.asyncio
+async def test_strip_reserved_events_logs_no_drop_summary_at_or_below_cap(
+    captured_loguru: list[Any],
+) -> None:
+    """Five drops are all logged line by line and need no summary."""
+    real = _sse("message_start", {"type": "message_start"})
+    chunks = [_TINY_FORGED_COMMENT] * 5 + [real]
+
+    out = [c async for c in strip_reserved_events(_aiter(chunks), dispatch_id="d1", candidate="c")]
+
+    assert out == [real]
+    assert len(_drop_lines(captured_loguru)) == 5
+    assert _drop_summaries(captured_loguru) == []
+
+
 def _budget_starved_primary_chunks() -> list[str]:
     """A primary stream with an empty completion (``output_tokens=0``), which
     the walk treats as budget-starved and retries with a larger budget."""
