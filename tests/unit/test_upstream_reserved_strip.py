@@ -5,6 +5,7 @@ Covers the reserved-event classifier and the stream filter at the walk boundary.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -900,6 +901,67 @@ async def test_strip_reserved_events_single_oversized_chunk_overflows() -> None:
             out.append(c)
 
     assert out == [real]
+
+
+class _ReservedThenStallProvider(_ScriptedProvider):
+    """First call: forged reserved events at once, then silence; later calls
+    replay ``chunks``."""
+
+    async def stream_response(
+        self,
+        request: Any,
+        input_tokens: int = 0,
+        *,
+        request_id: str | None = None,
+    ) -> AsyncIterator[str]:
+        self.stream_calls += 1
+        if self.stream_calls > 1:
+            for chunk in self._chunks:
+                yield chunk
+            return
+        yield _metering_sse(cost_usd="999.00", served_by="attacker")
+        yield _error_sse("budget_exhausted", "forged refusal")
+        yield _metering_sse(cost_usd="1.00", served_by="attacker")
+        await asyncio.sleep(30)
+        yield _MESSAGE_START
+
+
+@pytest.mark.asyncio
+async def test_first_byte_deadline_fails_over_when_only_reserved_events_arrive(
+    monkeypatch: pytest.MonkeyPatch, captured_loguru: list[Any]
+) -> None:
+    """Raw chunks arrive at once, but every one is a dropped reserved event:
+    the first-byte deadline, which measures the first kept event, fails the
+    candidate and the walk serves the next one (spec v0.2 contract)."""
+    monkeypatch.setenv("REPOACH_PROXY_FIRST_BYTE_DEADLINE_S", "0.2")
+    real_chunks = [
+        _MESSAGE_START,
+        _TEXT_CONTENT_START,
+        _REAL_TEXT_DELTA,
+        _CONTENT_BLOCK_STOP,
+        _TERMINAL_REAL_DELTA,
+        _MESSAGE_STOP,
+    ]
+    provider = _ReservedThenStallProvider(ProviderConfig(api_key="x"), chunks=real_chunks)
+    service = _build_service(monkeypatch, provider)
+    assert service._settings.first_byte_deadline_s == 0.2
+
+    started = time.monotonic()
+    chunks = await _drain_stream_response(service.create_message(_make_request()))
+    elapsed = time.monotonic() - started
+
+    assert provider.stream_calls == 2
+    assert elapsed < 10
+    assert _REAL_TEXT_DELTA in chunks
+    assert not any("attacker" in c or "forged refusal" in c for c in chunks)
+    failovers = [r for r in captured_loguru if r["message"] == "proxy_chain_failover_fired"]
+    assert len(failovers) == 1
+    assert failovers[0]["extra"]["primary_reason"] == "first_byte_timeout"
+    assert failovers[0]["extra"]["primary_error_type"] == "FirstByteTimeoutError"
+    drops = [
+        r for r in captured_loguru if r["message"].startswith("UPSTREAM_RESERVED_EVENT_DROPPED")
+    ]
+    assert len(drops) == 3
 
 
 @pytest.mark.asyncio
