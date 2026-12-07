@@ -48,6 +48,9 @@ class GitHub(Forge):
     Every root inline comment is one review thread; ``resolved`` maps the
     root ids resolved to who resolved them. Only ``MAINTAINER`` holds the
     ``maintain`` role; the permission of ``UNREADABLE`` cannot be read.
+    As on GitHub (measured on PR #408, 2026-12-08), ``GET
+    pulls/<N>/reviews/<id>/comments`` answers ``line: null``; only
+    ``GET pulls/<N>/comments`` carries the line.
     """
 
     def __init__(self, repo: Repo, head: str) -> None:
@@ -114,7 +117,11 @@ class GitHub(Forge):
             return GhResult(0, json.dumps({"id": review_id}), "", argv=args)
         if "/reviews/" in endpoint and endpoint.endswith("/comments"):
             review_id = int(endpoint.split("/")[-2])
-            listed = [c for c in self.inline if c.get("pull_request_review_id") == review_id]
+            listed = [
+                {**c, "line": None, "original_line": None}
+                for c in self.inline
+                if c.get("pull_request_review_id") == review_id
+            ]
             return GhResult(0, json.dumps(listed), "", argv=args)
         if endpoint.endswith(f"/pulls/{PR}/comments"):
             return GhResult(0, json.dumps([self.inline]), "", argv=args)
@@ -159,8 +166,9 @@ def _review(
     capsys: pytest.CaptureFixture[str],
     *,
     force: bool = False,
+    dry_run: bool = False,
 ) -> Review:
-    """Run a posting ``review pr 7`` from the checkout through ``forge``."""
+    """Run ``review pr 7`` from the checkout through ``forge``, posting unless ``dry_run``."""
     monkeypatch.chdir(repo.checkout)
     monkeypatch.setattr(review_cmds, "run_review", functools.partial(run_review, forge=forge))
     exit_code = 0
@@ -168,7 +176,7 @@ def _review(
     try:
         review_cmds.review_pr(
             PR,
-            dry_run=False,
+            dry_run=dry_run,
             forge_name=None,
             spec=None,
             provider=None,
@@ -180,6 +188,8 @@ def _review(
     except typer.Exit as exited:
         exit_code = exited.exit_code
     out, err = capsys.readouterr()
+    if dry_run:
+        return Review({}, err.splitlines(), exit_code)
     assert out, err
     return Review(json.loads(out), err.splitlines(), exit_code)
 
@@ -255,6 +265,36 @@ def test_a_replay_at_the_same_head_does_not_duplicate_an_open_thread(
     assert forge.roots() == [root]
     assert replay.payload["review_threads"]["unresolved"] == 1
     assert [entry["comment_id"] for entry in replay.payload["repost_skipped"]] == [str(root["id"])]
+
+
+def test_a_replay_that_posted_the_threads_records_them_and_the_next_replay_posts_nothing(
+    bench: tuple[Path, Repo, GitHub, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """AC12: the first posting run at H is a replay; its root posts hold the next replay back."""
+    db, repo, forge, head = bench
+
+    _review(repo, forge, monkeypatch, capsys, dry_run=True)
+    assert forge.roots() == []
+    forge = GitHub(repo, head)
+
+    first = _review(repo, forge, monkeypatch, capsys)
+
+    assert first.payload["cached"] is True
+    [root] = forge.roots()
+    assert first.payload["finding_posts"] == 1
+    [post] = fetch_finding_posts(db, PR)
+    assert (post.head_sha, post.comment_id) == (head, str(root["id"]))
+    forge.answer_and_resolve(root)
+
+    second = _review(repo, forge, monkeypatch, capsys)
+
+    assert second.payload["cached"] is True
+    assert forge.roots() == [root]
+    assert second.payload["finding_posts"] == 0
+    assert [entry["comment_id"] for entry in second.payload["repost_skipped"]] == [str(root["id"])]
+    assert second.payload["review_threads"]["unresolved"] == 0
 
 
 def test_a_forced_fresh_run_at_the_same_head_does_not_repost_a_resolved_thread(

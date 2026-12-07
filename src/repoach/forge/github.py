@@ -1060,7 +1060,13 @@ class GitHubForge:
     def _list_review_id_comments(self, pr_number: int, review_id: int) -> list[dict[str, object]]:
         """Return the inline comments belonging to one specific review.
 
-        Wraps ``GET /repos/.../pulls/{pr}/reviews/{review_id}/comments``.
+        Reads ``GET /repos/.../pulls/{pr}/comments`` (paged) and keeps the
+        entries whose ``pull_request_review_id`` is ``review_id``.
+        ``GET .../reviews/{review_id}/comments`` is not used: it answers
+        ``line: null`` (measured on PR #408, 2026-12-08), so no created
+        comment could be paired with its draft and no ``finding_posts``
+        row was written for a batched review (SP-REVIEW-NO-REPOST-REFUTED
+        0.6 D8).
 
         Args:
             pr_number: PR number.
@@ -1069,29 +1075,14 @@ class GitHubForge:
 
         Returns:
             JSON-decoded list, each entry carrying at least ``"id"``,
-            ``"path"``, ``"line"``; ``[]`` on any failure.
+            ``"path"``, ``"line"``; ``[]`` on any failure, logged by
+            :meth:`_list_review_comments`.
         """
-        res = self._run(
-            [
-                "api",
-                f"repos/:owner/:repo/pulls/{pr_number}/reviews/{review_id}/comments",
-            ]
-        )
-        if not res.ok:
-            return []
-        try:
-            data = json.loads(res.stdout) if res.stdout.strip() else []
-        except json.JSONDecodeError as exc:
-            _log.warning(
-                "gh_client.review_id_comments_decode_failed",
-                pr_number=pr_number,
-                review_id=review_id,
-                error=str(exc)[:200],
-            )
-            return []
-        if not isinstance(data, list):
-            return []
-        return data
+        return [
+            comment
+            for comment in self._list_review_comments(pr_number)
+            if _int_or_none(comment.get("pull_request_review_id")) == review_id
+        ]
 
     def _paginated(self, endpoint: str, *, number: int | None) -> list[object]:
         """GET a paginated array endpoint; raise :class:`ForgeError` on failure."""

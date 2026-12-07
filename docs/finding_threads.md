@@ -26,7 +26,11 @@ Where the ids come from, measured 2026-11-02:
 
 - GitHub's batched review (`POST pulls/<N>/reviews`) answers with the
   review id; the created comments and their ids are read back from
-  `GET pulls/<N>/reviews/<id>/comments`. A comment is paired with its
+  `GET pulls/<N>/comments`, keeping those whose `pull_request_review_id`
+  is that review. `GET pulls/<N>/reviews/<id>/comments` is not used: it
+  answers `line: null` (measured on PR #408, 2026-12-08), so no comment
+  could be paired and no batched post was recorded before
+  SP-REVIEW-NO-REPOST-REFUTED 0.6. A comment is paired with its
   draft on path, line and body. A comment posted alone
   (`POST pulls/<N>/comments`) answers with its own id. The REST answers
   carry no GraphQL thread node id (`PRRT_…`); the root comment id is

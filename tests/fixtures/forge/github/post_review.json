@@ -48,13 +48,15 @@
     {
       "args": [
         "api",
-        "repos/:owner/:repo/pulls/42/reviews/77/comments"
+        "--paginate",
+        "--slurp",
+        "repos/:owner/:repo/pulls/42/comments"
       ],
       "program": "gh",
       "returncode": 0,
       "stderr": "",
       "stdin": null,
-      "stdout": "[{\"id\": 8, \"body\": \"c1\", \"user\": {\"login\": \"repoach-bot\"}, \"created_at\": \"2026-10-19T10:00:00Z\", \"path\": \"a.py\", \"line\": 3, \"in_reply_to_id\": null}]"
+      "stdout": "[[{\"id\": 5, \"pull_request_review_id\": 76, \"body\": \"c0\", \"user\": {\"login\": \"repoach-bot\"}, \"created_at\": \"2026-10-19T09:00:00Z\", \"path\": \"a.py\", \"line\": 3, \"in_reply_to_id\": null}, {\"id\": 8, \"pull_request_review_id\": 77, \"body\": \"c1\", \"user\": {\"login\": \"repoach-bot\"}, \"created_at\": \"2026-10-19T10:00:00Z\", \"path\": \"a.py\", \"line\": 3, \"in_reply_to_id\": null}]]"
     }
   ],
   "case": "post_review",
