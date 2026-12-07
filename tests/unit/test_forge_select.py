@@ -267,6 +267,25 @@ def test_factory_drops_the_merge_actor_for_the_gitlab_forge(
     assert dropped["setting"] == "REPOACH_MERGE_ACTOR"
 
 
+def test_gitlab_forge_without_a_merge_actor_logs_no_drop_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SP-FORGE-MARKER-TRUST G2: with no ``REPOACH_MERGE_ACTOR`` there is no drop to report."""
+    _fake_binaries(monkeypatch, tmp_path, "gh", "glab")
+    monkeypatch.delenv("REPOACH_MERGE_ACTOR", raising=False)
+    monkeypatch.setenv("REPOACH_REVIEW_BOT_LOGIN", "token-user")
+    monkeypatch.setattr(forge_select, "_log", structlog.get_logger("forge.select.test"))
+    config._settings = None
+    root = _repo(tmp_path, "git@gitlab.com:o/r.git")
+
+    with capture_logs() as logs:
+        forge = select_forge(cwd=root)
+
+    assert isinstance(forge, GitLabForge)
+    assert forge._role_logins[MERGE_IDENTITY_ROLE] == ""
+    assert not [entry for entry in logs if entry["event"] == "forge.merge_actor_dropped"]
+
+
 def test_an_explicit_merge_username_override_reaches_the_gitlab_forge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

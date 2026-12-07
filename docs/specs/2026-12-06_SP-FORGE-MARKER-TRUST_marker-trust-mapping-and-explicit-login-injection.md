@@ -254,9 +254,11 @@ only.
   ``REPOACH_MERGE_ACTOR`` is set; the injected value is trusted.
   → ``tests/unit/test_forge_github.py::test_merge_login_is_injected_not_read_from_settings``
 - [ ] AC6: The factory injects ``REPOACH_MERGE_ACTOR`` into
-  ``GitHubForge``; for ``GitLabForge`` it drops it and logs the drop. →
+  ``GitHubForge``; for ``GitLabForge`` it drops it and logs the drop, and
+  logs nothing when it is unset. →
   ``tests/unit/test_forge_select.py::test_factory_injects_the_merge_actor_into_the_github_forge``,
-  ``tests/unit/test_forge_select.py::test_factory_drops_the_merge_actor_for_the_gitlab_forge``
+  ``tests/unit/test_forge_select.py::test_factory_drops_the_merge_actor_for_the_gitlab_forge``,
+  ``tests/unit/test_forge_select.py::test_gitlab_forge_without_a_merge_actor_logs_no_drop_warning``
 - [ ] AC7: The ``merge_username`` factory argument overrides
   ``REPOACH_MERGE_ACTOR``, and is the only way the factory gives GitLab a
   merge identity. →
