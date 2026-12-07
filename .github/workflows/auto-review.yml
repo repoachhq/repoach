@@ -554,18 +554,21 @@ jobs:
           # No step env carries them, so the agent CLI steps that handle
           # PR content can never inherit them.
           keys="$RUNNER_TEMP/job_proxy_provider.env"
-          umask 077
           # Remove the file on every exit path of this shell.
           trap 'rm -f "$keys"' EXIT
-          {
-            printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
-          } > "$keys"
+          # The subshell keeps umask 077 away from the proxy child.
+          (
+            umask 077
+            {
+              printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
+            } > "$keys"
+          )
           set +e
           JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
           rc=$?
@@ -1164,18 +1167,21 @@ jobs:
           # No step env carries them, so the agent CLI steps that handle
           # PR content can never inherit them.
           keys="$RUNNER_TEMP/job_proxy_provider.env"
-          umask 077
           # Remove the file on every exit path of this shell.
           trap 'rm -f "$keys"' EXIT
-          {
-            printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
-            printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
-          } > "$keys"
+          # The subshell keeps umask 077 away from the proxy child.
+          (
+            umask 077
+            {
+              printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
+            } > "$keys"
+          )
           set +e
           JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
           rc=$?

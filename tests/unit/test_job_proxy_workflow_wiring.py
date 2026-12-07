@@ -170,7 +170,9 @@ def _run_sidecar(
 
     The block runs as GitHub runs it (``bash -e``), with each secret
     expression replaced by a dummy value. The stub first copies the keys
-    file it was handed to ``seen_keys``, then executes ``stub``.
+    file it was handed to ``seen_keys``, records that file's mode and its
+    own umask in ``seen_modes``, then executes ``stub``. The step shell
+    starts with umask 022.
 
     Returns:
         The finished process and the temporary ``RUNNER_TEMP`` directory.
@@ -182,7 +184,10 @@ def _run_sidecar(
     runner_temp = tmp_path / "runner_temp"
     runner_temp.mkdir()
     (runner_temp / "job_proxy.sh").write_text(
-        f'cp "$JOB_PROXY_PROVIDER_ENV" "$RUNNER_TEMP/seen_keys"\n{stub}\n', encoding="utf-8"
+        'cp "$JOB_PROXY_PROVIDER_ENV" "$RUNNER_TEMP/seen_keys"\n'
+        '{ stat -c %a "$JOB_PROXY_PROVIDER_ENV"; umask; } > "$RUNNER_TEMP/seen_modes"\n'
+        f"{stub}\n",
+        encoding="utf-8",
     )
     (tmp_path / "chains.env").write_text("MODEL_SONNET=dummy/model\n", encoding="utf-8")
     (tmp_path / "step.sh").write_text(script, encoding="utf-8")
@@ -198,6 +203,7 @@ def _run_sidecar(
         text=True,
         check=False,
         timeout=60,
+        umask=0o022,
     )
     return result, runner_temp
 
@@ -228,11 +234,13 @@ def test_sidecar_step_succeeds_and_removes_keys_when_start_succeeds(
     tmp_path: Path, job: str
 ) -> None:
     """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC11: a successful ``start`` leaves no
-    keys file; only the ``review`` job also writes ``proxy_ready=true``."""
+    keys file; only the ``review`` job also writes ``proxy_ready=true``. The
+    keys file is 0600 and ``start`` keeps the step shell's own umask."""
     result, runner_temp = _run_sidecar(tmp_path, job, "exit 0")
     assert result.returncode == 0, result.stderr
     _assert_keys_were_handed_over_then_removed(runner_temp)
     assert _step_output(tmp_path) == _READY_OUTPUT[job]
+    assert (runner_temp / "seen_modes").read_text(encoding="utf-8").split() == ["600", "0022"]
 
 
 @pytest.mark.parametrize("job", _PROXY_JOBS)
