@@ -38,6 +38,7 @@ from repoach.llm_proxy.providers.antigravity import (
     AgyVersionError,
     AgyWorkdirError,
     AntigravityProvider,
+    agy_result_error,
     agy_version_problem,
     client,
     make_turn_workdir,
@@ -45,6 +46,11 @@ from repoach.llm_proxy.providers.antigravity import (
 )
 from repoach.llm_proxy.providers.antigravity import workdir as workdir_module
 from repoach.llm_proxy.providers.antigravity.client import AGY_LOG_PREFIX
+from repoach.llm_proxy.providers.antigravity.measure import (
+    AGY_MEASURE_STDERR_TAIL_CHARS,
+    AGY_MEASURE_STDOUT_TAIL_LINES,
+    measure_agy_failure,
+)
 from repoach.llm_proxy.providers.antigravity.workdir import AGY_WORKDIR_MARKERS
 from repoach.llm_proxy.providers.base import ProviderConfig
 from repoach.llm_proxy.providers.exceptions import (
@@ -1845,7 +1851,136 @@ async def test_antigravity_failure_measure_keeps_error_classes_unchanged(
     finally:
         logger.remove(sink_id)
     assert isinstance(exc, OutputCapExceededError)
-    assert exc.raw_error is not None
+    assert exc.raw_error == {
+        "returncode": 1,
+        "status": "ERROR",
+        "error": "max_output_tokens",
+        "stderr_tail": "",
+        "stdout_tail": "",
+        "stdout_lines": 1,
+    }
+
+
+def test_measure_agy_failure_drops_a_cut_event_line() -> None:
+    """A partial event left by a killed agy never reaches stdout_tail (G5/A2)."""
+    stdout = 'raw failure banner\n\n  {"event":"message","message":{"content":"model out'
+    m = measure_agy_failure(
+        returncode=-9, stdout=stdout, stderr="", result_payload=None, req_tag=""
+    )
+    assert m.stdout_tail == "raw failure banner"
+    assert m.stdout_lines == 3
+
+
+def test_measure_agy_failure_caps_stdout_tail_line_count() -> None:
+    """stdout_tail keeps only the last AGY_MEASURE_STDOUT_TAIL_LINES non-event lines."""
+    stdout = "\n".join(f"line {index}" for index in range(AGY_MEASURE_STDOUT_TAIL_LINES + 5))
+    m = measure_agy_failure(returncode=1, stdout=stdout, stderr="", result_payload=None, req_tag="")
+    kept = m.stdout_tail.splitlines()
+    assert len(kept) == AGY_MEASURE_STDOUT_TAIL_LINES == 20
+    assert kept[0] == "line 5"
+    assert kept[-1] == "line 24"
+
+
+def test_measure_agy_failure_handles_empty_and_unicode_output() -> None:
+    """Empty output, an unknown exit status and non-ASCII text survive the JSON log line."""
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        empty = measure_agy_failure(
+            returncode=None, stdout="", stderr="", result_payload=None, req_tag=""
+        )
+        accented = measure_agy_failure(
+            returncode=1,
+            stdout="",
+            stderr="trousseau verrouillé 🔒",
+            result_payload={"status": "ERROR", "error": "quota épuisé — 配额"},
+            req_tag="",
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert empty.as_dict() == {
+        "returncode": None,
+        "status": None,
+        "error": None,
+        "stderr_tail": "",
+        "stdout_tail": "",
+        "stdout_lines": 0,
+    }
+    assert accented.error == "quota épuisé — 配额"
+    assert accented.stderr_tail == "trousseau verrouillé 🔒"
+    logged = [json.loads(message[message.index("{") :]) for message in messages]
+    assert logged == [empty.as_dict(), accented.as_dict()]
+
+
+_AGY_SECRETS = (
+    "4/0AbCdEfOauthCode",
+    "ya29.a0AfB_accessToken",
+    "1//0gRefreshTokenValue_abcdefghij",
+    "AIza" + "k" * 35,
+    "bearerCredential123",
+    "someone@example.com",
+    "hunter2pass",
+)
+_AGY_SECRET_TEXT = (
+    "visit https://accounts.example.com/auth?code=4/0AbCdEfOauthCode&state=x "
+    "token ya29.a0AfB_accessToken refresh 1//0gRefreshTokenValue_abcdefghij "
+    f"key {'AIza' + 'k' * 35} Authorization: Bearer bearerCredential123 "
+    "account someone@example.com proxy http://user:hunter2pass@proxy.example.com"
+)
+_AGY_SECRET_RESULT = {
+    "event": "result",
+    "result": {"status": "ERROR", "response": "", "error": _AGY_SECRET_TEXT},
+}
+
+
+@pytest.mark.parametrize(
+    ("lines", "stderr", "exit_code"),
+    [
+        ([_AGY_SECRET_RESULT], "", 1),
+        ([_AGY_SECRET_RESULT], "", 0),
+        ([_AGY_SECRET_TEXT], _AGY_SECRET_TEXT, 3),
+        ([_AGY_SECRET_TEXT], "", 3),
+        ([_AGY_SECRET_TEXT], _AGY_SECRET_TEXT, 0),
+    ],
+)
+async def test_antigravity_failure_text_is_redacted_everywhere(
+    fake_agy: FakeAgy, lines: list[Any], stderr: str, exit_code: int
+) -> None:
+    """AC7: no secret reaches the log, raw_error, the exception message or the SSE."""
+    provider = _provider(fake_agy)
+    fake_agy.configure(lines=lines, stderr=stderr, exit_code=exit_code)
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        emitted, exc = await _collect_until_error(provider, make_request())
+    finally:
+        logger.remove(sink_id)
+
+    surfaces = "\n".join([*messages, json.dumps(exc.raw_error), str(exc), *emitted])
+    assert [secret for secret in _AGY_SECRETS if secret in surfaces] == []
+    assert "https://accounts.example.com/auth?***" in str(exc)
+    assert any(message.startswith("ANTIGRAVITY_FAILURE_MEASURE:") for message in messages)
+
+
+def test_measure_agy_failure_redacts_before_capping() -> None:
+    """A secret straddling the cap is masked whole, not cut into a readable remainder."""
+    stderr = "ya29." + "t" * 40 + " " + "x" * (AGY_MEASURE_STDERR_TAIL_CHARS - 20)
+    m = measure_agy_failure(returncode=1, stdout="", stderr=stderr, result_payload=None, req_tag="")
+    assert "ttt" not in m.stderr_tail
+
+
+@pytest.mark.parametrize("error_text", ["max_output_tokens", "quota exceeded"])
+def test_agy_result_error_without_measurement_keeps_payload_raw_error(error_text: str) -> None:
+    """Without a measurement the output cap carries the payload, a plain error nothing."""
+    payload = {"status": "ERROR", "error": error_text}
+    error = agy_result_error(payload, None)
+    if error_text == "max_output_tokens":
+        assert type(error) is OutputCapExceededError
+        assert error.raw_error == payload
+    else:
+        assert type(error) is ProviderError
+        assert error.raw_error is None
 
 
 def test_antigravity_modules_import_no_private_name_from_another_module() -> None:
