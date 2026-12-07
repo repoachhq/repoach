@@ -276,6 +276,10 @@ only.
 - [ ] AC12: An empty ``merge_username`` override disables
   ``REPOACH_MERGE_ACTOR``. →
   ``tests/unit/test_forge_select.py::test_an_empty_merge_username_override_disables_the_environment_actor``
+- [ ] AC13: The GitLab upsert of the merge-attempts note edits the
+  oldest of the bot's and the merge identity's, deletes the other and
+  leaves a stranger's. →
+  ``tests/unit/test_forge_marked_comments.py::test_gitlab_upsert_attempt_keeps_oldest_when_bot_and_merge_identity_both_commented``
 
 ## Open Questions
 

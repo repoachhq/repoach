@@ -300,6 +300,35 @@ def test_an_empty_bot_login_trusts_no_marker_on_either_forge(tmp_path: Path) -> 
         assert forge.find_marked_comment(PR, ARCHIVE_MARKER) is None, kind
 
 
+@pytest.mark.parametrize(
+    ("oldest_author", "newer_author"),
+    [(BOT, MERGE_ID), (MERGE_ID, BOT)],
+    ids=["bot-oldest", "merge-identity-oldest"],
+)
+def test_gitlab_upsert_attempt_keeps_oldest_when_bot_and_merge_identity_both_commented(
+    oldest_author: str, newer_author: str, tmp_path: Path
+) -> None:
+    """SP-FORGE-MARKER-TRUST D3: the GitLab upsert trusts both identities.
+
+    The oldest merge-attempts note is edited whoever wrote it, the other
+    trusted one is deleted, and a stranger's older note bearing the marker
+    is left as it was.
+    """
+    store = Store()
+    stranger = store.add(f"{MERGE_ATTEMPTS_MARKER}\nstranger", author="mallory")
+    oldest = store.add(f"{MERGE_ATTEMPTS_MARKER}\nfirst", author=oldest_author)
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nsecond", author=newer_author)
+    forge = _forge("glab", tmp_path, store, merge=MERGE_ID)
+
+    kept = forge.upsert_marked_comment(PR, MERGE_ATTEMPTS_MARKER, "attempts")
+
+    assert kept.id == oldest
+    assert [(c["id"], c["body"], c["author"]) for c in store.comments] == [
+        (stranger, f"{MERGE_ATTEMPTS_MARKER}\nstranger", "mallory"),
+        (oldest, f"{MERGE_ATTEMPTS_MARKER}\nattempts", oldest_author),
+    ]
+
+
 def test_gitlab_note_without_author_never_trusted(tmp_path: Path) -> None:
     """A note with an empty author carries no marker, the merge-attempts one included."""
     store = Store()
