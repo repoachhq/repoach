@@ -23,13 +23,14 @@ from repoach.forge.github import ArchiveFetch, GhResult, GitHubForge
 
 _MARKER = ARCHIVE_MARKER
 _ARCHIVE_BODY = f'{_MARKER}\n### archive\n```json\n{{"final_verdict": "APPROVE"}}\n```'
+_BOT_LOGIN = "github-actions[bot]"
 
 
 class _CannedGitHubForge(GitHubForge):
     """GitHubForge whose ``_run`` returns a single canned :class:`GhResult`."""
 
-    def __init__(self, canned: GhResult) -> None:
-        super().__init__()
+    def __init__(self, canned: GhResult, *, bot_login: str = _BOT_LOGIN) -> None:
+        super().__init__(bot_login=bot_login)
         self._canned = canned
 
     def _run(self, args: list[str]) -> GhResult:
@@ -63,9 +64,8 @@ def test_absent_marker_yields_both_none() -> None:
 def test_found_marker_yields_body_without_error() -> None:
     import json
 
-    bot_login = GitHubForge().bot_username
     stdout = json.dumps(
-        [[{"body": "noise"}, {"body": _ARCHIVE_BODY, "user": {"login": bot_login}}]]
+        [[{"body": "noise"}, {"body": _ARCHIVE_BODY, "user": {"login": _BOT_LOGIN}}]]
     )
     cli = _CannedGitHubForge(_result(0, stdout=stdout))
     fetch = cli._fetch_archive_comment_with_status(42)
@@ -87,9 +87,8 @@ def test_legacy_fetch_delegates_to_sibling() -> None:
 
     failing = _CannedGitHubForge(_result(1, stderr="HTTP 502"))
     assert failing._fetch_archive_comment(42) is None
-    bot_login = GitHubForge().bot_username
     found = _CannedGitHubForge(
-        _result(0, stdout=json.dumps([[{"body": _ARCHIVE_BODY, "user": {"login": bot_login}}]]))
+        _result(0, stdout=json.dumps([[{"body": _ARCHIVE_BODY, "user": {"login": _BOT_LOGIN}}]]))
     )
     assert found._fetch_archive_comment(42) == _ARCHIVE_BODY
 

@@ -75,6 +75,12 @@ from ..core.anthropic_keys import (
 from ..core.config import configured_env_value
 from ..core.logging import get_logger
 from ..core.sqlite_schema_init import ensure_schema_created
+from ..llm_proxy.budget_refusals import (
+    BUDGET_REFUSALS,
+    REFUSAL_BUDGET_EXHAUSTED,
+    REFUSAL_LEDGER_UNWRITABLE,
+    REFUSAL_UNPRICED_MODEL,
+)
 from ..project.config import (
     BUDGET_ENV_NAMES,
     BUDGET_ENV_ONLY_VAR,
@@ -101,15 +107,23 @@ with ``api.anthropic.com`` as its base URL under another name is reserved,
 recorded and refused like ``anthropic/*``.
 """
 
-CHARS_PER_TOKEN = Decimal("3.2")
-"""Characters per prompt token the estimate assumes (above the ``cl100k_base`` count on code and prose)."""
+CHARS_PER_TOKEN = Decimal("3.0")
+"""Characters per prompt token the estimate assumes (calibrated 2026-12-06, amendment 0.14).
 
-ESTIMATOR_NAME = "ceil(chars / 3.2)"
+The ``cl100k_base`` count runs at 3.221 characters per token at the densest
+of 1114 repository files of the shapes a review sends (minified-text
+shapes such as base64 or CJK go lower and no character ratio covers them),
+so 3.0 keeps the estimate an upper bound with a 7 % margin on that corpus.
+"""
+
+ESTIMATOR_NAME = "ceil(chars / 3.0)"
 """The name of the one prompt-token estimator of repoach (D2), computed by :func:`estimate_prompt_tokens`.
 
-The guard needs an upper bound, so the rule is a character ratio pinned
-above the ``cl100k_base`` count on five repository files; no
-``count_tokens`` round-trip is made.
+The guard needs an upper bound, so the rule is a character ratio calibrated
+on 2026-12-06 against the vendor tokenizer (``cl100k_base``, the oracle of
+:func:`~repoach.llm_proxy.core.anthropic.tokens.get_token_count`) over 1114
+repository files plus the five fixture prompts; no ``count_tokens``
+round-trip is made.
 """
 
 DEFAULT_WARN_RATIO = 0.8
@@ -118,17 +132,6 @@ BUDGET_DB_PATH_VAR = "REPOACH_BUDGET_DB_PATH"
 """Pins the ``anthropic_spend`` database; both routes naming one file share one total (A2)."""
 
 WORKSPACE_HEADER = "anthropic-workspace-id"
-
-REFUSAL_BUDGET_EXHAUSTED = "budget_exhausted"
-REFUSAL_UNPRICED_MODEL = "unpriced_model"
-REFUSAL_LEDGER_UNWRITABLE = "budget_ledger_unwritable"
-
-BUDGET_REFUSALS: tuple[str, ...] = (
-    REFUSAL_BUDGET_EXHAUSTED,
-    REFUSAL_UNPRICED_MODEL,
-    REFUSAL_LEDGER_UNWRITABLE,
-)
-"""Every reason a metered call is refused before dispatch."""
 
 UPPER_BOUND_NOTE = "upper bound, call incomplete"
 """The end of the ``price_source`` of a row recorded at its upper bound (D11, :func:`record_upper_bound`)."""

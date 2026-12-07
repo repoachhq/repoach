@@ -26,6 +26,7 @@ from loguru import logger
 from ...llm.capability import CAPABILITY_TO_ALIAS
 from ..metering import METERING_EVENT
 from ..routing.breaker import SUBSCRIPTION_EXHAUSTED
+from ..sse import decode_sse_data, parse_sse_fields, split_sse_events
 from .models.agent_v1 import (
     AgentError,
     AgentRequest,
@@ -56,6 +57,7 @@ from .models.anthropic import (
 from .models.anthropic import (
     Tool as AnthropicTool,
 )
+from .models.reserved import GATEWAY_ERROR_TYPES
 from .services import ChainHeldError, ClaudeProxyService
 
 _CAPABILITY_TO_ANTHROPIC_MODEL: dict[str, str] = {
@@ -70,10 +72,8 @@ The gateway returned an empty ``end_turn`` for it on #288 (``AGENT_DISPATCH
 stop_reason=end_turn tokens=0 n_text_blocks=0``); the reviewer then asked
 again, at $2.16 a try. An ``error`` response with this code tells it not to."""
 
-BUDGET_ERROR_CODES: frozenset[str] = frozenset(
-    {"budget_exhausted", "unpriced_model", "budget_ledger_unwritable"}
-)
-"""Terminal stream error types of a metered hop refused under ``on_exhausted = refuse``."""
+BUDGET_ERROR_CODES: frozenset[str] = GATEWAY_ERROR_TYPES
+"""Terminal stream error types of a metered hop refused under ``on_exhausted = refuse`` (reserved: the walk never relays them from an upstream stream, SP-STRIP-RESERVED-EVENTS)."""
 
 ANTHROPIC_TO_AGENT_STOP: dict[str, StopReason] = {
     "end_turn": "end_turn",
@@ -302,7 +302,7 @@ async def aggregate_sse_stream(
 
     async for chunk in body_iterator:
         text = chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
-        for raw_event in _split_sse_events(text):
+        for raw_event in split_sse_events(text):
             data = _parse_sse_data(raw_event)
             if not data:
                 continue
@@ -397,25 +397,26 @@ async def aggregate_sse_stream(
     }
 
 
-def _split_sse_events(text: str) -> list[str]:
-    """Split a chunk of SSE text into individual ``event:.../data:...`` blocks."""
-    return [block.strip() for block in text.split("\n\n") if block.strip()]
-
-
 def _parse_sse_data(raw_event: str) -> dict[str, Any] | None:
-    """Extract the JSON ``data:`` payload from one SSE event block."""
-    for line in raw_event.splitlines():
-        if line.startswith("data:"):
-            payload = line[len("data:") :].strip()
-            if not payload or payload == "[DONE]":
-                return None
-            try:
-                parsed = json.loads(payload)
-            except json.JSONDecodeError:
-                logger.debug("agent_dispatcher.sse_parse_skip payload={}", payload[:120])
-                return None
-            return parsed if isinstance(parsed, dict) else None
-    return None
+    """Return the JSON object one SSE block's data payload carries, else None.
+
+    The block is read with :func:`~repoach.llm_proxy.sse.parse_sse_fields`
+    and :func:`~repoach.llm_proxy.sse.decode_sse_data`, the parser the walk's
+    reserved-event filter classifies blocks with, so nothing read here as
+    metering or a budget refusal can have been relayed by that filter
+    (SP-STRIP-RESERVED-EVENTS v0.3).
+
+    Args:
+        raw_event: One SSE block.
+
+    Returns:
+        The decoded object, or None for no data, ``[DONE]`` or a payload
+        that is not a JSON object (logged at debug level).
+    """
+    decoded = decode_sse_data(parse_sse_fields(raw_event))
+    if decoded.error is not None:
+        logger.debug("agent_dispatcher.sse_parse_skip error={}", decoded.error[:120])
+    return decoded.payload
 
 
 def translate_content_blocks(blocks: list[dict[str, Any]]) -> list[Any]:

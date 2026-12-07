@@ -108,6 +108,21 @@ def test_smoke_script_checks_the_four_commands_and_the_pin() -> None:
         assert needle in text, needle
 
 
+def test_smoke_script_makes_its_scratch_tree_private_before_creating_it() -> None:
+    """pipx >= 1.19 refuses a PIPX_HOME whose path is group- or other-writable.
+
+    A runner with umask 002 made ``$work/pipx/venvs`` 0775 and every
+    wheel-smoke run failed with "Another account can change"; the script
+    sets ``umask 077`` before ``mktemp -d`` and every ``mkdir``.
+    """
+    lines = [line.strip() for line in _SCRIPT.read_text(encoding="utf-8").splitlines()]
+    assert "umask 077" in lines
+    umask_at = lines.index("umask 077")
+    creators = [i for i, line in enumerate(lines) if "mktemp" in line or line.startswith("mkdir")]
+    assert creators
+    assert all(umask_at < i for i in creators)
+
+
 def test_no_workflow_checks_out_a_sparse_tree() -> None:
     for path in sorted((_ROOT / ".github" / "workflows").glob("*.yml")):
         assert "sparse-checkout" not in path.read_text(encoding="utf-8"), path.name

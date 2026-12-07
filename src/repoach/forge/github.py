@@ -36,7 +36,7 @@ from ..core.config import get_settings
 from ..core.logging import get_logger
 from .protocol import (
     ARCHIVE_MARKER,
-    MERGE_ATTEMPTS_MARKER,
+    MERGE_IDENTITY_ROLE,
     BranchProtection,
     CheckRun,
     CheckStatus,
@@ -62,6 +62,7 @@ from .protocol import (
     edited_since,
     maintainer_candidate,
     marked_body,
+    marker_author,
     trusted,
     unnumbered_write,
     write_barrier,
@@ -564,10 +565,10 @@ class GitHubForge:
         cwd: Path | None = None,
         gh_path: str | None = None,
         timeout_s: int = 60,
-        bot_login: str | None = None,
+        bot_login: str = "",
         read_only: bool = False,
         refusal: WriteRefusal = WriteRefusal.POSTING_DISABLED,
-        merge_login: str | None = None,
+        merge_login: str = "",
     ) -> None:
         """Initialise the wrapper.
 
@@ -579,24 +580,28 @@ class GitHubForge:
             timeout_s: Per-call timeout.
             bot_login: The GitHub login trust-bearing markers must be
                 authored by to be honoured (SP-EVIDENCE-SENTINEL-AUTHOR).
-                Defaults to :attr:`~repoach.core.config.Settings.review_bot_login`
-                when omitted, so production call sites need no change.
+                Injected by the caller — the factory
+                :func:`repoach.forge.select.select_forge` resolves it —
+                because this constructor never reads global settings.
+                Empty trusts no marker, ``merge_login`` included
+                (fail-closed).
             read_only: Refuse every write from the start
                 (SP-DRY-RUN-NEVER-POSTS); :attr:`barrier` can also be
                 closed later.
             refusal: The reason a ``read_only`` handle names.
-            merge_login: The merge identity's login, trusted beside
-                ``bot_login`` for :data:`~repoach.forge.protocol.MERGE_ATTEMPTS_MARKER`
-                only (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). Defaults
-                to :attr:`~repoach.core.config.Settings.merge_actor`; empty
-                trusts nobody new.
+            merge_login: The merge identity's login, injected beside
+                ``bot_login``; trusted for the marker that
+                :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to
+                :data:`~repoach.forge.protocol.MERGE_IDENTITY_ROLE`, and
+                for no other (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9).
+                Empty trusts nobody new (fail-closed).
         """
         self._barrier = ForgeWriteBarrier(refusal if read_only else None)
         self._cwd = cwd or Path.cwd()
         self._gh = gh_path or shutil.which("gh") or shutil.which(str(Path.home() / ".local/bin/gh"))
         self._timeout = timeout_s
-        self._bot_login = bot_login if bot_login is not None else get_settings().review_bot_login
-        self._merge_login = merge_login if merge_login is not None else get_settings().merge_actor
+        self._bot_login = bot_login
+        self._role_logins: dict[str, str] = {MERGE_IDENTITY_ROLE: merge_login}
         self._protection_cache: dict[str, BranchProtection] = {}
         self.merge_status_retry_s = 2.0
 
@@ -624,30 +629,20 @@ class GitHubForge:
         """Every write :attr:`barrier` refused, in order."""
         return self._barrier.refused
 
-    def _is_trusted_author(self, comment: object) -> bool:
-        """True when a raw comment payload was authored by :attr:`bot_username`.
-
-        Fails closed: an empty/unresolvable :attr:`bot_username` never
-        matches, and a missing/null author never matches — a missing
-        identity must never widen trust (SP-EVIDENCE-SENTINEL-AUTHOR).
-        """
-        return bool(self._bot_login) and comment_author_login(comment) == self._bot_login
-
     def _is_marker_author(self, comment: object, marker: str) -> bool:
         """True when a raw comment payload may carry ``marker``.
 
-        The review bot may carry every marker. The merge identity may carry
-        :data:`~repoach.forge.protocol.MERGE_ATTEMPTS_MARKER` alone: the
-        merge lanes write that comment with its token, and it never vouches
-        for a review verdict (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9).
-        An empty merge identity matches nobody.
+        Delegates to :func:`~repoach.forge.protocol.marker_author` with
+        the role logins injected at construction: the review bot may
+        carry every marker; the merge identity may carry only the marker
+        :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to
+        :data:`~repoach.forge.protocol.MERGE_IDENTITY_ROLE` — the merge
+        lanes write that comment with its token, and it never vouches for
+        a review verdict (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). An
+        empty login matches nobody (fail-closed).
         """
-        if self._is_trusted_author(comment):
-            return True
-        return (
-            marker == MERGE_ATTEMPTS_MARKER
-            and bool(self._merge_login)
-            and comment_author_login(comment) == self._merge_login
+        return marker_author(
+            self._bot_login, comment_author_login(comment) or "", marker, self._role_logins
         )
 
     def is_trusted_author(self, comment: Comment) -> bool:
@@ -1216,7 +1211,7 @@ class GitHubForge:
         for c in comments:
             if not isinstance(c, dict) or not carries_marker(c.get("body") or "", ARCHIVE_MARKER):
                 continue
-            if not self._is_trusted_author(c):
+            if not self._is_marker_author(c, ARCHIVE_MARKER):
                 continue
             cid = c.get("id")
             if isinstance(cid, int):
@@ -1353,7 +1348,9 @@ class GitHubForge:
         for c in comments:
             comment = c if isinstance(c, dict) else {}
             body = comment.get("body") or ""
-            if carries_marker(body, ARCHIVE_MARKER) and self._is_trusted_author(comment):
+            if carries_marker(body, ARCHIVE_MARKER) and self._is_marker_author(
+                comment, ARCHIVE_MARKER
+            ):
                 return ArchiveFetch(body=body, api_error=None)
         return ArchiveFetch(body=None, api_error=None)
 

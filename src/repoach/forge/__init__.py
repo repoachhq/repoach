@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from .protocol import (
     ARCHIVE_MARKER,
+    MARKER_TRUST_ROLES,
+    MERGE_ATTEMPTS_MARKER,
+    MERGE_IDENTITY_ROLE,
     BranchProtection,
     CheckRun,
     CheckStatus,
@@ -32,12 +35,17 @@ from .protocol import (
     ReviewDraft,
     ReviewThread,
     WriteRefusal,
+    marker_author,
+    marker_trust_logins,
 )
 from .runner import CommandResult
 from .select import merge_preferences, select_forge
 
 __all__ = [
     "ARCHIVE_MARKER",
+    "MARKER_TRUST_ROLES",
+    "MERGE_ATTEMPTS_MARKER",
+    "MERGE_IDENTITY_ROLE",
     "BranchProtection",
     "CheckRun",
     "CheckStatus",
@@ -62,6 +70,8 @@ __all__ = [
     "ReviewDraft",
     "ReviewThread",
     "WriteRefusal",
+    "marker_author",
+    "marker_trust_logins",
     "merge_preferences",
     "select_forge",
 ]
