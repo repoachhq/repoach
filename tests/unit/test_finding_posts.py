@@ -738,6 +738,26 @@ def test_a_thread_on_another_forge_holds_nothing_back(tmp_path: Path) -> None:
     assert (split.to_post, split.skipped, split.released) == ([GUARD], [], [])
 
 
+def test_without_a_head_sha_nothing_is_held_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED: with no head the outcome is kept whole and no thread is read."""
+    db = tmp_path / "review.db"
+    _split(db)
+    forge = ThreadForge(OPEN_41)
+    outcome = _outcome(BotRole.SENTINEL, [GUARD])
+    team = _team()
+
+    kept = ReviewTeamOrchestrator(forge=forge, db_path=db)._hold_back_reposts(
+        pr_number=PR,
+        outcome=outcome,
+        head_sha=None,
+        team=team,
+        threads=RepostThreadCheck(forge, pr_number=PR),
+    )
+
+    assert kept == outcome
+    assert (team.repost_skipped, team.repost_lines, forge.thread_reads) == ([], [], 0)
+
+
 def test_a_nit_digest_row_holds_nothing_back(tmp_path: Path) -> None:
     """SP-REVIEW-NO-REPOST-REFUTED 0.2 D1: a digest row is not a thread, the comment is posted."""
     db = tmp_path / "review.db"
