@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-NO-REPOST-REFUTED
 title: A later run at the same head does not repost a finding whose thread is open or was resolved by the bot or a maintainer
-version: 0.4
+version: 0.5
 status: approved
 author: agent
 created: 2026-12-07
@@ -92,6 +92,14 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   resolved by an unreported login`; `thread not listed by the forge`;
   `review threads unreadable: <error>`. Fail-safe: a resolution whose
   author cannot be shown to count never suppresses a finding.
+- D7. **Every root counts** (0.5). A released finding is posted again
+  at `H`, so it then has two or more root posts at `H` on the run's
+  forge. Each of them is judged by D6: the comment is held back when
+  any one holds (the skipped entry names that thread), and posted
+  again only when every one releases it, with one `repost released`
+  line per thread and its reason. Judging only the first root would
+  let an old released thread hide a newer open or maintainer-resolved
+  one, and every later run at `H` would post the finding again.
 
 ## Goals
 
@@ -216,6 +224,9 @@ unresolved threads for it.
 - The comment joins no finding (off the diff, F4) → posted as today.
 - `head_sha` unknown (per-comment fallback path) → nothing held back.
 - Two reviewers raise the same finding in one run → both posted (NG6).
+- Two root posts at `H` after a release: one released, the newer one
+  open or resolved by a maintainer → held back (D7); both release →
+  posted, one released line per thread.
 
 ### Failure scenarios
 
@@ -242,10 +253,10 @@ flowchart TD
     J -->|no| P[posted as today]
     J -->|yes| R{finding has a root post at H?}
     R -->|no| P
-    R -->|yes| T{its thread on the forge}
-    T -->|open| S[held back: JSON, stderr, log; no write]
-    T -->|resolved by the bot or a maintainer| S
-    T -->|resolved by anyone else, or unreadable| L[posted, released line named]
+    R -->|yes| T{each root's thread on the forge, D7}
+    T -->|any one open| S[held back: JSON, stderr, log; no write]
+    T -->|any one resolved by the bot or a maintainer| S
+    T -->|every one resolved by anyone else, or unreadable| L[posted, one released line per thread]
 ```
 
 ## Acceptance Criteria
@@ -282,9 +293,16 @@ flowchart TD
   tester: OperationalError` is printed —
   `pytest -q tests/integration/test_no_repost_at_same_head.py::test_an_unreadable_ledger_posts_the_comment_and_names_the_failure`.
 - [x] AC10 (D6): the split holds back on a maintainer's resolution and
-  releases, named, on a non-maintainer's, an unreadable permission or
-  unreadable threads; a comment joining no finding keeps its order —
-  `pytest -q tests/unit/test_finding_posts.py -k "resolved_by_a_maintainer or resolved_by_a_non_maintainer or unreadable_resolver_permission or unreadable_review_threads or mixed_list"`.
+  on the bot's, and releases, named, on a non-maintainer's, an
+  unreported resolver login, an unreadable permission, a thread the
+  forge no longer lists or unreadable threads; a comment joining no
+  finding keeps its order —
+  `pytest -q tests/unit/test_finding_posts.py -k "resolved_by_a_maintainer or resolved_by_the_bot or resolved_by_a_non_maintainer or unreported_login or unreadable_resolver_permission or no_longer_lists or unreadable_review_threads or mixed_list"`.
+- [x] AC11 (G1, D7): post at `H`, the PR author resolves → the replay
+  at `H` posts a second thread; a maintainer resolves that one → a
+  third run at `H` posts nothing, `repost_skipped` names the second
+  thread and unresolved stays 0 —
+  `pytest -q tests/integration/test_no_repost_at_same_head.py::test_a_third_run_after_a_release_does_not_repost_while_the_new_thread_holds`.
 
 ## Open Questions
 
@@ -319,3 +337,8 @@ flowchart TD
   head is a known limitation (L1).
 - 0.4 (2026-12-07): a root post holds a repost back only on the forge of
   the current run, so one ledger serving two forges never silences a post.
+- 0.5 (2026-12-07): every root post of a finding at `H` is judged, not
+  only the first recorded one (D7, AC11). A release leaves two roots at
+  `H`; with 0.4 the old released thread hid a newer holding one and
+  each later run posted the finding again. AC10 also covers the bot's
+  own resolution, an unreported resolver login and an unlisted thread.
