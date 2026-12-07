@@ -60,6 +60,7 @@ from dataclasses import dataclass
 from loguru import logger
 
 from ..metering import METERING_EVENT
+from ..sse import SSE_EVENT_SEPARATOR, decode_json_object, decode_sse_data, parse_sse_fields
 from .models.reserved import GATEWAY_ERROR_TYPES
 
 
@@ -520,14 +521,6 @@ async def peek_for_content(
     )
 
 
-_SSE_LINE_ENDING = re.compile(r"\r\n|\r|\n")
-"""One SSE line terminator: CRLF, LF, or CR — the only line breaks the SSE spec defines."""
-
-_RESERVED_EVENT_SEPARATOR = re.compile(r"(?>(?:\r\n|\r|\n)){2,}")
-"""An SSE event separator: a blank line, i.e. two or more consecutive line terminators
-(any mix of CRLF, LF, CR). The atomic group keeps a CRLF a single terminator, so one
-``\\r\\n`` is never misread as two."""
-
 _SEPARATOR_LOOKBACK_CHARS = 3
 """How far before the old end of the buffer the separator scan resumes.
 
@@ -583,19 +576,6 @@ contains one of them is reserved under the first one it contains."""
 
 
 @dataclass(frozen=True)
-class _DecodedData:
-    """Outcome of decoding one SSE ``data`` payload.
-
-    Attributes:
-        payload: The decoded JSON object, or None when the text is not one.
-        error: Why the text is not a JSON object, or None when it is.
-    """
-
-    payload: dict | None
-    error: str | None
-
-
-@dataclass(frozen=True)
 class _BlockVerdict:
     """Classification of one SSE block.
 
@@ -607,25 +587,6 @@ class _BlockVerdict:
 
     reason: str | None
     malformed: str | None
-
-
-def _decode_data(text: str) -> _DecodedData:
-    """Decode one SSE ``data`` payload into a JSON object.
-
-    Args:
-        text: The payload, ``data:`` prefixes removed.
-
-    Returns:
-        The object, or the reason the text is not one. The decode error is
-        returned, not swallowed: :func:`strip_reserved_events` logs it.
-    """
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
-        return _DecodedData(payload=None, error=f"JSONDecodeError: {exc}")
-    if not isinstance(parsed, dict):
-        return _DecodedData(payload=None, error=f"not a JSON object: {type(parsed).__name__}")
-    return _DecodedData(payload=parsed, error=None)
 
 
 def _payload_reason(event_name: str | None, payload: dict) -> str | None:
@@ -653,10 +614,18 @@ def _payload_reason(event_name: str | None, payload: dict) -> str | None:
 def _classify_block(block: str) -> _BlockVerdict:
     """Classify one SSE block, failing closed on what cannot be decoded.
 
-    The block is reserved when its ``event:`` field is ``repoach_metering``,
-    when its joined ``data`` payload or any single ``data:`` line decodes to
-    a reserved event, or when the joined payload is not a JSON object and the
-    block text contains a reserved marker (SP-STRIP-RESERVED-EVENTS v0.2).
+    The block is read with :func:`~repoach.llm_proxy.sse.parse_sse_fields`
+    and :func:`~repoach.llm_proxy.sse.decode_sse_data`, the parser the agent
+    dispatcher reads it with, so the payload classified here is the one the
+    dispatcher interprets (SP-STRIP-RESERVED-EVENTS v0.3). The block is
+    reserved when its ``event`` field is ``repoach_metering``, when its data
+    payload or any single ``data`` value decodes to a reserved event, when
+    the payload is not a JSON object and the block text contains a reserved
+    marker (v0.2), or when a line that is not a ``data`` field contains one
+    (v0.3): an ``event`` value, or a line a conformant client ignores but a
+    lenient one may read as data, such as `` data:`` after a leading space,
+    tab or form feed, or ``data:`` after a U+2028 inside an ``event`` line.
+    A legitimate upstream carries text only in ``data`` values.
 
     Args:
         block: One complete SSE event, separator included.
@@ -664,36 +633,47 @@ def _classify_block(block: str) -> _BlockVerdict:
     Returns:
         The reserved type (or None) and why the joined payload is malformed.
     """
-    event_name: str | None = None
-    data_lines: list[str] = []
-    for line in _SSE_LINE_ENDING.split(block):
-        if line.startswith("event:"):
-            event_name = line[len("event:") :].strip()
-        elif line.startswith("data:"):
-            data_lines.append(line[len("data:") :].strip())
-    raw_data = "\n".join(data_lines)
-    malformed: str | None = None
-    if raw_data and raw_data != "[DONE]":
-        joined = _decode_data(raw_data)
-        malformed = joined.error
-        if joined.payload is not None:
-            reason = _payload_reason(event_name, joined.payload)
-            if reason is not None:
-                return _BlockVerdict(reason=reason, malformed=None)
+    fields = parse_sse_fields(block)
+    event_name = fields.event.strip() if fields.event is not None else None
+    joined = decode_sse_data(fields)
+    malformed = joined.error
+    if joined.payload is not None:
+        reason = _payload_reason(event_name, joined.payload)
+        if reason is not None:
+            return _BlockVerdict(reason=reason, malformed=None)
     if event_name == METERING_EVENT:
         return _BlockVerdict(reason=METERING_EVENT, malformed=malformed)
-    if len(data_lines) > 1:
-        for line_data in data_lines:
-            decoded = _decode_data(line_data)
+    if len(fields.data_lines) > 1:
+        for value in fields.data_lines:
+            decoded = decode_json_object(value)
             if decoded.payload is not None:
                 reason = _payload_reason(event_name, decoded.payload)
                 if reason is not None:
                     return _BlockVerdict(reason=reason, malformed=malformed)
     if malformed is not None:
-        for marker in _RESERVED_MARKERS:
-            if marker in block:
-                return _BlockVerdict(reason=marker, malformed=malformed)
+        marker = _first_reserved_marker(block)
+        if marker is not None:
+            return _BlockVerdict(reason=marker, malformed=malformed)
+    for line in fields.non_data_lines:
+        marker = _first_reserved_marker(line)
+        if marker is not None:
+            return _BlockVerdict(reason=marker, malformed=malformed)
     return _BlockVerdict(reason=None, malformed=malformed)
+
+
+def _first_reserved_marker(text: str) -> str | None:
+    """Return the first reserved marker ``text`` contains, metering first.
+
+    Args:
+        text: A block or one of its lines.
+
+    Returns:
+        The marker, or None when ``text`` contains none.
+    """
+    for marker in _RESERVED_MARKERS:
+        if marker in text:
+            return marker
+    return None
 
 
 def reserved_event_reason(block: str) -> str | None:
@@ -788,7 +768,7 @@ async def strip_reserved_events(
             scan_from = max(0, len(buffer) - _SEPARATOR_LOOKBACK_CHARS)
             buffer += chunk
             while True:
-                match = _RESERVED_EVENT_SEPARATOR.search(buffer, scan_from)
+                match = SSE_EVENT_SEPARATOR.search(buffer, scan_from)
                 if match is None or _separator_may_continue(buffer, match.end()):
                     break
                 evt = buffer[: match.end()]

@@ -27,6 +27,7 @@ from loguru import logger
 from ...llm.capability import CAPABILITY_TO_ALIAS
 from ..metering import METERING_EVENT
 from ..routing.breaker import SUBSCRIPTION_EXHAUSTED
+from ..sse import decode_sse_data, parse_sse_fields, split_sse_events
 from .models.agent_v1 import (
     AgentError,
     AgentRequest,
@@ -305,7 +306,7 @@ async def aggregate_sse_stream(
 
     async for chunk in body_iterator:
         text = chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
-        for raw_event in _split_sse_events(text):
+        for raw_event in split_sse_events(text):
             data = _parse_sse_data(raw_event)
             if not data:
                 continue
@@ -400,25 +401,26 @@ async def aggregate_sse_stream(
     }
 
 
-def _split_sse_events(text: str) -> list[str]:
-    """Split a chunk of SSE text into individual ``event:.../data:...`` blocks."""
-    return [block.strip() for block in text.split("\n\n") if block.strip()]
-
-
 def _parse_sse_data(raw_event: str) -> dict[str, Any] | None:
-    """Extract the JSON ``data:`` payload from one SSE event block."""
-    for line in raw_event.splitlines():
-        if line.startswith("data:"):
-            payload = line[len("data:") :].strip()
-            if not payload or payload == "[DONE]":
-                return None
-            try:
-                parsed = json.loads(payload)
-            except json.JSONDecodeError:
-                logger.debug("agent_dispatcher.sse_parse_skip payload={}", payload[:120])
-                return None
-            return parsed if isinstance(parsed, dict) else None
-    return None
+    """Return the JSON object one SSE block's data payload carries, else None.
+
+    The block is read with :func:`~repoach.llm_proxy.sse.parse_sse_fields`
+    and :func:`~repoach.llm_proxy.sse.decode_sse_data`, the parser the walk's
+    reserved-event filter classifies blocks with, so nothing read here as
+    metering or a budget refusal can have been relayed by that filter
+    (SP-STRIP-RESERVED-EVENTS v0.3).
+
+    Args:
+        raw_event: One SSE block.
+
+    Returns:
+        The decoded object, or None for no data, ``[DONE]`` or a payload
+        that is not a JSON object (logged at debug level).
+    """
+    decoded = decode_sse_data(parse_sse_fields(raw_event))
+    if decoded.error is not None:
+        logger.debug("agent_dispatcher.sse_parse_skip error={}", decoded.error[:120])
+    return decoded.payload
 
 
 def translate_content_blocks(blocks: list[dict[str, Any]]) -> list[Any]:
