@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-NO-REPOST-REFUTED
 title: A later run at the same head does not repost a finding whose thread is open or was resolved by the bot or a maintainer
-version: 0.3
+version: 0.4
 status: approved
 author: agent
 created: 2026-12-07
@@ -163,7 +163,7 @@ class RepostSplit:
     released: list[RepostRelease]
 
 def split_already_threaded(
-    db_path: Path, *, pr_number: int, role: BotRole, head_sha: str,
+    db_path: Path, *, forge_name: str, pr_number: int, role: BotRole, head_sha: str,
     comments: Sequence[ReviewComment],
     release_reason: Callable[[FindingPost], str | None],
 ) -> RepostSplit: ...
@@ -212,6 +212,7 @@ unresolved threads for it.
   bot nor a maintainer` is printed.
 - A digest row for the finding at `H` → not a thread, the comment is posted.
 - A root post at an older head only → posted at `H` (D2).
+- A root post recorded on another forge (`finding_posts.forge` is not the run's) → holds nothing back.
 - The comment joins no finding (off the diff, F4) → posted as today.
 - `head_sha` unknown (per-comment fallback path) → nothing held back.
 - Two reviewers raise the same finding in one run → both posted (NG6).
@@ -316,3 +317,5 @@ flowchart TD
   unreadable resolver. D4 gets a test (AC9). Wording narrowed to
   "across runs at one head"; a same-run duplicate is NG6. The backfill
   head is a known limitation (L1).
+- 0.4 (2026-12-07): a root post holds a repost back only on the forge of
+  the current run, so one ledger serving two forges never silences a post.
