@@ -28,7 +28,12 @@ from repoach.llm_proxy.config.settings import (
 )
 from repoach.llm_proxy.providers.claude_code.usage_limit import UsageLimit
 from repoach.llm_proxy.providers.exceptions import SubscriptionLimitError
-from repoach.llm_proxy.routing import get_breaker, reset_breaker
+from repoach.llm_proxy.routing import (
+    get_breaker,
+    hold_statuses,
+    reset_breaker,
+    status_line,
+)
 from repoach.llm_proxy.routing.breaker import (
     SUBSCRIPTION_EXHAUSTED,
     BreakerState,
@@ -903,7 +908,6 @@ def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
         ("claude_code/sonnet", "subscription_exhausted", 3600.0),
         ("groq/x", "timeout", 50.0),
     ]
-    from repoach.llm_proxy.routing import hold_statuses, status_line
 
     holds = hold_statuses(entries, now=now)
 
@@ -924,8 +928,6 @@ def test_hold_statuses_groups_by_provider_and_names_the_longest() -> None:
 
 def test_status_line_formats_wall_clock() -> None:
     """status_line returns the expected format using wall_clock."""
-    from repoach.llm_proxy.routing import status_line
-
     # wall_clock rounds to nearest minute (adds 30s before truncating)
     # Use exactly 13:50:00 so rounding gives 13:50 UTC
     moment = datetime(2026, 1, 1, 13, 50, 0, tzinfo=UTC)
