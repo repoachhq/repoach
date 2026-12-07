@@ -137,3 +137,20 @@ def test_sidecar_steps_scope_provider_keys_to_the_proxy_child(job: str) -> None:
         assert f"secrets.{name}" in run
     env = steps[start].get("env", {})
     assert not any(key in env for key in _PROVIDER_ENV_KEYS)
+
+
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_sidecar_steps_remove_the_keys_file_on_every_exit(job: str) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC8: ``chains.env`` runs before the
+    keys file exists, and an ``EXIT`` trap set before the write removes it."""
+    steps = _steps(_AUTO_REVIEW, job)
+    run = steps[_named(steps, "Start LLM proxy sidecar")]["run"]
+    lines = [line.strip() for line in run.splitlines()]
+    traps = [line for line in lines if line.startswith("trap ")]
+    assert traps == ["trap 'rm -f \"$keys\"' EXIT"]
+    assert lines.count("source chains.env") == 1
+    sourced = lines.index("source chains.env")
+    trapped = lines.index(traps[0])
+    opened = lines.index("{")
+    written = lines.index('} > "$keys"')
+    assert sourced < trapped < opened < written

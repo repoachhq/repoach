@@ -542,6 +542,9 @@ jobs:
           mkdir -p logs
           # Source the canonical chain definitions — same file local
           # devs use; no inlined duplicates.
+          set -a
+          source chains.env
+          set +a
           # Provider credentials go ONLY to the proxy child: write them
           # to a 0600 file under $RUNNER_TEMP and let the helper inject
           # them into the spawned proxy's env (JOB_PROXY_PROVIDER_ENV).
@@ -549,6 +552,8 @@ jobs:
           # PR content can never inherit them.
           keys="$RUNNER_TEMP/job_proxy_provider.env"
           umask 077
+          # Remove the file on every exit path of this shell.
+          trap 'rm -f "$keys"' EXIT
           {
             printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
             printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
@@ -558,11 +563,6 @@ jobs:
             printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
             printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
           } > "$keys"
-          # Source the canonical chain definitions — same file local
-          # devs use; no inlined duplicates.
-          set -a
-          source chains.env
-          set +a
           set +e
           JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
           rc=$?
@@ -1147,6 +1147,11 @@ jobs:
         run: |
           set -e
           mkdir -p logs
+          # Source the canonical chain definitions — same file local
+          # devs use; no inlined duplicates.
+          set -a
+          source chains.env
+          set +a
           # Provider credentials go ONLY to the proxy child: write them
           # to a 0600 file under $RUNNER_TEMP and let the helper inject
           # them into the spawned proxy's env (JOB_PROXY_PROVIDER_ENV).
@@ -1154,6 +1159,8 @@ jobs:
           # PR content can never inherit them.
           keys="$RUNNER_TEMP/job_proxy_provider.env"
           umask 077
+          # Remove the file on every exit path of this shell.
+          trap 'rm -f "$keys"' EXIT
           {
             printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
             printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
@@ -1163,11 +1170,6 @@ jobs:
             printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
             printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
           } > "$keys"
-          # Source the canonical chain definitions — same file local
-          # devs use; no inlined duplicates.
-          set -a
-          source chains.env
-          set +a
           set +e
           JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
           rc=$?
