@@ -191,8 +191,9 @@ class RepostSplit:
     Attributes:
         to_post: The comments to post, in order.
         skipped: One entry per comment held back.
-        released: One entry per comment posted again despite a root post
-            at the head.
+        released: One entry per recorded root thread at the head that
+            released a comment posted again; a comment released by
+            several roots has one entry per root.
     """
 
     to_post: list[ReviewComment]
@@ -212,16 +213,18 @@ def split_already_threaded(
 ) -> RepostSplit:
     """Hold back every comment whose finding already has a holding thread at ``head_sha``.
 
-    SP-REVIEW-NO-REPOST-REFUTED 0.3 D1-D3, D6. A comment is joined to its
+    SP-REVIEW-NO-REPOST-REFUTED D1-D3, D6, D7. A comment is joined to its
     finding exactly as :func:`record_posted_comments` joins it after the
     post (:func:`posted_finding_id`). When that finding has a recorded
     root post (``finding_posts``, :attr:`~repoach.review.finding_posts.FindingPost.is_root`)
     whose ``head_sha`` is ``head_sha`` and whose ``forge`` is the kind of
-    ``forge_name``, ``release_reason`` is asked about that post: ``None``
-    means its thread holds the comment back (open, or resolved by the bot
-    or a maintainer); a reason means the comment is posted again and
-    named. A post at another head or on another forge does not hold a
-    comment back.
+    ``forge_name``, ``release_reason`` is asked about each such post:
+    ``None`` means its thread holds the comment back (open, or resolved
+    by the bot or a maintainer). A finding released once has two or more
+    roots at one head, so the comment is held back when any of them
+    holds, and posted again only when every one releases it, each named
+    with its reason. A post at another head or on another forge does not
+    hold a comment back.
 
     Args:
         db_path: The ledger database.
@@ -246,23 +249,24 @@ def split_already_threaded(
         if finding.head_sha == head_sha and finding.id is not None
     ]
     forge = forge_kind(forge_name)
-    roots: dict[int, FindingPost] = {}
+    roots: dict[int, list[FindingPost]] = {}
     for post in fetch_finding_posts(db_path, pr_number):
         if post.forge == forge and post.head_sha == head_sha and post.is_root:
-            roots.setdefault(post.finding_id, post)
+            roots.setdefault(post.finding_id, []).append(post)
     split = RepostSplit(to_post=[], skipped=[], released=[])
     for comment in comments:
         finding_id = posted_finding_id(
             rows, comment, role=role, pr_number=pr_number, head_sha=head_sha
         )
-        root = roots.get(finding_id) if finding_id is not None else None
-        if finding_id is None or root is None:
+        threaded = roots.get(finding_id, []) if finding_id is not None else []
+        if finding_id is None or not threaded:
             split.to_post.append(comment)
             continue
-        reason = release_reason(root)
-        if reason is not None:
+        judged = [(root, release_reason(root)) for root in threaded]
+        holding = next((root for root, reason in judged if reason is None), None)
+        if holding is None:
             split.to_post.append(comment)
-            split.released.append(
+            split.released.extend(
                 RepostRelease(
                     role=role.value,
                     file=comment.file,
@@ -271,6 +275,8 @@ def split_already_threaded(
                     comment_id=root.comment_id,
                     reason=reason,
                 )
+                for root, reason in judged
+                if reason is not None
             )
             continue
         split.skipped.append(
@@ -279,8 +285,8 @@ def split_already_threaded(
                 file=comment.file,
                 line=comment.line,
                 finding_id=finding_id,
-                comment_id=root.comment_id,
-                thread_id=root.thread_id,
+                comment_id=holding.comment_id,
+                thread_id=holding.thread_id,
                 head_sha=head_sha,
             )
         )

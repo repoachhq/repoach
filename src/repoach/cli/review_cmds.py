@@ -443,7 +443,8 @@ def review_pr(
     <role> <file>:<line> = #<id>, thread <comment> already at <sha7>``
     line is printed on stderr. A thread resolved by anyone else, or whose
     resolver cannot be checked, is posted again with a ``repost released:
-    … : <reason>`` line; an unreadable ledger posts the comment with a
+    … : <reason>`` line; after such a release any one of the finding's
+    threads at the head that holds keeps it back; an unreadable ledger posts the comment with a
     ``repost check unreadable for <role>: <ExceptionName>`` line.
 
     Once the review returns, the ledger is stamped with this code's format,

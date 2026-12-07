@@ -70,7 +70,10 @@ wrote.
   resolved by anyone else, or whose resolver's permission or threads
   cannot be read, holds nothing back: the comment is posted and
   `repost released: <role> <file>:<line> = #<id>, thread <comment>:
-  <reason>` is printed. If the ledger cannot be read, the comment is
+  <reason>` is printed. A finding posted again this way has several
+  root posts at H: it is held back when any one of them holds, and
+  released only when every one does, with one `repost released` line
+  per thread. If the ledger cannot be read, the comment is
   posted and `repost check unreadable for <role>: <ExceptionName>` is
   printed. A root post at another head holds nothing back, and two
   reviewers raising the same finding in one run both post.

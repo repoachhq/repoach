@@ -1,4 +1,4 @@
-"""SP-REVIEW-NO-REPOST-REFUTED 0.3 AC1-AC3, AC6-AC9: no repost across runs at one head.
+"""SP-REVIEW-NO-REPOST-REFUTED AC1-AC3, AC6-AC9, AC11: no repost across runs at one head.
 
 PR #389's sequence through the real :class:`~repoach.forge.github.GitHubForge`
 with a stubbed ``gh`` that plays GitHub in memory: a posting ``review pr 7``
@@ -10,8 +10,9 @@ not duplicated either, a forced fresh run at H holds it back the same
 way, and a new head whose code changed posts the finding again, as
 before. A thread resolved by someone who is not a maintainer, or by a
 login whose permission cannot be read, holds nothing back: the finding
-is posted again and named. An unreadable ledger posts the comment and
-names the failure.
+is posted again and named; once the newer thread holds, a third run at
+H posts nothing more. An unreadable ledger posts the comment and names
+the failure.
 """
 
 from __future__ import annotations
@@ -322,6 +323,30 @@ def test_a_thread_resolved_by_a_non_maintainer_does_not_hold_the_finding_back(
         f"repost released: tester scripts/job.sh:2 = #{post.finding_id}, thread {root['id']}: "
         f"thread resolved by {AUTHOR}, neither the bot nor a maintainer"
     ) in replay.stderr
+    assert [p.head_sha for p in fetch_finding_posts(db, PR)] == [head, head]
+
+
+def test_a_third_run_after_a_release_does_not_repost_while_the_new_thread_holds(
+    bench: tuple[Path, Repo, GitHub, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """AC11 (D7): a release leaves two roots at H; the maintainer-resolved newer one holds the third run back."""
+    db, repo, forge, head = bench
+
+    _review(repo, forge, monkeypatch, capsys)
+    [first] = forge.roots()
+    forge.answer_and_resolve(first, login=AUTHOR)
+    _review(repo, forge, monkeypatch, capsys)
+    [_, second] = forge.roots()
+    forge.answer_and_resolve(second)
+
+    third = _review(repo, forge, monkeypatch, capsys)
+
+    assert third.payload["cached"] is True
+    assert forge.roots() == [first, second]
+    assert [entry["comment_id"] for entry in third.payload["repost_skipped"]] == [str(second["id"])]
+    assert third.payload["review_threads"]["unresolved"] == 0
     assert [p.head_sha for p in fetch_finding_posts(db, PR)] == [head, head]
 
 
