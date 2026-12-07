@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -166,7 +167,7 @@ _SECRET_EXPR = re.compile(r"\$\{\{\s*secrets\.(\w+)\s*\}\}")
 
 
 def _run_sidecar(
-    tmp_path: Path, job: str, stub: str
+    tmp_path: Path, job: str, stub: str, path_prefix: Path | None = None
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     """Run the committed sidecar ``run:`` block against a stub job proxy helper.
 
@@ -174,7 +175,8 @@ def _run_sidecar(
     expression replaced by a dummy value. The stub first copies the keys
     file it was handed to ``seen_keys``, records that file's mode and its
     own umask in ``seen_modes``, then executes ``stub``. The step shell
-    starts with umask 022.
+    starts with umask 022. ``RUNNER_TEMP`` may already hold planted
+    entries; ``path_prefix`` is searched before the inherited ``PATH``.
 
     Returns:
         The finished process and the temporary ``RUNNER_TEMP`` directory.
@@ -184,7 +186,10 @@ def _run_sidecar(
     script = _SECRET_EXPR.sub(lambda match: f"dummy-{match.group(1)}", run)
     assert "${{" not in script
     runner_temp = tmp_path / "runner_temp"
-    runner_temp.mkdir()
+    runner_temp.mkdir(exist_ok=True)
+    search_path = os.environ["PATH"]
+    if path_prefix is not None:
+        search_path = f"{path_prefix}{os.pathsep}{search_path}"
     (runner_temp / "job_proxy.sh").write_text(
         'cp "$JOB_PROXY_PROVIDER_ENV" "$RUNNER_TEMP/seen_keys"\n'
         '{ stat -c %a "$JOB_PROXY_PROVIDER_ENV"; umask; } > "$RUNNER_TEMP/seen_modes"\n'
@@ -197,7 +202,7 @@ def _run_sidecar(
         ["bash", "-e", "step.sh"],
         cwd=tmp_path,
         env={
-            "PATH": os.environ["PATH"],
+            "PATH": search_path,
             "RUNNER_TEMP": str(runner_temp),
             "GITHUB_OUTPUT": str(tmp_path / "github_output"),
         },
@@ -253,4 +258,66 @@ def test_sidecar_step_removes_keys_when_the_shell_is_terminated(tmp_path: Path, 
     result, runner_temp = _run_sidecar(tmp_path, job, 'kill -TERM "$PPID"')
     assert result.returncode == -signal.SIGTERM, result.stderr
     _assert_keys_were_handed_over_then_removed(runner_temp)
+    assert "proxy_ready=true" not in _step_output(tmp_path)
+
+
+_PLANTED = "planted\n"
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_sidecar_step_replaces_a_planted_keys_path(tmp_path: Path, job: str, kind: str) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC14: a 0644 file or a symlink planted at
+    the keys path is removed before the write. ``witness`` is the planted
+    inode (hard link) or the link target: it receives no key, and the file
+    handed to ``start`` is a fresh 0600 one."""
+    keys = tmp_path / "runner_temp" / "job_proxy_provider.env"
+    keys.parent.mkdir()
+    witness = tmp_path / "witness"
+    witness.write_text(_PLANTED, encoding="utf-8")
+    witness.chmod(0o644)
+    if kind == "file":
+        keys.hardlink_to(witness)
+    else:
+        keys.symlink_to(witness)
+
+    result, runner_temp = _run_sidecar(tmp_path, job, "exit 0")
+
+    assert result.returncode == 0, result.stderr
+    assert witness.read_text(encoding="utf-8") == _PLANTED
+    _assert_keys_were_handed_over_then_removed(runner_temp)
+    assert (runner_temp / "seen_modes").read_text(encoding="utf-8").split() == ["600", "0022"]
+
+
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_sidecar_step_fails_closed_when_the_keys_path_reappears(tmp_path: Path, job: str) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC14: a symlink planted again between the
+    ``rm`` and the write makes the write fail. The ``rm`` on ``PATH`` is a
+    stand-in for the concurrent writer: it removes, then re-plants once."""
+    witness = tmp_path / "witness"
+    witness.write_text(_PLANTED, encoding="utf-8")
+    real_rm = shutil.which("rm")
+    assert real_rm is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_rm = bin_dir / "rm"
+    fake_rm.write_text(
+        "#!/bin/sh\n"
+        f'"{real_rm}" "$@"\n'
+        f'if [ ! -e "{tmp_path}/replanted" ]; then\n'
+        f'  : > "{tmp_path}/replanted"\n'
+        f'  ln -s "{witness}" "$RUNNER_TEMP/job_proxy_provider.env"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_rm.chmod(0o755)
+
+    result, runner_temp = _run_sidecar(tmp_path, job, "exit 0", path_prefix=bin_dir)
+
+    assert (tmp_path / "replanted").exists()
+    assert result.returncode == 1, result.stderr
+    assert "cannot overwrite existing file" in result.stderr
+    assert witness.read_text(encoding="utf-8") == _PLANTED
+    assert not (runner_temp / "seen_keys").exists()
+    assert not (runner_temp / "job_proxy_provider.env").is_symlink()
     assert "proxy_ready=true" not in _step_output(tmp_path)

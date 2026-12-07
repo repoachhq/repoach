@@ -559,6 +559,10 @@ jobs:
           # The subshell keeps umask 077 away from the proxy child.
           (
             umask 077
+            # A planted file or link would keep its mode or be followed:
+            # remove it, and refuse the write if one reappears.
+            rm -f "$keys"
+            set -o noclobber
             {
               printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
               printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
@@ -1172,6 +1176,10 @@ jobs:
           # The subshell keeps umask 077 away from the proxy child.
           (
             umask 077
+            # A planted file or link would keep its mode or be followed:
+            # remove it, and refuse the write if one reappears.
+            rm -f "$keys"
+            set -o noclobber
             {
               printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
               printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'

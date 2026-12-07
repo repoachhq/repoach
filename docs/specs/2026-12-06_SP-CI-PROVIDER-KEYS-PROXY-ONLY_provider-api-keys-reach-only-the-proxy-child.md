@@ -1,7 +1,7 @@
 ---
 id: SP-CI-PROVIDER-KEYS-PROXY-ONLY
 title: Provider API keys reach only the proxy child process in CI review jobs
-version: "0.3"
+version: "0.4"
 status: approved
 author: agent
 created: 2026-12-06
@@ -48,7 +48,9 @@ handle untrusted PR diffs.
   `$RUNNER_TEMP` (the umask is scoped to that write), passes its path to `job_proxy.sh start` via
   `JOB_PROXY_PROVIDER_ENV`, and removes the file whatever the start result:
   an `EXIT` trap set right before the write covers every exit path, and
-  `chains.env` is sourced before the file exists.
+  `chains.env` is sourced before the file exists. The write never reuses an
+  entry already at that path: it is removed first, and `noclobber` fails
+  the write if one reappears.
 - G3: `job_proxy.sh start` with `JOB_PROXY_PROVIDER_ENV` set loads the
   file's KEY=VALUE entries into the spawned proxy's environment only —
   parsed line by line, never sourced, so the file is data, not code —
@@ -71,6 +73,9 @@ handle untrusted PR diffs.
   taken from `llm_proxy.pid`, and recover the keys. This spec removes the
   keys from the environment those steps inherit; it does not stop a
   deliberate same-uid read. Follow-up: issue #405.
+- `noclobber` refuses an existing regular file and any symlink to one, or a
+  dangling one. A FIFO or device node planted by a concurrent process
+  between the `rm` and the write would still be opened.
 
 ## Assumptions
 - A1: The seven provider secrets are admin-set API tokens without single
@@ -94,7 +99,8 @@ handle untrusted PR diffs.
   `REPOACH_BREAKER_PROBE_SEED_DB`, `HTTP_READ_TIMEOUT`).
 - `run:` sources `chains.env`, sets `trap 'rm -f "$keys"' EXIT`, then
   writes `$RUNNER_TEMP/job_proxy_provider.env` in a `( umask 077; … )` subshell,
-  so `start` and the proxy child keep the step's umask, with the
+  so `start` and the proxy child keep the step's umask; the subshell runs
+  `rm -f "$keys"` and `set -o noclobber`, then writes the
   seven `printf '%s=%s\n' '<KEY>' '${{ secrets.<SECRET> }}'` lines, then runs
   `JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start`,
   captures the exit code, `rm -f "$keys"`, and fails the step on non-zero.
@@ -118,6 +124,9 @@ handle untrusted PR diffs.
   file and fails; the keys file does not remain in `$RUNNER_TEMP`.
 - Any other exit of the step shell after the write: the `EXIT` trap removes
   the keys file. Sourcing `chains.env` fails: the file was never written.
+- A file or symlink already at the keys path: it is removed and a fresh
+  0600 file is written. One that reappears before the write fails the step
+  before `start`.
 
 ## Architecture Impact
 - Modifies files owned by SP-JOB-PROXY-IS-PRIVATE-TO-ITS-JOB
@@ -139,12 +148,15 @@ handle untrusted PR diffs.
 - [ ] AC11: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_succeeds_and_removes_keys_when_start_succeeds` — in both jobs, a helper exiting 0 gives exit 0 and no keys file; the file was 0600 and `start` kept the step's umask; `review` writes `proxy_ready=true`, `auto_fix` has no such output.
 - [ ] AC12: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_removes_keys_when_the_shell_is_terminated` — in both jobs, a step shell terminated during `start` leaves no keys file.
 - [ ] AC13: `tests/unit/test_job_proxy_provider_env.py::test_start_without_provider_env_inherits_caller_keys` — without the variable, a key set in the caller's environment reaches the child.
+- [ ] AC14: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_replaces_a_planted_keys_path` and `::test_sidecar_step_fails_closed_when_the_keys_path_reappears` — in both jobs, a planted 0644 file or symlink receives no key and the file handed to `start` is a fresh 0600 one; a symlink planted again before the write fails the step without calling `start`.
 
 ## Open Questions
 - None.
 
 ## Changelog
 
+- v0.4 (2026-12-07): the keys write removes any entry already at the keys
+  path and runs under `noclobber` (AC14, PR #389 review).
 - v0.3 (2026-12-07): AC10-AC12 run the sidecar block and check its
   behavior on a failed, successful and terminated start. `umask 077` is
   scoped to the keys write. AC13 covers inheritance without the variable
