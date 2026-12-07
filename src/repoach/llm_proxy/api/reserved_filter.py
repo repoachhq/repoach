@@ -229,9 +229,23 @@ def _first_reserved_marker(text: str) -> str | None:
 def reserved_event_reason(block: str) -> str | None:
     """Classify one complete SSE block against the reserved gateway event types.
 
-    Fails closed: a block whose ``data`` cannot be decoded into one JSON
-    object is reserved when one of its ``data:`` lines, decoded on its own,
-    is a reserved event, or when it contains a reserved marker.
+    The block is reserved, and dropped by the filter, when any of these holds:
+
+    - its ``event`` field is ``repoach_metering``, whatever its data says;
+    - its data payload decodes to a metering event, or to an ``error``
+      event whose ``error.type`` is a gateway refusal type;
+    - it carries several ``data`` lines and one of them, decoded on its
+      own, is such an event;
+    - its data payload is not a JSON object and the block text contains a
+      reserved marker (fail closed on what cannot be decoded);
+    - a line that is not a ``data`` field (a comment, an ``event``, ``id``
+      or ``retry`` field, or an unknown field such as `` data`` after a
+      leading space) contains a reserved marker, even when the data
+      payload is a valid, non-reserved object.
+
+    Marker matches also see JSON-escaped markers. A marker inside a
+    ``data`` value that decodes to a non-reserved object is model text
+    and does not make the block reserved.
 
     Args:
         block: One complete SSE event including its trailing blank-line separator.
