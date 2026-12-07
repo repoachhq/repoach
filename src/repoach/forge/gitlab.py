@@ -40,6 +40,7 @@ from pathlib import Path
 
 from ..core.logging import get_logger
 from .protocol import (
+    MERGE_IDENTITY_ROLE,
     BranchProtection,
     CheckRun,
     CheckStatus,
@@ -65,6 +66,7 @@ from .protocol import (
     edited_since,
     maintainer_candidate,
     marked_body,
+    marker_author,
     trusted,
     unnumbered_write,
     write_barrier,
@@ -433,6 +435,7 @@ class GitLabForge:
         glab_path: str | None = None,
         timeout_s: int = 120,
         bot_username: str = "",
+        merge_username: str = "",
         project: str = PROJECT,
         read_only: bool = False,
         refusal: WriteRefusal = WriteRefusal.POSTING_DISABLED,
@@ -444,7 +447,16 @@ class GitLabForge:
             glab_path: Override the ``glab`` binary location.
             timeout_s: Per-call timeout.
             bot_username: The username whose markers are trusted; empty
-                trusts no marker.
+                trusts no marker, ``merge_username`` included
+                (fail-closed).
+            merge_username: The merge identity's username, injected
+                beside ``bot_username``; trusted for the marker that
+                :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps
+                to :data:`~repoach.forge.protocol.MERGE_IDENTITY_ROLE`,
+                and for no other. Empty trusts nobody new (fail-closed).
+                :func:`~repoach.forge.select.select_forge` passes one only
+                from its explicit ``merge_username`` argument, never from
+                ``REPOACH_MERGE_ACTOR``.
             project: The project path prefix for REST calls; the
                 ``projects/:id`` placeholder by default.
             read_only: Refuse every write from the start
@@ -457,6 +469,7 @@ class GitLabForge:
         self._glab = glab_path or shutil.which("glab")
         self._timeout = timeout_s
         self._bot_username = bot_username
+        self._role_logins: dict[str, str] = {MERGE_IDENTITY_ROLE: merge_username}
         self._project = project
 
     @property
@@ -486,6 +499,18 @@ class GitLabForge:
     def is_trusted_author(self, comment: Comment) -> bool:
         """True when ``comment`` was authored by :attr:`bot_username` (fail-closed)."""
         return trusted(self._bot_username, comment.author)
+
+    def _is_marker_author(self, comment: Comment, marker: str) -> bool:
+        """True when ``comment``'s author may carry ``marker``.
+
+        Delegates to :func:`~repoach.forge.protocol.marker_author` with
+        the logins injected at construction: the bot for every marker,
+        the merge identity for the marker
+        :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to its
+        role only. An empty author, or an empty bot login, matches nobody
+        (fail-closed).
+        """
+        return marker_author(self._bot_username, comment.author, marker, self._role_logins)
 
     def is_maintainer(self, login: str) -> bool:
         """True when ``login`` is a project member with ``access_level >= 40``.
@@ -903,12 +928,16 @@ class GitLabForge:
         raise ForgeNotFoundError(f"no discussion holds note {comment_id}", number=number)
 
     def _marked_notes(self, number: int, marker: str) -> list[Comment]:
-        """Every trusted conversation note ``marker`` opens, oldest (lowest id) first."""
+        """Every conversation note ``marker`` opens, oldest (lowest id) first.
+
+        A note counts when :meth:`_is_marker_author` admits its author for
+        ``marker``.
+        """
         return sorted(
             (
                 comment
                 for comment in self.conversation_comments(number)
-                if carries_marker(comment.body, marker) and self.is_trusted_author(comment)
+                if carries_marker(comment.body, marker) and self._is_marker_author(comment, marker)
             ),
             key=lambda comment: comment.id,
         )
