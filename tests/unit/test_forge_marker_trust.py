@@ -11,6 +11,10 @@ models (parity pinned in ``test_forge_marked_comments.py``).
 
 from __future__ import annotations
 
+from typing import cast
+
+import pytest
+
 from repoach.forge import ARCHIVE_MARKER, MERGE_ATTEMPTS_MARKER
 from repoach.forge.github import GitHubForge
 from repoach.forge.protocol import (
@@ -29,6 +33,14 @@ ROLES = {MERGE_IDENTITY_ROLE: MERGE}
 def test_only_the_merge_attempts_marker_maps_an_extra_role() -> None:
     """D1: the mapping names the merge-attempts marker and nothing else."""
     assert MARKER_TRUST_ROLES == {MERGE_ATTEMPTS_MARKER: MERGE_IDENTITY_ROLE}
+    assert ARCHIVE_MARKER not in MARKER_TRUST_ROLES
+
+
+def test_marker_trust_roles_is_read_only() -> None:
+    """No importer can widen trust by assigning into the mapping."""
+    mapping = cast("dict[str, str]", MARKER_TRUST_ROLES)
+    with pytest.raises(TypeError):
+        mapping[ARCHIVE_MARKER] = MERGE_IDENTITY_ROLE
     assert ARCHIVE_MARKER not in MARKER_TRUST_ROLES
 
 

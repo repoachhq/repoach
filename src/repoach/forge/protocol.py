@@ -34,6 +34,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -57,7 +58,9 @@ also trusts that identity for this marker, and for no other
 MERGE_IDENTITY_ROLE = "merge"
 """The extra trust role the merge lanes write as, beside the review bot."""
 
-MARKER_TRUST_ROLES: dict[str, str] = {MERGE_ATTEMPTS_MARKER: MERGE_IDENTITY_ROLE}
+MARKER_TRUST_ROLES: Mapping[str, str] = MappingProxyType(
+    {MERGE_ATTEMPTS_MARKER: MERGE_IDENTITY_ROLE}
+)
 """The protocol-level mapping from marker to the extra trust role it admits.
 
 The bot identity may carry every marker. A marker listed here also admits
@@ -66,7 +69,7 @@ today only :data:`MERGE_ATTEMPTS_MARKER` admits the merge identity
 (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). A forge holding no login for
 a role trusts nobody extra for the marker, and a forge holding no bot login
 trusts nobody for any marker — the mapping fails closed
-(SP-FORGE-MARKER-TRUST).
+(SP-FORGE-MARKER-TRUST). Read-only, so no importer can widen trust at runtime.
 """
 
 PullRequestState = Literal["open", "merged", "closed", "locked", "unknown"]
