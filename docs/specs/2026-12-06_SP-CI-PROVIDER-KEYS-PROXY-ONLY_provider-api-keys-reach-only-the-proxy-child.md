@@ -150,6 +150,7 @@ handle untrusted PR diffs.
 - [ ] AC13: `tests/unit/test_job_proxy_provider_env.py::test_start_without_provider_env_inherits_caller_keys` — without the variable, a key set in the caller's environment reaches the child.
 - [ ] AC14: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_step_replaces_a_planted_keys_path` and `::test_sidecar_step_fails_closed_when_the_keys_path_reappears` — in both jobs, a planted 0644 file or symlink receives no key and the file handed to `start` is a fresh 0600 one; a symlink planted again before the write fails the step without calling `start`.
 - [ ] AC15: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_run_blocks_are_identical_apart_from_proxy_ready` — the sidecar `run:` blocks of `review` and `auto_fix` differ only by the `proxy_ready` line.
+- [ ] AC16: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_exports_an_empty_value_as_a_blank_key` — a `KEY=` line reaches the child set to "" and `start` exits 0.
 
 ## Open Questions
 - None.
@@ -158,7 +159,7 @@ handle untrusted PR diffs.
 
 - v0.4 (2026-12-07): the keys write removes any entry already at the keys
   path and runs under `noclobber` (AC14, PR #389 review). AC15 pins the two
-  sidecar blocks to each other.
+  sidecar blocks to each other; AC16 covers the empty-value edge case.
 - v0.3 (2026-12-07): AC10-AC12 run the sidecar block and check its
   behavior on a failed, successful and terminated start. `umask 077` is
   scoped to the keys write. AC13 covers inheritance without the variable

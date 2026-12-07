@@ -1,5 +1,6 @@
-"""SP-CI-PROVIDER-KEYS-PROXY-ONLY AC3-AC5, AC9: JOB_PROXY_PROVIDER_ENV scopes
-the provider keys to the spawned proxy child.
+"""SP-CI-PROVIDER-KEYS-PROXY-ONLY AC3-AC5, AC9, AC13, AC16:
+JOB_PROXY_PROVIDER_ENV scopes the provider keys to the spawned proxy child,
+which also survives a hangup.
 
 The fake proxy package dumps the REPOACH_* entries of its own environment to
 a file, so the test can assert exactly which process received the keys from
@@ -197,6 +198,19 @@ def test_start_provider_env_skips_blank_and_comment_lines(tmp_path: Path, start:
     child_env = _read_env_dump(env)
     assert child_env.get(SENTINEL_KEY) == value
     assert "REPOACH_GROQ_API_KEY" not in child_env
+
+
+def test_start_provider_env_exports_an_empty_value_as_a_blank_key(
+    tmp_path: Path, start: Start
+) -> None:
+    """AC16: an unset secret lands as ``KEY=`` and reaches the child set to ""."""
+    env = _env(tmp_path, "blank")
+    env["JOB_PROXY_PROVIDER_ENV"] = _keys_file(tmp_path, f"{SENTINEL_KEY}=\n")
+
+    result = start(env)
+    assert result.returncode == 0, result.stderr
+
+    assert _read_env_dump(env).get(SENTINEL_KEY) == ""
 
 
 def test_start_with_unreadable_provider_env_fails_closed(tmp_path: Path, start: Start) -> None:
