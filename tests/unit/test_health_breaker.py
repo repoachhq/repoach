@@ -969,7 +969,12 @@ def test_exhaustion_cause_returns_none_for_empty_chain_or_when_last_ref_is_tail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An empty chain, or one ending on the configured tail, has no sentence."""
-    service, request, chain, _tail = _tailed_chain(monkeypatch)
+    service, request, chain, tail = _tailed_chain(monkeypatch)
+
+    assert service._exhaustion_cause([], request) is None
+    assert service._exhaustion_cause(chain, request) is None
+
+    get_breaker().hold(tail, now=time.monotonic(), ttl_s=3600.0, reason=SUBSCRIPTION_EXHAUSTED)
 
     assert service._exhaustion_cause([], request) is None
     assert service._exhaustion_cause(chain, request) is None
