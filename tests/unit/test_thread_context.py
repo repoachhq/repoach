@@ -129,7 +129,7 @@ def test_missing_bot_identity_fails_closed() -> None:
     assert resolved == []
 
 
-def test_defaults_bot_login_from_the_forge_when_omitted() -> None:
+def test_sentinel_from_the_injected_bot_login_resolves_the_thread() -> None:
     threads = [
         _root(1, body="**[architect/major]** missing test for compute()"),
         _reply(2, root_id=1, body=f"**{EVIDENCE_REPLY_SENTINEL}:** covered", login=_BOT_LOGIN),
