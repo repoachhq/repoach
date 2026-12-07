@@ -275,8 +275,8 @@ def test_the_merge_attempts_marker_trusts_the_injected_merge_identity(
     and a stranger's marker comment is never admitted.
     """
     store = Store()
-    store.add(f"{MERGE_ATTEMPTS_MARKER}\nmerge", author=MERGE_ID)
     store.add(f"{MERGE_ATTEMPTS_MARKER}\nstranger", author="mallory")
+    store.add(f"{MERGE_ATTEMPTS_MARKER}\nmerge", author=MERGE_ID)
     store.add(f"{ARCHIVE_MARKER}\nmerge archive", author=MERGE_ID)
 
     forge = _forge(kind, tmp_path, store, merge=MERGE_ID)

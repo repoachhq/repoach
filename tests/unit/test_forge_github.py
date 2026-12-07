@@ -144,6 +144,7 @@ def test_constructor_reads_no_global_settings(monkeypatch: pytest.MonkeyPatch) -
     )
 
     assert cli._find_archive_comment(42) == 7
+    assert [c["id"] for c in cli._marked_raw(42, _MARKER)[0]] == [7]
     assert cli._marked_raw(42, MERGE_ATTEMPTS_MARKER)[0] == []
 
 
