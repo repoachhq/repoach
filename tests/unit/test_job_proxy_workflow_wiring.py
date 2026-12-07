@@ -122,8 +122,6 @@ def test_sidecar_steps_scope_provider_keys_to_the_proxy_child(job: str) -> None:
     steps = _steps(_AUTO_REVIEW, job)
     start = _named(steps, "Start LLM proxy sidecar")
     for step in steps:
-        if step.get("name") == _MATERIALIZE:
-            continue
         env = step.get("env") or {}
         text = _step_text(step)
         for key in _PROVIDER_ENV_KEYS:
@@ -144,6 +142,22 @@ def test_sidecar_steps_scope_provider_keys_to_the_proxy_child(job: str) -> None:
         assert f"secrets.{name}" in run
     env = steps[start].get("env", {})
     assert not any(key in env for key in _PROVIDER_ENV_KEYS)
+
+
+@pytest.mark.parametrize("job", _PROXY_JOBS)
+def test_no_provider_key_in_any_inherited_env_scope(job: str) -> None:
+    """SP-CI-PROVIDER-KEYS-PROXY-ONLY AC18: no ``env:`` a step can inherit
+    names a provider key or reads a provider secret, neither at workflow or
+    job level nor on any step, the helper materialization included."""
+    workflow = yaml.safe_load(_AUTO_REVIEW.read_text(encoding="utf-8"))
+    scopes = {"workflow": workflow.get("env"), job: workflow["jobs"][job].get("env")}
+    for index, step in enumerate(workflow["jobs"][job]["steps"]):
+        scopes[f"{job}/{index}:{step.get('name')}"] = step.get("env")
+    forbidden = (*_PROVIDER_ENV_KEYS, *(f"secrets.{name}" for name in _PROVIDER_KEY_SECRETS))
+    for scope, env in scopes.items():
+        text = yaml.safe_dump(env or {})
+        found = [needle for needle in forbidden if needle in text]
+        assert not found, f"{scope}: env carries {found}"
 
 
 @pytest.mark.parametrize("job", _PROXY_JOBS)

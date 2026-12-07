@@ -42,7 +42,8 @@ handle untrusted PR diffs.
 
 ## Goals
 - G1: No step of the `review` and `auto_fix` jobs carries a `REPOACH_*_API_KEY`
-  in its `env:`; the seven secrets are referenced only inside the sidecar
+  in its `env:`, and neither does the job-level or workflow-level `env:`
+  they inherit; the seven secrets are referenced only inside the sidecar
   step's `run:` block.
 - G2: The sidecar step writes the seven keys to a `umask 077` file under
   `$RUNNER_TEMP` (the umask is scoped to that write), passes its path to `job_proxy.sh start` via
@@ -160,6 +161,7 @@ handle untrusted PR diffs.
 - [ ] AC15: `tests/unit/test_job_proxy_workflow_wiring.py::test_sidecar_run_blocks_are_identical_apart_from_proxy_ready` — the sidecar `run:` blocks of `review` and `auto_fix` differ only by the `proxy_ready` line.
 - [ ] AC16: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_exports_an_empty_value_as_a_blank_key` — a `KEY=` line reaches the child set to "" and `start` exits 0.
 - [ ] AC17: `tests/unit/test_job_proxy_provider_env.py::test_start_provider_env_with_malformed_line_fails_closed` — a line with an invalid or empty KEY, or without `=`, gives exit 1, no proxy env dump, the line number in the log and in stderr, and the line's value in none of stdout, stderr and the log.
+- [ ] AC18: `tests/unit/test_job_proxy_workflow_wiring.py::test_no_provider_key_in_any_inherited_env_scope` — for both jobs, the workflow-level, job-level and every step `env:`, the materialization step included, name no provider key and read no provider secret.
 
 ## Open Questions
 - None.
@@ -168,7 +170,9 @@ handle untrusted PR diffs.
 
 - v0.5 (2026-12-07): a malformed line of the keys file fails `start`
   without printing it: bash's `export` error echoed the whole line, value
-  included, into the proxy log (AC17, PR #389 review).
+  included, into the proxy log (AC17, PR #389 review). AC18 extends G1 to
+  every inherited `env:` scope, and AC1 no longer skips the
+  materialization step.
 - v0.4 (2026-12-07): the keys write removes any entry already at the keys
   path and runs under `noclobber` (AC14, PR #389 review). AC15 pins the two
   sidecar blocks to each other; AC16 covers the empty-value edge case.
