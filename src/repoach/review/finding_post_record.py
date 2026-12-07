@@ -203,6 +203,7 @@ class RepostSplit:
 def split_already_threaded(
     db_path: Path,
     *,
+    forge_name: str,
     pr_number: int,
     role: BotRole,
     head_sha: str,
@@ -215,14 +216,17 @@ def split_already_threaded(
     finding exactly as :func:`record_posted_comments` joins it after the
     post (:func:`posted_finding_id`). When that finding has a recorded
     root post (``finding_posts``, :attr:`~repoach.review.finding_posts.FindingPost.is_root`)
-    whose ``head_sha`` is ``head_sha``, ``release_reason`` is asked about
-    that post: ``None`` means its thread holds the comment back (open, or
-    resolved by the bot or a maintainer); a reason means the comment is
-    posted again and named. A post at another head does not hold a
+    whose ``head_sha`` is ``head_sha`` and whose ``forge`` is the kind of
+    ``forge_name``, ``release_reason`` is asked about that post: ``None``
+    means its thread holds the comment back (open, or resolved by the bot
+    or a maintainer); a reason means the comment is posted again and
+    named. A post at another head or on another forge does not hold a
     comment back.
 
     Args:
         db_path: The ledger database.
+        forge_name: :attr:`~repoach.forge.protocol.Forge.name` of the
+            current run.
         pr_number: The pull / merge request.
         role: The reviewer that raised the comments.
         head_sha: The head the comments would be posted at.
@@ -241,9 +245,10 @@ def split_already_threaded(
         for finding in fetch_findings(db_path, pr_number)
         if finding.head_sha == head_sha and finding.id is not None
     ]
+    forge = forge_kind(forge_name)
     roots: dict[int, FindingPost] = {}
     for post in fetch_finding_posts(db_path, pr_number):
-        if post.head_sha == head_sha and post.is_root:
+        if post.forge == forge and post.head_sha == head_sha and post.is_root:
             roots.setdefault(post.finding_id, post)
     split = RepostSplit(to_post=[], skipped=[], released=[])
     for comment in comments:

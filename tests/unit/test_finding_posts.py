@@ -681,6 +681,7 @@ def _split(
     provenance: str = "posted",
     forge: ThreadForge | None = None,
     comments: list[ReviewComment] | None = None,
+    forge_name: str = "github",
 ) -> RepostSplit:
     """Record one Sentinel finding at HEAD, one post of it at ``head_sha``, and split the comments again."""
     _record(db, [_outcome(BotRole.SENTINEL, [GUARD])])
@@ -701,6 +702,7 @@ def _split(
     check = RepostThreadCheck(forge or ThreadForge(OPEN_41), pr_number=PR)
     return split_already_threaded(
         db,
+        forge_name=forge_name,
         pr_number=PR,
         role=BotRole.SENTINEL,
         head_sha=HEAD,
@@ -727,6 +729,13 @@ def test_a_thread_at_another_head_holds_nothing_back(tmp_path: Path) -> None:
     db = tmp_path / "review.db"
 
     assert _held_back(db, head_sha="f" * 40, provenance="posted") == ([3], [])
+
+
+def test_a_thread_on_another_forge_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.4: same PR and sha, a GitHub thread does not stop a GitLab post."""
+    split = _split(tmp_path / "review.db", forge_name="gitlab")
+
+    assert (split.to_post, split.skipped, split.released) == ([GUARD], [], [])
 
 
 def test_a_nit_digest_row_holds_nothing_back(tmp_path: Path) -> None:

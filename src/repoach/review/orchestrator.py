@@ -1825,6 +1825,7 @@ class ReviewTeamOrchestrator:
         try:
             split = split_already_threaded(
                 self._db_path,
+                forge_name=self._forge.name,
                 pr_number=pr_number,
                 role=outcome.role,
                 head_sha=head_sha,
