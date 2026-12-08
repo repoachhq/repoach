@@ -788,11 +788,13 @@ def coverage_of_selectors(
     Any other selector is ``missing``, except one whose FILE is absent at
     both base and head while *draft* allows planned selectors: that one
     is ``planned`` (SP-PLAN-SELECTOR-AUDIT-WIRE 0.2,
-    SP-OWNERSHIP-DRAFT-IS-PLANNED 0.2). A selector whose file exists at
+    SP-OWNERSHIP-DRAFT-IS-PLANNED 0.3). A selector whose file exists at
     head while its test is absent, or whose file existed at base and was
-    deleted or renamed at head, is always ``missing``. When a base check
-    is required and *base_ref* is missing or unreadable, coverage fails
-    closed with no silent fallback.
+    deleted or renamed at head, is always ``missing``. Whenever *draft*
+    allows planned selectors (declared or undeclared), a readable
+    *base_ref* (argument or ``draft.base_ref``) is required; if it is
+    missing or unreadable, coverage fails closed before grading selectors
+    with no silent fallback, even when all selectors are present at head.
 
     Args:
         repo_root: The PR head checkout the selectors resolve against.
@@ -814,12 +816,7 @@ def coverage_of_selectors(
     effective_base = (
         base_ref if base_ref is not None else (draft.base_ref if draft is not None else None)
     )
-    require_base_check = allow_planned and (
-        base_ref is not None
-        or effective_base is not None
-        or (draft is not None and not draft.declared)
-    )
-    if require_base_check and (
+    if allow_planned and (
         not effective_base or not ref_resolves(repo_root.resolve(), effective_base)
     ):
         label = effective_base or "(unknown)"
@@ -832,27 +829,23 @@ def coverage_of_selectors(
         if selector_present(repo_root, selector) and promised_body_non_trivial(repo_root, selector):
             continue
         file_part = selector_file(selector)
-        if allow_planned and not (repo_root / file_part).exists():
-            if require_base_check:
-                try:
-                    present_at_base = _path_exists_at_ref(
-                        repo_root, effective_base or "", file_part
-                    )
-                except BaseRefUnavailableError as exc:
-                    label = effective_base or "(unknown)"
-                    _log.warning(
-                        "spec_gate.base_ref_unavailable",
-                        spec_id=spec_id,
-                        base_ref=label,
-                        error=redact_error(str(exc))[:200],
-                    )
-                    refusals.append(base_ref_unavailable_reason(label))
-                    allow_planned = False
-                    missing.append(selector)
-                    continue
-                if present_at_base:
-                    missing.append(selector)
-                    continue
+        if allow_planned and effective_base and not (repo_root / file_part).exists():
+            try:
+                present_at_base = _path_exists_at_ref(repo_root, effective_base, file_part)
+            except BaseRefUnavailableError as exc:
+                _log.warning(
+                    "spec_gate.base_ref_unavailable",
+                    spec_id=spec_id,
+                    base_ref=effective_base,
+                    error=redact_error(str(exc))[:200],
+                )
+                refusals.append(base_ref_unavailable_reason(effective_base))
+                allow_planned = False
+                missing.append(selector)
+                continue
+            if present_at_base:
+                missing.append(selector)
+                continue
             planned.append(selector)
         else:
             missing.append(selector)
@@ -1618,6 +1611,21 @@ def _grade(
         declared=declared,
     )
     if resolution.plan is not None:
+        if not declared and resolution.fell_back_to_head:
+            plan_contract: dict[str, str] = {}
+            for entry in (
+                *_criteria_at_ref(spec_id, resolution.ref, repo_root),
+                *plan_acceptance_contract(resolution.plan),
+            ):
+                plan_contract.setdefault(entry.selector, entry.origin)
+            return coverage_of_selectors(
+                repo_root,
+                spec_id=spec_id,
+                selectors=list(plan_contract),
+                draft=draft,
+                origins=plan_contract,
+                base_ref=resolution.ref,
+            ).model_copy(update={"contract": "plan"})
         return compute_spec_coverage(
             repo_root,
             spec_id=spec_id,

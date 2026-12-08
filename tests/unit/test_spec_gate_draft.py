@@ -212,8 +212,9 @@ def test_unreadable_base_ref_withholds_the_exemption(tmp_path: Path) -> None:
 
 
 def test_draft_selector_in_an_existing_file_stays_missing(tmp_path: Path) -> None:
-    (tmp_path / "tests/unit").mkdir(parents=True)
-    (tmp_path / "tests/unit/test_drafty.py").write_text(
+    repo = _repo(tmp_path, base_status=None, head_status="draft")
+    (repo / "tests/unit").mkdir(parents=True)
+    (repo / "tests/unit/test_drafty.py").write_text(
         "def test_first():\n    assert 1 == 1\n", encoding="utf-8"
     )
     scope = draft_scope(
@@ -224,11 +225,12 @@ def test_draft_selector_in_an_existing_file_stays_missing(tmp_path: Path) -> Non
         spec_path=_SPEC_PATH,
     )
     coverage = coverage_of_selectors(
-        tmp_path, spec_id="SP-DRAFTY", selectors=_SELECTORS, draft=scope
+        repo, spec_id="SP-DRAFTY", selectors=_SELECTORS, draft=scope, base_ref="develop"
     )
     assert coverage.missing == [_SELECTORS[1]]
     assert coverage.planned == []
     assert coverage.n_present == 1
+    assert coverage.draft_refusals == []
     assert coverage.covered is False
 
 
@@ -411,3 +413,71 @@ def test_coverage_of_selectors_fails_closed_when_base_unreadable_for_planned(
     assert at_base_sha.missing == [delivered_selector]
     assert at_base_sha.planned == [absent_selector]
     assert at_base_sha.draft_refusals == []
+
+
+def test_coverage_of_selectors_fails_closed_when_base_unreadable_and_all_selectors_present(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    present_file = "tests/unit/test_delivered.py"
+    present_selector = f"{present_file}::test_ok"
+    (repo / "tests/unit").mkdir(parents=True, exist_ok=True)
+    (repo / present_file).write_text(
+        "def test_ok() -> None:\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    undeclared = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert undeclared is not None
+
+    coverage = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[present_selector],
+        draft=undeclared,
+        base_ref="no-such-branch",
+    )
+
+    assert coverage.covered is False
+    assert coverage.n_present == 1
+    assert coverage.missing == []
+    assert coverage.planned == []
+    assert any(
+        "no-such-branch" in refusal and "fail closed" in refusal
+        for refusal in coverage.draft_refusals
+    )
+
+
+def test_coverage_of_selectors_fails_closed_for_declared_draft_without_base_ref(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    absent_selector = "tests/unit/test_never_delivered.py::test_x"
+    declared = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(),
+        changed_files=[_SPEC_PATH],
+        spec_path=_SPEC_PATH,
+        declared=True,
+    )
+    assert declared is not None
+    assert declared.allows_planned is True
+    assert declared.base_ref is None
+
+    coverage = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[absent_selector],
+        draft=declared,
+    )
+
+    assert coverage.covered is False
+    assert coverage.planned == []
+    assert coverage.missing == [absent_selector]
+    assert any("fail closed" in refusal for refusal in coverage.draft_refusals)

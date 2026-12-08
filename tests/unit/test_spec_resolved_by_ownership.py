@@ -25,6 +25,7 @@ from repoach.review.auto_merge import CIGateOutcome, GateEvaluation, decide_at_h
 from repoach.review.findings import init_findings_schema, record_review_integrity
 from repoach.review.merge_gate import compute_merge_decision, summarise_ledger_facts
 from repoach.review.orchestrator import ReviewTeamOrchestrator, TeamOutcome
+from repoach.review.plan import ActionPlan, PlanStep, render_plan_markdown
 from repoach.review.reviewer import BotRole, ReviewerOutcome, ReviewVerdict
 from repoach.review.spec_gate import (
     SPEC_COVERAGE_RULE_VERSION,
@@ -758,6 +759,94 @@ def test_undeclared_pr_on_draft_spec_refuses_deleting_base_test_file_with_owns_e
     assert decision.merge is False
     assert facts.spec_missing == [delivered_selector]
     assert facts.spec_planned == [absent_file_selector]
+    assert (
+        f"SP-DRAFT: spec acceptance selectors not all present: {delivered_selector} (AC1)"
+        in decision.reasons
+    )
+
+
+def _draft_plan(selectors: list[str]) -> str:
+    return render_plan_markdown(
+        ActionPlan(
+            spec_id="SP-DRAFT",
+            title="Draft owner",
+            summary="Introduce a head plan.",
+            steps=[
+                PlanStep(
+                    index=1,
+                    title="Plan step",
+                    files=sorted({selector.split("::", 1)[0] for selector in selectors}),
+                    action="Promise new tests.",
+                    commit_message="test(review): add planned test",
+                    done_when="green",
+                    unit_tests=selectors,
+                )
+            ],
+        )
+    )
+
+
+def test_undeclared_pr_on_draft_spec_refuses_deleting_base_test_when_adding_head_plan(
+    tmp_path: Path,
+) -> None:
+    delivered_file = "tests/unit/test_present.py"
+    delivered_selector = f"{delivered_file}::test_ok"
+    plan_only_selector = "tests/unit/test_brand_new.py::test_x"
+    plan_path = "docs/plans/SP-DRAFT.md"
+    repo, head = _draft_repo(
+        tmp_path,
+        selectors=[delivered_selector],
+        base_files={delivered_file: "def test_ok() -> None:\n    assert 1 == 1\n"},
+        head_files={
+            _OWNED: "A = 2\n",
+            plan_path: _draft_plan([plan_only_selector]),
+        },
+        deleted_files=(delivered_file,),
+    )
+
+    team = _review(repo, head, [_OWNED, delivered_file, plan_path])
+    facts, decision = _decide(repo, head)
+
+    assert team.spec_source == "ownership"
+    assert team.spec_covered is False
+    assert decision.merge is False
+    assert facts.spec_missing == [delivered_selector]
+    assert facts.spec_planned == [plan_only_selector]
+    assert (
+        f"SP-DRAFT: spec acceptance selectors not all present: {delivered_selector} (AC1)"
+        in decision.reasons
+    )
+
+
+def test_undeclared_pr_on_draft_spec_refuses_renaming_base_test_when_adding_head_plan(
+    tmp_path: Path,
+) -> None:
+    delivered_file = "tests/unit/test_present.py"
+    renamed_file = "tests/unit/test_present_renamed.py"
+    delivered_selector = f"{delivered_file}::test_ok"
+    renamed_selector = f"{renamed_file}::test_ok"
+    plan_only_selector = "tests/unit/test_brand_new.py::test_x"
+    plan_path = "docs/plans/SP-DRAFT.md"
+    repo, head = _draft_repo(
+        tmp_path,
+        selectors=[delivered_selector],
+        base_files={delivered_file: "def test_ok() -> None:\n    assert 1 == 1\n"},
+        head_files={
+            _OWNED: "A = 2\n",
+            renamed_file: "def test_ok() -> None:\n    assert 1 == 1\n",
+            plan_path: _draft_plan([renamed_selector, plan_only_selector]),
+        },
+        deleted_files=(delivered_file,),
+    )
+
+    team = _review(repo, head, [_OWNED, delivered_file, renamed_file, plan_path])
+    facts, decision = _decide(repo, head)
+
+    assert team.spec_source == "ownership"
+    assert team.spec_covered is False
+    assert decision.merge is False
+    assert facts.spec_missing == [delivered_selector]
+    assert facts.spec_planned == [plan_only_selector]
     assert (
         f"SP-DRAFT: spec acceptance selectors not all present: {delivered_selector} (AC1)"
         in decision.reasons
