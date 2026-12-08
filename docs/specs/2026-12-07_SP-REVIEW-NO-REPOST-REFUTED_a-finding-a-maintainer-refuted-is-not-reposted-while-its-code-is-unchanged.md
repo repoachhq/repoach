@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-NO-REPOST-REFUTED
 title: A later run at the same head does not repost a finding whose thread is open or was resolved by the bot or a maintainer
-version: 0.6
+version: 0.7
 status: approved
 author: agent
 created: 2026-12-07
@@ -58,6 +58,7 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
 | F7 | `forge.Comment` carries no commit sha, so the forge's own comments cannot say at which head a thread was opened; the ledger can (F3) | `src/repoach/forge/protocol.py:512-539` |
 | F8 | `detect_closed_threads` counts a resolved thread only when its resolver is the bot or a maintainer (`_resolver_counts`); a resolution by anyone else is reported and not recorded, and an unreadable permission records nothing | `src/repoach/review/finding_post_threads.py:262-342` (at `3d68e04`) |
 | F9 (0.6) | F3 does not hold on GitHub for a batched review. `GitHubForge.post_review` read the created comments from `GET pulls/<N>/reviews/<id>/comments`, which omits the `line` key (measured 2026-12-08 on PR #408, review `6229854271`, comment `4832228022`: `position` 130, no `line` nor `original_line` key); `pair_posted` matches on path and line, so it paired nothing and `record_posted_comments` wrote no row. In the local ledger, every `provenance = posted` row (14, PRs #286-#331) has `review_id` null (the per-comment path); PR #408's findings 309, 311 and 312 have no row, and the merge gate's replays at `d5cb918` posted the same three threads four times (21:22Z, 21:38Z, 22:09Z, 22:13Z) with `"finding_posts": 0` | `src/repoach/forge/github.py:1060-1094`, `:1615` (at `f95b626`); `src/repoach/review/finding_post_record.py:96-104` |
+| F10 (0.7) | Both backfill writers store the finding's `head_sha` as the row's head, not the head the thread was opened at: the forge `Comment` they match on carries no commit (F7). `split_already_threaded` keeps every root at the run's head whatever its provenance, so an older thread linked to a finding at `H` holds the comment back at `H` although `H` is a new head for that thread (issue #409) | `src/repoach/review/finding_post_threads.py:184`, `src/repoach/review/thread_context.py:560`, `src/repoach/review/finding_post_record.py:253-255` (at `6c26609`) |
 
 ## Decisions (0.3, 2026-12-07)
 
@@ -113,6 +114,23 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   The test forge omits `line` on the per-review listing, as GitHub does,
   so a fake can no longer hide F9.
 
+## Decisions (0.7, 2026-12-08)
+
+- D9. **A backfilled root holds nothing back.** A `backfill` row's
+  `head_sha` is the head of the finding it was linked to, not the head
+  its thread was opened at (F10), so it cannot show D1's "already
+  threaded at `H`". `split_already_threaded` judges only the roots the
+  posting path recorded; a comment whose only root at `H` is a backfill
+  row is posted as today, its post records a `posted` row, and D1
+  applies from the next run. Recording the opening head instead needs
+  the forge comment's commit (GitHub `original_commit_id`, GitLab
+  `position.head_sha`), a `Comment` protocol change outside this spec;
+  the backfill rows keep serving the thread readers (refuted-finding
+  sentinel, owner commands, closure detection) unchanged.
+- D10. **Same finding, two reviewers, one run (issue #409 point 2).**
+  Kept, as a follow-up with its own spec, not implemented here: it
+  needs a rule naming which reviewer's comment opens the thread (NG6).
+
 ## Goals
 
 - G1: a replay at `H` posts no thread for a finding whose root post at `H` holds (D1, D3, D6).
@@ -121,6 +139,7 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
 - G4: a thread resolved by a maintainer stays resolved: the run makes no write on it and the open-thread count is unchanged.
 - G5: a new head whose code changed posts the finding again (D2).
 - G6: a thread resolved by someone who is neither the bot nor a maintainer, or whose resolver's permission cannot be read, does not stop the finding being posted at `H` (D6).
+- G7: a backfilled thread root never holds a comment back, so a thread opened at an older head cannot stop a post at a new one (D9).
 
 ## Non-Goals
 
@@ -139,7 +158,7 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
 - NG5: bot identity separation (0.1 NG1) stays a separate spec.
 - NG6: no dedupe inside one run. The ledger read happens before the
   run posts, so two reviewers raising the same finding in one run each
-  post their comment, as today. Follow-up, not implemented here.
+  post their comment, as today. Follow-up, not implemented here (D10).
 
 ## Assumptions
 
@@ -153,13 +172,16 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
 
 ## Known limitations
 
-- L1: a `backfill` row takes the finding's `head_sha`, not the head the
-  thread was opened at (`src/repoach/review/finding_post_threads.py:181`,
-  `src/repoach/review/thread_context.py:560`, at `3d68e04`). For such a row, D1 and D2
-  compare against the finding's head, so a backfilled thread can hold a
-  repost back at the finding's head although it was opened at another
-  one, or hold nothing back at the head it was really opened at. Not
-  fixed here; an issue tracks it.
+- L1 (closed in 0.7 by D9): a `backfill` row takes the finding's
+  `head_sha`, not the head the thread was opened at (F10). It now holds
+  nothing back, so a backfilled thread really opened at `H` lets the
+  finding be posted once more at `H`; that post records a `posted` row,
+  which holds from the next run on.
+
+## Follow-ups
+
+- SP-REVIEW-NO-DUP-IN-ONE-RUN (unwritten; D10, issue #409 point 2): two
+  reviewers raising the same finding in one run open one thread, not two.
 
 ## Interface
 
@@ -236,6 +258,8 @@ unresolved threads for it.
 - A root post recorded on another forge (`finding_posts.forge` is not the run's) → holds nothing back.
 - The comment joins no finding (off the diff, F4) → posted as today.
 - `head_sha` unknown (per-comment fallback path) → nothing held back.
+- The finding's only root at `H` is a `backfill` row → posted, no thread
+  read (D9); a `posted` root at `H` beside it still holds.
 - Two reviewers raise the same finding in one run → both posted (NG6).
 - Two root posts at `H` after a release: one released, the newer one
   open or resolved by a maintainer → held back (D7); both release →
@@ -266,7 +290,7 @@ unresolved threads for it.
 flowchart TD
     C[thread-opening comment at H] --> J{joins a finding at H?}
     J -->|no| P[posted as today]
-    J -->|yes| R{finding has a root post at H?}
+    J -->|yes| R{finding has a posted, not backfilled, root at H? D9}
     R -->|no| P
     R -->|yes| T{each root's thread on the forge, D7}
     T -->|any one open| S[held back: JSON, stderr, log; no write]
@@ -335,6 +359,12 @@ flowchart TD
   `pytest -q "tests/unit/test_forge_conformance.py::test_post_review[github]"`,
   `pytest -q tests/unit/test_forge_conformance.py::test_post_review_pairs_comments_listed_on_a_later_page`,
   `pytest -q tests/unit/test_forge_conformance.py::test_post_review_returns_no_comments_and_logs_when_the_listing_fails`.
+- [ ] AC14 (G7, D9): a thread opened at an older head, linked by
+  `backfill_finding_posts` to the finding at `H` and still open on the
+  forge → the comment at `H` is posted, nothing is held back or released
+  and no thread is read; a `posted` root at `H` beside the backfill row
+  still holds the comment back —
+  `pytest -q tests/unit/test_finding_posts.py -k "backfilled_thread"`.
 
 ## Open Questions
 
@@ -382,3 +412,8 @@ flowchart TD
   fresh run lost its rows the same way. D8 reads the created comments
   from the listing that carries their line (AC12, AC13); the test forge
   now answers as GitHub does.
+- 0.7 (2026-12-08): issue #409, fix ordered by the owner 2026-12-08. A
+  backfilled root no longer holds a repost back (D9, F10, AC14): its
+  head is the finding's, not the thread's, so an older thread silenced a
+  post at a new head, against D2. Point 2 of the issue (same finding,
+  two reviewers, one run) is kept as a follow-up (D10). L1 closed.
