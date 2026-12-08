@@ -25,6 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..core.logging import get_logger
 from ..forge.protocol import Comment, InlineCommentDraft
 from .finding_posts import (
+    PROVENANCE_BACKFILL,
     FindingPost,
     FindingPostIntegrityError,
     fetch_finding_posts,
@@ -224,7 +225,9 @@ def split_already_threaded(
     roots at one head, so the comment is held back when any of them
     holds, and posted again only when every one releases it, each named
     with its reason. A post at another head or on another forge does not
-    hold a comment back.
+    hold a comment back, nor does a ``backfill`` row (0.7 D9): its
+    ``head_sha`` is its finding's head, not the head its thread was
+    opened at, so it cannot show the thread is already at ``head_sha``.
 
     Args:
         db_path: The ledger database.
@@ -251,7 +254,12 @@ def split_already_threaded(
     forge = forge_kind(forge_name)
     roots: dict[int, list[FindingPost]] = {}
     for post in fetch_finding_posts(db_path, pr_number):
-        if post.forge == forge and post.head_sha == head_sha and post.is_root:
+        if (
+            post.forge == forge
+            and post.head_sha == head_sha
+            and post.is_root
+            and post.provenance != PROVENANCE_BACKFILL
+        ):
             roots.setdefault(post.finding_id, []).append(post)
     split = RepostSplit(to_post=[], skipped=[], released=[])
     for comment in comments:

@@ -28,7 +28,11 @@ from repoach.review.finding_post_record import (
     record_posted_comments,
     split_already_threaded,
 )
-from repoach.review.finding_post_threads import RepostThreadCheck, detect_closed_threads
+from repoach.review.finding_post_threads import (
+    RepostThreadCheck,
+    backfill_finding_posts,
+    detect_closed_threads,
+)
 from repoach.review.finding_posts import (
     FindingPost,
     FindingPostIntegrityError,
@@ -848,6 +852,65 @@ def test_a_thread_resolved_by_the_bot_holds_the_comment_back(tmp_path: Path) -> 
     assert (split.to_post, [s.comment_id for s in split.skipped], split.released) == (
         [],
         ["41"],
+        [],
+    )
+
+
+OLD_ROOT_41 = Comment(id=41, author=BOT, body="a guard is missing", path="src/a.py", line=3)
+"""A bot root opened on GUARD's line at an older head; the forge says nothing of that head."""
+
+
+def _backfilled_split(db: Path, *, posted_too: bool) -> tuple[RepostSplit, ThreadForge]:
+    """Backfill OLD_ROOT_41 onto the Sentinel finding at HEAD, optionally beside a posted root 42."""
+    _record(db, [_outcome(BotRole.SENTINEL, [GUARD])])
+    forge = ThreadForge(
+        [ReviewThread(root_id=41, resolved=False), ReviewThread(root_id=42, resolved=False)],
+        inline=[OLD_ROOT_41],
+    )
+    report = backfill_finding_posts(db, forge, PR, bot_login=BOT)
+    assert report.linked == 1
+    [backfilled] = fetch_finding_posts(db, PR)
+    assert (backfilled.provenance, backfilled.head_sha) == ("backfill", HEAD)
+    if posted_too:
+        record_finding_post(
+            db,
+            FindingPost(
+                finding_id=backfilled.finding_id,
+                pr_number=PR,
+                forge="github",
+                head_sha=HEAD,
+                comment_id="42",
+                thread_id="42",
+            ),
+        )
+    check = RepostThreadCheck(forge, pr_number=PR)
+    split = split_already_threaded(
+        db,
+        forge_name="github",
+        pr_number=PR,
+        role=BotRole.SENTINEL,
+        head_sha=HEAD,
+        comments=[GUARD],
+        release_reason=check.release_reason,
+    )
+    return split, forge
+
+
+def test_a_backfilled_thread_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.7 D9: a backfill row carries the finding's head, not the thread's; it holds nothing back."""
+    split, forge = _backfilled_split(tmp_path / "review.db", posted_too=False)
+
+    assert (split.to_post, split.skipped, split.released) == ([GUARD], [], [])
+    assert forge.thread_reads == 0
+
+
+def test_a_posted_root_beside_a_backfilled_thread_still_holds(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.7 D9: only the backfill row is ignored; the posted root at HEAD holds."""
+    split, _ = _backfilled_split(tmp_path / "review.db", posted_too=True)
+
+    assert (split.to_post, [s.comment_id for s in split.skipped], split.released) == (
+        [],
+        ["42"],
         [],
     )
 
