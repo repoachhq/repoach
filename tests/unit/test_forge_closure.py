@@ -1452,7 +1452,12 @@ def test_a_quad_after_a_single_slash_is_a_version_and_a_comparator_allows_spaces
 
 
 class _CountedStr(str):
-    """String subclass counting characters read by slicing, indexing, scanning or iteration."""
+    """Count characters read through the instrumented string operations.
+
+    ``__getitem__`` counts indexing and slicing, while ``__iter__``, ``find``, ``rfind`` and
+    ``count`` count their reads. Reads through ``re``, ``in``, ``startswith`` or ``split`` are
+    invisible, as are operations on the plain ``str`` returned by a slice.
+    """
 
     ops: int
 
