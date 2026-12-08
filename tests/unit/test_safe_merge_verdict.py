@@ -1,8 +1,9 @@
-"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC1, AC2 — the verdicts safe_merge dispatches on.
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC1, AC2, AC13, AC17 — the verdicts safe_merge dispatches on.
 
 The payloads are the shapes ``repoach review gate`` prints
 (``src/repoach/cli/review_cmds.py``) and ``gh pr view --json
-state,mergedAt,mergeCommit,mergedBy`` returns.
+state,mergedAt,mergeCommit,mergedBy`` returns. The AC13 tests drive the
+real ``evaluate_merge_gate`` behind a GitLab boundary fake.
 """
 
 from __future__ import annotations
@@ -103,6 +104,24 @@ def test_already_merged_payload_names_the_reason_and_prints_facts_unknown() -> N
     shown = _shown_facts(verdict.lines[1])
     assert set(shown.values()) == {"unknown"}
     assert "false" not in verdict.lines[1]
+
+
+def test_already_merged_multi_line_reason_keeps_the_fixed_layout() -> None:
+    reason = "ALREADY_MERGED: #396 is already merged\n  into 'develop'\n\tby the lane"
+    verdict = gate_verdict(
+        _payload("ALREADY_MERGED", merge=False, reasons=[reason], facts=_UNKNOWN_FACTS),
+        0,
+        pr_number=396,
+    )
+
+    rendered = verdict.render().split("\n")
+    assert len(rendered) == 3
+    assert rendered[0] == "already-merged"
+    assert rendered[1] == (
+        "PR #396 already merged (ALREADY_MERGED: #396 is already merged into 'develop' by the lane)"
+    )
+    assert rendered[2].startswith(f"  head={_HEAD[:12]}  facts=")
+    assert set(_shown_facts(rendered[2]).values()) == {"unknown"}
 
 
 def test_refused_payload_lists_its_reasons() -> None:

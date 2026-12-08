@@ -101,12 +101,17 @@ def facts_line(payload: Mapping[str, object]) -> str:
     return f"  head={head_text}  facts={json.dumps(shown)}"
 
 
+def _one_line(text: str) -> str:
+    """Return ``text`` with every run of whitespace, newlines included, as one space."""
+    return " ".join(text.split())
+
+
 def _first_reason(payload: Mapping[str, object]) -> str:
-    """Return the gate's first reason, or the outcome when it gave none."""
+    """Return the gate's first reason, or the outcome when it gave none, on one line."""
     reasons = payload.get("reasons")
     if isinstance(reasons, list) and reasons and isinstance(reasons[0], str):
-        return reasons[0]
-    return str(payload.get("outcome"))
+        return _one_line(reasons[0])
+    return _one_line(str(payload.get("outcome")))
 
 
 def gate_verdict(stdout: str, rc: int, *, pr_number: int) -> SafeMergeVerdict:
@@ -122,6 +127,12 @@ def gate_verdict(stdout: str, rc: int, *, pr_number: int) -> SafeMergeVerdict:
         for exit 0 with outcome ``ALREADY_MERGED``; ``refused`` for exit
         5; ``unevaluable`` for anything else, which the script retries and
         then fails on.
+
+        The ``already-merged`` verdict has a fixed layout the script reads
+        by position: the word, then exactly one message line (``PR #<N>
+        already merged (<reason>)``, the reason's whitespace and newline
+        runs collapsed to one space), then the facts line, which
+        ``json.dumps`` keeps on one line.
     """
     payload = _decode_object(stdout)
     if rc == GATE_REFUSED_RC:

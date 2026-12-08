@@ -1,7 +1,7 @@
 ---
 id: SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR
 title: safe_merge tells a PR merged by someone else from a merge-ready PR and from a stale head
-version: 0.3
+version: 0.4
 status: approved
 author: agent
 created: 2026-12-08
@@ -54,11 +54,19 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
   word on its first line, then the lines the script shows. The script
   only dispatches on the word. Reason: the JSON reading and the
   fail-closed rules get unit tests; the shell keeps no inline Python.
+  The `already-merged` gate verdict has a fixed layout the script
+  reads by position: the word, exactly one message line (the reason's
+  whitespace and newline runs collapsed to one space), then the facts
+  line (`json.dumps`, one line). A helper that cannot run (non-zero
+  exit) at step 5 refuses: `could not read the pure gate verdict —
+  refusing to merge`, exit 1, before any retry.
 - D2. **Gate verdicts.** `merge-ready` only for exit 0 with `merge: true`.
   `already-merged` for exit 0 with `outcome == ALREADY_MERGED`; its line
   is `PR #<N> already merged (<reasons[0]>)`, which the script prints
   only when the D3 re-read does not name the actor and commit. `refused` for exit 5
-  (with the `reasons`, or the raw output when it does not decode).
+  (with the `reasons`, or the raw output when it does not decode);
+  the operator may still type `merge` at the emergency prompt, which
+  continues to steps 6 and 7 (their guards still apply).
   `unevaluable` for everything else, an exit 0 that is not `merge: true`
   included: the script retries it like exit 1, then exits 1.
 - D3. **Already merged at step 5.** The script re-reads
@@ -163,12 +171,19 @@ app/repoach-merge at <sha7>` with `facts` all `unknown`, and exits 0.
   'develop')`, exit 0 (D3).
 - The gate exits 0 with `merge: false` and another outcome → retried
   as could-not-evaluate, then exit 1 (D2).
+- The gate answers `ALREADY_MERGED` and the `pr-state` helper crashes →
+  the gate reason line, exit 0 (D3, D5).
+- The gate's reason spans several lines → printed as one line, then
+  the facts line (D1).
 
 ### Failure scenarios
 
 - Heads differ and the PR is open → "stale head detected", exit 1 (D4).
 - Heads differ and the re-read fails → the same refusal (D4).
 - Heads differ and the helper crashes → the same refusal (D4).
+- The branch is gone and the PR reads `CLOSED` → the same refusal (D8).
+- The `gate` helper itself crashes → `could not read the pure gate
+  verdict`, exit 1, no retry, no `gh pr merge` (D1).
 - The pre-merge re-read fails, or the helper crashes → refusal, exit 1 (D5).
 - The gate refuses (exit 5) and stdin is closed → reasons printed, no
   override, non-zero exit, no `gh pr merge` (D2).
@@ -254,11 +269,33 @@ app/repoach-merge at <sha7>` with `facts` all `unknown`, and exits 0.
 - [x] AC15 (D4, D5): the `pr-state` helper crashes at step 6 (heads
   differ) or step 7 (heads agree) → exit 1 with that step's named
   refusal, no `gh pr merge`, the original branch checked out last —
-  `pytest -q tests/unit/test_safe_merge_already_merged.py -k state_helper_crash`.
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_state_helper_crash_lands_in_the_named_refusal`.
 - [x] AC16 (D2): the gate exits 5 and stdin is closed → non-zero exit,
   "pure gate refused the merge" and each reason printed, no override,
   no `gh pr merge` —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_refused_gate_lists_reasons_and_aborts_on_eof`.
+- [x] AC17 (D1): an `ALREADY_MERGED` payload whose reason holds
+  newlines and tab/space runs renders exactly three lines: the word,
+  the reason on one line, the facts line —
+  `pytest -q tests/unit/test_safe_merge_verdict.py::test_already_merged_multi_line_reason_keeps_the_fixed_layout`.
+- [x] AC18 (D1, D3): the script, given that payload and an unreadable
+  state, prints the reason on one line followed only by the facts line,
+  exit 0, no `gh pr merge` —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_gate_already_merged_multi_line_reason_prints_one_line_then_facts`.
+- [x] AC19 (D1): the `gate` helper crashes → exit 1, "could not read
+  the pure gate verdict", one gate run, no `gh pr merge`, the original
+  branch checked out last —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_gate_helper_crash_refuses_without_merging`.
+- [x] AC20 (D3, D5): the gate answers `ALREADY_MERGED` and the
+  `pr-state` helper crashes → exit 0 with the gate reason line, no
+  `gh pr merge`, the original branch checked out last —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_gate_already_merged_with_state_helper_crash_names_the_gate_reason`.
+- [x] AC21 (D4, D8): the branch is gone and the PR reads `CLOSED` →
+  exit 1, "stale head detected", no `gh pr merge` —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_closed_pr_with_stale_head_refuses_as_stale`.
+- [x] AC22 (D2): the gate exits 5 and the operator types `merge` →
+  "Override accepted", steps 6 and 7 run, the PR is merged —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_refused_gate_override_typed_merge_reaches_the_guarded_merge`.
 
 ## History
 
@@ -270,3 +307,6 @@ app/repoach-merge at <sha7>` with `facts` all `unknown`, and exits 0.
 - 0.3 (2026-12-08): PR #418 review round — steps 6 and 7 guard the
   helper call like step 5 (D4, D5), `UNEVALUATED_OUTCOMES` moves to
   `auto_merge.py` (D6), AC13-AC16.
+- 0.4 (2026-12-08): PR #418 review round 4 — the `already-merged`
+  layout is fixed and the reason collapsed to one line (D1); every
+  branch of the step 5-7 dispatch has a test (AC17-AC22).

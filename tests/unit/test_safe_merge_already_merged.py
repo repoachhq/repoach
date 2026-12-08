@@ -1,4 +1,4 @@
-"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9, AC11-AC12 — safe_merge on a PR merged elsewhere.
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9, AC11-AC12, AC14-AC16, AC18-AC22 — safe_merge.sh.
 
 Issue #396: ``repoach review gate`` exits 0 for an already-merged PR,
 ``safe_merge.sh`` printed "pure gate satisfied — merge-ready" with facts
@@ -114,14 +114,14 @@ _FAKE_CI_LOCAL = """#!/usr/bin/env bash
 exit 0
 """
 
-_CRASHING_STATE_HELPER_PYTHON = """#!/usr/bin/env bash
-if [[ " $* " == *" pr-state "* ]] ; then
-    echo "Traceback (most recent call last): injected pr-state helper crash" >&2
+_CRASHING_HELPER_PYTHON = """#!/usr/bin/env bash
+if [[ " $* " == *" repoach.review.safe_merge_verdict $FAKE_CRASHING_SUBCOMMAND "* ]] ; then
+    echo "Traceback (most recent call last): injected $FAKE_CRASHING_SUBCOMMAND helper crash" >&2
     exit 1
 fi
 exec "$FAKE_REAL_PYTHON" "$@"
 """
-"""A ``python`` on PATH whose ``pr-state`` helper run crashes; every other run is the real one."""
+"""A ``python`` on PATH whose verdict-helper run of one subcommand crashes; every other run is real."""
 
 _UNKNOWN_FACTS = {
     "ci_green": False,
@@ -162,6 +162,7 @@ _ALREADY_MERGED_GATE = {
 }
 
 _OPEN_STATE = {"state": "OPEN", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
+_CLOSED_STATE = {"state": "CLOSED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
 _MERGED_STATE = {
     "state": "MERGED",
     "mergedAt": "2026-12-08T06:00:00Z",
@@ -182,7 +183,8 @@ def _run(
     gate_rc: int = 0,
     remote_sha: str = _HEAD_SHA,
     pr_state: dict[str, object] | None = None,
-    state_helper_crashes: bool = False,
+    helper_crashes_on: str | None = None,
+    stdin: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     fixture_scripts = tmp_path / "fixture_repo" / "scripts"
     fixture_scripts.mkdir(parents=True)
@@ -208,11 +210,12 @@ def _run(
     branch_file.write_text(f"{_ORIGINAL_BRANCH}\n", encoding="utf-8")
 
     env = dict(os.environ)
-    if state_helper_crashes:
+    if helper_crashes_on is not None:
         real_python = shutil.which("python", path=env.get("PATH"))
         assert real_python is not None
         env["FAKE_REAL_PYTHON"] = real_python
-        _make_executable(fake_bin / "python", _CRASHING_STATE_HELPER_PYTHON)
+        env["FAKE_CRASHING_SUBCOMMAND"] = helper_crashes_on
+        _make_executable(fake_bin / "python", _CRASHING_HELPER_PYTHON)
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["FAKE_CALL_LOG"] = str(call_log)
     env["FAKE_GATE_JSON"] = str(gate_file)
@@ -222,7 +225,7 @@ def _run(
     env["FAKE_BRANCH_FILE"] = str(branch_file)
     result = subprocess.run(
         [str(fixture_scripts / "safe_merge.sh"), "42"],
-        input="",
+        input=stdin,
         capture_output=True,
         text=True,
         env=env,
@@ -287,8 +290,7 @@ def test_merged_just_before_the_merge_exits_zero_without_merging(tmp_path: Path)
 
 
 def test_closed_without_merge_before_the_merge_refuses(tmp_path: Path) -> None:
-    closed = {"state": "CLOSED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
-    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=closed)
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=_CLOSED_STATE)
 
     out = result.stdout + result.stderr
     assert result.returncode == 1, out
@@ -309,6 +311,7 @@ def test_truly_stale_head_still_refuses(tmp_path: Path) -> None:
     assert f"remote_head={_OTHER_SHA}" in out
     assert "already merged" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
 
 
 def test_stale_head_with_unreadable_state_still_refuses(tmp_path: Path) -> None:
@@ -320,6 +323,20 @@ def test_stale_head_with_unreadable_state_still_refuses(tmp_path: Path) -> None:
     assert f"remote_head={_OTHER_SHA}" in out
     assert "already merged" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_closed_pr_with_stale_head_refuses_as_stale(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, remote_sha="", pr_state=_CLOSED_STATE)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "stale head detected — refusing to merge" in out
+    assert "remote_head=\n" in out
+    assert "closed without merge" not in out
+    assert "already merged" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
 
 
 @pytest.mark.parametrize(
@@ -338,13 +355,73 @@ def test_state_helper_crash_lands_in_the_named_refusal(
         gate=_SATISFIED_GATE,
         remote_sha=remote_sha,
         pr_state=_OPEN_STATE,
-        state_helper_crashes=True,
+        helper_crashes_on="pr-state",
     )
 
     out = result.stdout + result.stderr
     assert result.returncode == 1, out
     assert "injected pr-state helper crash" in out
     assert refusal in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_gate_already_merged_with_state_helper_crash_names_the_gate_reason(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_ALREADY_MERGED_GATE,
+        remote_sha="",
+        pr_state=_MERGED_STATE,
+        helper_crashes_on="pr-state",
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "injected pr-state helper crash" in out
+    assert "PR #42 already merged (ALREADY_MERGED: #42 is already merged into 'develop')" in out
+    assert "already merged by" not in out
+    assert "merge-ready" not in out
+    assert "stale head" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_gate_helper_crash_refuses_without_merging(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path, gate=_SATISFIED_GATE, pr_state=_OPEN_STATE, helper_crashes_on="gate"
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "injected gate helper crash" in out
+    assert "could not read the pure gate verdict — refusing to merge" in out
+    assert "merge-ready" not in out
+    assert calls.count("repoach review gate 42") == 1
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_gate_already_merged_multi_line_reason_prints_one_line_then_facts(
+    tmp_path: Path,
+) -> None:
+    gate = {
+        **_ALREADY_MERGED_GATE,
+        "reasons": ["ALREADY_MERGED: #42 is already merged\n  into 'develop'\nhead=spoofed"],
+    }
+    result, calls = _run(tmp_path, gate=gate, remote_sha="", pr_state=None)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    lines = result.stdout.splitlines()
+    message = next(i for i, line in enumerate(lines) if "already merged (" in line)
+    assert lines[message].endswith(
+        "PR #42 already merged (ALREADY_MERGED: #42 is already merged into 'develop' head=spoofed)"
+        "\033[0m"
+    )
+    assert lines[message + 1].startswith(f"  head={_HEAD_SHA[:12]}  facts=")
+    assert len(lines) == message + 2, lines
     assert "MERGE_FAKE_INVOKED" not in calls
     assert _restored_last(calls), calls
 
@@ -366,6 +443,26 @@ def test_refused_gate_lists_reasons_and_aborts_on_eof(tmp_path: Path) -> None:
     assert "Override accepted" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
     assert calls.count("repoach review gate 42") == 1
+    assert _restored_last(calls), calls
+
+
+def test_refused_gate_override_typed_merge_reaches_the_guarded_merge(tmp_path: Path) -> None:
+    gate = {
+        **_SATISFIED_GATE,
+        "outcome": "SKIP_CI_RED",
+        "merge": False,
+        "reasons": ["ci not green"],
+    }
+    result, calls = _run(tmp_path, gate=gate, gate_rc=5, pr_state=_OPEN_STATE, stdin="merge\n")
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "pure gate refused the merge" in out
+    assert "    - ci not green" in out
+    assert "Override accepted — proceeding." in out
+    assert "head verified" in out
+    assert calls.count("repoach review gate 42") == 1
+    assert "MERGE_FAKE_INVOKED" in calls
 
 
 def test_satisfied_gate_merges(tmp_path: Path) -> None:
@@ -386,8 +483,10 @@ def test_exit_zero_without_merge_true_fails_closed(tmp_path: Path) -> None:
     assert result.returncode == 1, out
     assert "merge-ready" not in out
     assert "could not evaluate the pure gate after 5 attempts (rc=0)" in out
+    assert "gate evaluation failed (gate exited 0 with merge=False outcome=SKIP_CI_RED)" in out
     assert calls.count("repoach review gate 42") == 5
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
 
 
 def test_unreadable_state_before_the_merge_refuses(tmp_path: Path) -> None:
@@ -397,3 +496,4 @@ def test_unreadable_state_before_the_merge_refuses(tmp_path: Path) -> None:
     assert result.returncode == 1, out
     assert "could not re-read the state of PR #42 — refusing to merge" in out
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
