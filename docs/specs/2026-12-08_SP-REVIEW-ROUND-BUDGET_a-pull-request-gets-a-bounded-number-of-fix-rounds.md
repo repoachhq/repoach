@@ -1,17 +1,17 @@
 ---
 id: SP-REVIEW-ROUND-BUDGET
 title: A pull request gets a bounded number of fix rounds, counted from the ledger, and the review escalates when they run out
-version: 0.3
+version: 0.4
 status: approved
 author: agent
 created: 2026-12-08
 updated: 2026-12-08
 
 owns:
-  code: [src/repoach/review/round_budget.py]
+  code: [src/repoach/review/round_budget.py, src/repoach/review/base_config.py]
   resources: []
 
-depends_on: [SP-FINDINGS-INIT-RACE, SP-UNIVERSAL-PROJECT-CONFIG, SP-UNIVERSAL-FORGE, SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ]
+depends_on: [SP-FINDINGS-INIT-RACE, SP-UNIVERSAL-PROJECT-CONFIG, SP-UNIVERSAL-FORGE, SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ, SP-DB-PATH-XDG]
 provides_to: []
 
 constraints:
@@ -69,6 +69,10 @@ Measured on `develop` `48c262d`.
 | F6 | `[review]` holds `bot_username`, `spec_sources`, `generated`; no round setting. Every key needs a template line (the template test round-trips every default) | `src/repoach/project/config.py:665-672`; `src/repoach/project/repoach.toml.template:93-106`; `tests/unit/test_project_config.py:298-312` |
 | F7 | The umbrella SP-REVIEW-CONVERGES 0.9 lists "NG3: no round cap" and F6 "There is no round cap"; its "Easy solution rejected" rejects a cap as the convergence mechanism | `docs/specs/2026-11-15_SP-REVIEW-CONVERGES_umbrella-a-review-converges-in-few-rounds-on-a-budget.md:87`, `:116-122`, `:198` |
 | F8 | The archive comment is rendered by `render_ledger_report`, whose optional sections take line lists | `src/repoach/review/report.py:141-215`; `orchestrator.py:2825-2836` |
+| F13 (0.4) | The forge's bot identity comes from the PR's checkout in CI: the review and the Coder build their forge with `select_forge(cwd=<PR checkout>)`, which takes `[review].bot_username` from that checkout's `repoach.toml` (environment > file > forge default). `find_marked_comment` and `upsert_marked_comment` keep only the comments that identity wrote, so a PR setting `bot_username = "x"` hides the real archive from 0.3's trust check and the count falls back to the job's ledger (≤ 1 in CI) | `src/repoach/review/orchestrator.py:639`; `src/repoach/review/coder_findings.py:504`; `src/repoach/forge/select.py:138`; `src/repoach/project/resolve.py:209-211`; `src/repoach/forge/github.py:1232-1262`, `:1680-1689`; `src/repoach/forge/gitlab.py:948-966` |
+| F14 (0.4) | The environment layer of `bot_username` (`REPOACH_REVIEW_BOT_LOGIN`, `REVIEW_BOT_LOGIN`) is not a PR vector: the project env file is refused when git tracks it and does not allow that key | `src/repoach/core/config.py:84-118`, `:120-185`, `:187-221`; `src/repoach/project/resolve.py:48` |
+| F15 (0.4) | An archive write failure is logged and swallowed, yet the 0.3 dossier fires after `_publish_all` whatever the write did | `orchestrator.py:2932-2941`, `:1256-1271` (at `4af97d9`) |
+| F16 (0.4) | On GitLab the default bot identity is empty (trust no marker), so with no `bot_username` configured no archive is ever trusted and the count is the job's ledger alone, with no line saying so | `src/repoach/project/resolve.py:186-195`; `src/repoach/forge/protocol.py:1052-1062` |
 
 ## Decisions
 
@@ -114,6 +118,33 @@ Measured on `develop` `48c262d`.
   a pull request cannot raise its own budget. No base known, no file at
   the base, or a file that does not parse → `DEFAULT_MAX_ROUNDS` (4),
   logged with the reason; never the PR's value.
+  **0.4 (reformulated, F13):** 0.3 promised "a pull request cannot raise
+  its own budget" but read only `max_rounds` at the base: the bot
+  identity that decides which archive counts still came from the PR's
+  checkout, so a PR could disarm the budget by renaming the bot. 0.4
+  states the guarantee as follows. Every value the round budget depends
+  on comes from **one trusted seam**, `trusted_base_config(root, base)`
+  (`src/repoach/review/base_config.py`): the project configuration
+  parsed from `repoach.toml` at the resolved base tip, or the built-in
+  defaults when there is no base, no file there or no valid file (with
+  the reason). Through it the review and the Coder read (a)
+  `[review].max_rounds` and (b) the bot identity the archive trust check
+  uses, `trusted_bot_username(base_config, forge_name, root)`: the
+  environment layer (F14, operator-set, never the PR's tree) > the base
+  file's `[review].bot_username` when set there > the forge default
+  (`github-actions[bot]` on GitHub, empty on GitLab). The archive is then
+  read from `forge.conversation_comments` and filtered by that identity
+  in `round_budget.py`, never through `find_marked_comment`, whose filter
+  is the PR-configured identity (F13); the heads of every comment the
+  trusted identity wrote and the archive marker opens are united (a PR
+  that renamed the bot makes the forge post extra archive copies, and
+  the stale oldest one must not hide the newest heads).
+  What this PR guarantees: nothing in the PR's own `repoach.toml` can
+  raise the budget or stop the archive from being counted, for the review
+  and the Coder alike. What it does not cover (FU1): every other consumer
+  of `[review].bot_username` and of the PR checkout's configuration still
+  reads the PR's file, including the forge's own marker trust for every
+  other bot-signed comment and the archive write itself.
 - D3 (exhausted): the budget is exhausted when `rounds_used ≥
   max_rounds` **and** the review at the head leaves open blocking
   findings (`ledger_facts.open_blocking_ids` non-empty). A head that the
@@ -141,6 +172,29 @@ Measured on `develop` `48c262d`.
   fires nothing and does not count its head, so its retry is the one
   that fires. Residual: a crash between the store and the fire loses that
   dossier (at most once, never twice).
+  0.4 (F15): "the archive was published" is now observed, not assumed:
+  `_upsert_archive_comment` returns whether the forge accepted the write
+  (a refused or skipped write is logged with its error and returns
+  False) and `_publish_all` returns that result; the dossier fires only
+  when it is True. The once-per-head key is the archive itself when the
+  bot identity is known: the dossier is due when the head is **absent
+  from the trusted archive's heads** (`RoundBudget.head_archived` False),
+  so a run whose archive write failed leaves the fire to the next run at
+  that head (a CI retry, or a forced re-review on a persistent ledger),
+  and a run after a published archive at that head never fires again.
+  With no bot identity (D9) the archive is not read and the key stays the
+  ledger's `head_is_new`. A replay still never fires.
+- D9 (0.4, unknown bot identity, F16): when `trusted_bot_username`
+  returns an empty identity, the budget does not read the archive and
+  says so instead of counting the ledger in silence:
+  `RoundBudget.bot_username` is empty, its JSON carries `bot_username`
+  and `source` (`"archive+ledger"`, or `"ledger"` with no identity),
+  `lines()` adds `round budget: counted from the ledger alone: no bot
+  identity to trust the archive with (set [review].bot_username in
+  repoach.toml on the base branch)`, printed on stderr, and the archive
+  comment carries the `## Round budget` section whenever the source is
+  `"ledger"`, exhausted or not. `docs/merge_gate.md` tells GitLab
+  operators to set `bot_username` on the base branch.
 - D6 (operator-visible): every review run, fresh or replayed, computes
   the budget and carries it in `TeamOutcome.round_budget`: the
   `round_budget` object in the `review pr` JSON and in the archive JSON,
@@ -194,6 +248,11 @@ Measured on `develop` `48c262d`.
 - A2 (0.3): the archive comment is written by the bot identity the forge
   is configured with; a project whose `bot_username` is empty trusts no
   archive (fail-closed, F10) and counts from the ledger alone.
+  0.4: the identity is the base's (D2b), and an empty one is reported
+  (D9). The archive is still written by the identity the forge holds
+  (the token's account); on a PR that renames the bot in its own file,
+  the forge posts a new archive copy instead of editing the old one, and
+  D2b unites every copy the trusted identity wrote.
 
 ## Interface
 
@@ -244,6 +303,44 @@ Measured on `develop` `48c262d`.
   blocking) -> RoundBudget` — `max_rounds` from `read_max_rounds(root,
   base)`, heads from the archive ∪ the ledger; never raises.
 
+0.4, new `src/repoach/review/base_config.py` (the one trusted seam, D2b):
+
+- `BaseConfig` (Pydantic, frozen): `config: ProjectConfig` (the base's,
+  or the defaults), `base: str | None`, `from_base: bool` (True when the
+  file at the base was parsed), `reason: str` (why the defaults apply;
+  empty otherwise).
+- `trusted_base_config(root: Path, base: str | None) -> BaseConfig` —
+  `blob_at(root, base, "repoach.toml")` then `parse_project_config`;
+  never raises, logs the reason the defaults apply.
+- `trusted_bot_username(base_config: BaseConfig, *, forge_name: str,
+  root: Path) -> str` — environment > base file (when set there) > forge
+  default; empty when none names one on GitLab.
+
+0.4 changes to `src/repoach/review/round_budget.py`:
+
+- `read_max_rounds(root, base)` returns
+  `trusted_base_config(root, base).config.review.max_rounds`.
+- `archive_heads(forge, pr_number, *, bot_username: str) -> list[str]` —
+  the heads of every conversation comment `ARCHIVE_MARKER` opens whose
+  author is `bot_username` (`forge.protocol.trusted`), oldest first;
+  `[]` when `bot_username` is empty; raises `ForgeError` when the
+  comments cannot be listed. Replaces the 0.3 `forge.is_trusted_author`
+  check.
+- `RoundBudget.bot_username: str` (the identity the archive was trusted
+  with; empty = not read, D9), `RoundBudget.head_archived: bool` (the
+  head was already in the trusted archive), properties `source`
+  (`"archive+ledger"` / `"ledger"`) and `escalation_due` (`not
+  head_archived` when `bot_username` is set, else `head_is_new`), method
+  `section_lines()` (the `## Round budget` lines: `lines()` when
+  exhausted or when the source is `"ledger"`, else none). `as_json()`
+  adds `bot_username` and `source`.
+- `read_round_budget(...)` keeps its 0.3 signature; it reads the base
+  once through `trusted_base_config` for both values.
+
+`ReviewTeamOrchestrator._upsert_archive_comment(team) -> bool` and
+`_publish_all(...) -> bool`: whether the archive write was accepted
+(D5 0.4).
+
 `[review].max_rounds: int = 4` (1 to `MAX_ROUNDS_CEILING = 100`, 0.3) in
 `ReviewSection`.
 `CoderFindingsResult.round_budget_exhausted: bool`.
@@ -274,6 +371,14 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - (0.3) a run whose row was not stored → no dossier, head not counted;
   the next run at that head fires once.
 - (0.3) a dry run (no `publish`) → nothing fires.
+- (0.4) the PR's checkout sets `bot_username = "x"` and `max_rounds =
+  99`, the base sets the real bot and 2 → the real bot's archive counts,
+  the budget is 2, exhausted when the count reaches 2 (review and Coder).
+- (0.4) the archive write fails → no dossier; the next run at that head
+  whose archive write succeeds fires once; a later run at that head after
+  a published archive fires nothing.
+- (0.4) no bot identity (GitLab, nothing configured) → the ledger alone,
+  reported on stderr, in the JSON (`source: "ledger"`) and in the archive.
 
 ### Failure scenarios
 - ledger or archive unreadable → D7; an unread archive is not rewritten.
@@ -298,6 +403,12 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - Adds dependency (0.3): SP-REVIEW-ROUND-BUDGET ->
   SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ (`round_budget.py` reads the
   base's `repoach.toml` through `generated_git.blob_at`).
+- 0.4: `base_config.py` is owned by this spec and depends on what
+  `round_budget.py` already depends on (SP-UNIVERSAL-PROJECT-CONFIG for
+  `parse_project_config`, `ENV_NAMES`, `default_bot_username`;
+  SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ for `blob_at`), plus
+  SP-DB-PATH-XDG for `core.config.configured_env_value` (the environment
+  layer of the bot identity).
 
 ## Acceptance Criteria
 
@@ -310,6 +421,9 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - [ ] AC7 (0.3, D1b): `pytest -q tests/unit/test_review_round_budget.py -k "archive_heads_count_with_an_empty_ledger or archive_by_another_author_is_ignored or archive_heads_are_bounded or unread_archive_is_not_rewritten"` → green.
 - [ ] AC8 (0.3, D2, D2b): `pytest -q tests/unit/test_review_round_budget.py -k "max_rounds_is_read_at_the_base or base_without_config_is_the_default or coder_reads_max_rounds_at_the_base or max_rounds_refuses"` → green; `101` is refused naming `max_rounds`.
 - [ ] AC9 (0.3, D5): `pytest -q tests/unit/test_review_round_budget.py -k "unstored_run_fires_nothing or new_blocking_head_fires_again or dry_run_fires_nothing"` → green.
+- [ ] AC10 (0.4, D2b): `pytest -q tests/unit/test_review_round_budget.py -k "pr_config_cannot_disarm_the_review_budget or pr_config_cannot_disarm_the_coder_budget or bot_identity_is_read_at_the_base"` → green; the PR's `bot_username = "x"` and `max_rounds = 99` change nothing.
+- [ ] AC11 (0.4, D5): `pytest -q tests/unit/test_review_round_budget.py -k "failed_archive_publish_defers_the_dossier"` → green: no dossier on the failed write, one on the retry at the same head, none after.
+- [ ] AC12 (0.4, D9): `pytest -q tests/unit/test_review_round_budget.py -k "unknown_bot_identity_is_reported"` → green; `docs/merge_gate.md` tells GitLab operators to set `bot_username` on the base branch.
 
 ## Open Questions
 
@@ -324,6 +438,19 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
   checkout in CI too (F2), so a pull request can change how its own spec
   is resolved and which gates run on it. Same defect as D2b, out of this
   slice: an issue reads them at the base the same way.
+  0.4: FU1 also owes `[review].bot_username`. This PR reads it at the
+  base for the round budget's archive check only; every other consumer
+  still takes it from the PR's checkout through `select_forge` /
+  `effective_bot_username`: the forge's marker trust
+  (`find_marked_comment`, `upsert_marked_comment`, `is_trusted_author`,
+  so every bot-signed comment: the archive write, the nit digest, the
+  evidence and merge-attempt markers), `is_bot_login` in
+  `thread_context.py`, `finding_post_threads.py` and
+  `owner_commands.py`, `review_cmds.py`'s `bot_login`, and
+  `ci_entry/cli.py`. FU1 must migrate every one of them, with
+  `spec_sources` and `[gates]`, onto the same seam,
+  `review/base_config.trusted_base_config` (and
+  `trusted_bot_username`), never a second reader.
 - FU2: fold `MAX_CODER_ROUNDS` into `[review].max_rounds` (D8), its own
   spec.
 - FU3: SP-CI-LEDGER-PERSISTS stays unimplemented; D1b no longer depends
