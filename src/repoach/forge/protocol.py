@@ -599,31 +599,38 @@ CHANGES_REQUESTED = "CHANGES_REQUESTED"
 """The forge state of a review that requests changes (GitHub)."""
 
 
-def stale_change_requests(reviews: Sequence[Review], *, author: str, head_sha: str) -> list[Review]:
-    """Select ``author``'s change requests posted on a commit other than ``head_sha``.
+def stale_change_requests(
+    reviews: Sequence[Review], *, author: str, head_sha: str, signature: str
+) -> list[Review]:
+    """Select ``author``'s signed change requests posted on a commit other than ``head_sha``.
 
     SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D2: a review is selected when its
-    author is ``author``, its state is ``CHANGES_REQUESTED``, its commit
-    is known and is not ``head_sha``, and its id is known. A review on
-    ``head_sha``, a dismissed one, anyone else's and one whose commit is
-    unreported are kept. An empty ``author`` or ``head_sha`` selects
-    nothing.
+    author is ``author``, its body carries ``signature`` (D12), its state
+    is ``CHANGES_REQUESTED``, its commit is known and is not
+    ``head_sha``, and its id is known. A review on ``head_sha``, a
+    dismissed one, anyone else's, one the same login posted without the
+    signature and one whose commit is unreported are kept. An empty
+    ``author``, ``head_sha`` or ``signature`` selects nothing.
 
     Args:
         reviews: The pull request's reviews, every page.
         author: The login the forge reported for the review the bot
             posted in this run (D10), never a configured value.
         head_sha: The head the non-blocking verdict was posted on.
+        signature: The footer the bot writes in every review body; every
+            ``GITHUB_TOKEN`` workflow posts under the same login, so the
+            author alone does not name the bot's reviews.
 
     Returns:
         The reviews to dismiss, in listing order.
     """
-    if not author or not head_sha:
+    if not author or not head_sha or not signature:
         return []
     return [
         review
         for review in reviews
         if review.author == author
+        and signature in review.body
         and review.state == CHANGES_REQUESTED
         and review.commit_sha
         and review.commit_sha != head_sha

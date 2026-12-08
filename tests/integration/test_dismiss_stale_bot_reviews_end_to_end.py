@@ -54,14 +54,14 @@ class GitHub(Forge):
         self.dismissals: list[tuple[int, str]] = []
         self._ids = itertools.count(6224734990)
 
-    def add_review(self, login: str, state: str, commit: str) -> dict[str, object]:
+    def add_review(self, login: str, state: str, commit: str, body: str = "") -> dict[str, object]:
         """Append one review to the listing and return it."""
         review: dict[str, object] = {
             "id": next(self._ids),
             "user": {"login": login},
             "state": state,
             "commit_id": commit,
-            "body": "",
+            "body": body,
         }
         self.reviews_listed.append(review)
         return review
@@ -77,7 +77,9 @@ class GitHub(Forge):
         endpoint = next((a for a in args[1:] if "/" in a and not a.startswith("-")), "")
         if args[:3] == ["api", "--method", "POST"] and endpoint.endswith(f"/pulls/{PR}/reviews"):
             payload = json.loads(input_data or "{}")
-            review = self.add_review(BOT, STATES[payload["event"]], payload["commit_id"])
+            review = self.add_review(
+                BOT, STATES[payload["event"]], payload["commit_id"], str(payload.get("body") or "")
+            )
             return GhResult(0, json.dumps(review), "", argv=args)
         if args[:3] == ["api", "--paginate", "--slurp"] and endpoint.endswith(
             f"/pulls/{PR}/reviews"

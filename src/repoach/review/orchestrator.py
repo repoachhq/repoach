@@ -238,18 +238,28 @@ def _render_comment_body(outcome: ReviewerOutcome, comment: ReviewComment) -> st
     )
 
 
+REVIEW_BODY_SIGNATURE = "_— Repoach review bot, "
+"""The footer every reviewer's review body opens with (:func:`_render_review_body`).
+
+SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D12: a stale change request is
+dismissed only when its body carries it, since every ``GITHUB_TOKEN``
+workflow posts under the same login as the bot.
+"""
+
+
 def _render_review_body(outcome: ReviewerOutcome) -> str:
     """Render one reviewer's verdict + summary footer as review body markdown.
 
     Shared by :meth:`ReviewTeamOrchestrator._publish_batched_review`
     and :meth:`ReviewTeamOrchestrator._publish_per_comment` so both
-    paths submit the exact same review body.
+    paths submit the exact same review body. The footer opens with
+    :data:`REVIEW_BODY_SIGNATURE`.
     """
     return (
         f"### {outcome.role.value.title()} review\n\n"
         f"**Verdict:** {outcome.verdict.value}\n\n"
         f"{outcome.summary}\n\n"
-        f"_— Repoach review bot, {outcome.model_used}, "
+        f"{REVIEW_BODY_SIGNATURE}{outcome.model_used}, "
         f"{outcome.tokens_used} tokens, {outcome.elapsed_s}s_"
     )
 
@@ -2353,9 +2363,18 @@ class ReviewTeamOrchestrator:
         author the forge reported for those posted reviews (D10), never
         :attr:`Forge.bot_username`: in CI the configuration is read from
         the PR head, so a configured login is the PR author's to choose.
-        A human's or another account's review, a review on ``head_sha``
-        and a dismissed one are never written to. Each dismissal names
-        the head and the run.
+        A review must also carry :data:`REVIEW_BODY_SIGNATURE` (D12):
+        every ``GITHUB_TOKEN`` workflow posts under the bot's login. A
+        human's or another account's review, an unsigned one, a review
+        on ``head_sha`` and a dismissed one are never written to. Each
+        dismissal names the head and the run.
+
+        Just before dismissing, the PR head is read again (D11): a run
+        at an older head that finishes after a run at a newer one would
+        otherwise dismiss the newer head's change request. When the head
+        moved, nothing is dismissed and the newer run decides; when it
+        cannot be read, nothing is dismissed and the gap is logged at
+        error level.
 
         When the posted reviews report no author, an empty one or two
         different ones, nothing is listed or dismissed and the gap is
@@ -2392,11 +2411,34 @@ class ReviewTeamOrchestrator:
                 error=exc.message[:200],
             )
             return
+        stale = stale_change_requests(
+            reviews, author=bot, head_sha=head_sha, signature=REVIEW_BODY_SIGNATURE
+        )
+        if not stale:
+            return
+        try:
+            current_head = self._forge.head_sha(pr_number)
+        except ForgeError as exc:
+            _log.error(
+                "review_team.stale_reviews_head_unreadable",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                error=exc.message[:200],
+            )
+            return
+        if current_head != head_sha:
+            _log.info(
+                "review_team.stale_reviews_head_moved",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                current_head=current_head,
+            )
+            return
         message = (
             f"Superseded: repoach review posted a non-blocking verdict at {head_sha[:7]} "
             f"(run {current_run_id() or 'unrecorded'})."
         )
-        for review in stale_change_requests(reviews, author=bot, head_sha=head_sha):
+        for review in stale:
             try:
                 self._forge.dismiss_review(pr_number, review.id, message)
             except ForgeStateRefusedError:
