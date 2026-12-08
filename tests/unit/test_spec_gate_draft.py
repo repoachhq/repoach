@@ -345,3 +345,69 @@ def test_draft_scope_undeclared_skips_only_the_code_outside_docs_refusal(tmp_pat
         declared=False,
     )
     assert approved_head is None
+
+
+def test_coverage_of_selectors_fails_closed_when_base_unreadable_for_planned(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    delivered_file = "tests/unit/test_delivered.py"
+    delivered_selector = f"{delivered_file}::test_ok"
+    absent_selector = "tests/unit/test_never_delivered.py"
+    _git(repo, "checkout", "-q", "develop")
+    (repo / "tests/unit").mkdir(parents=True, exist_ok=True)
+    (repo / delivered_file).write_text(
+        "def test_ok() -> None:\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "deliver test at base")
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "develop"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    _git(repo, "checkout", "-q", "docs/sp-drafty")
+    (repo / delivered_file).unlink(missing_ok=True)
+
+    undeclared = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert undeclared is not None
+
+    missing_base = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[delivered_selector, absent_selector],
+        draft=undeclared,
+    )
+    assert missing_base.covered is False
+    assert missing_base.planned == []
+    assert missing_base.missing == [delivered_selector, absent_selector]
+    assert any("fail closed" in refusal for refusal in missing_base.draft_refusals)
+
+    unreadable_base = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[delivered_selector, absent_selector],
+        draft=undeclared,
+        base_ref="no-such-branch",
+    )
+    assert unreadable_base.covered is False
+    assert unreadable_base.planned == []
+    assert unreadable_base.missing == [delivered_selector, absent_selector]
+    assert any("no-such-branch" in refusal for refusal in unreadable_base.draft_refusals)
+
+    at_base_sha = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[delivered_selector, absent_selector],
+        draft=undeclared,
+        base_ref=base_sha,
+    )
+    assert at_base_sha.covered is False
+    assert at_base_sha.missing == [delivered_selector]
+    assert at_base_sha.planned == [absent_selector]
+    assert at_base_sha.draft_refusals == []
