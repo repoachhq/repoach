@@ -80,6 +80,7 @@
         "thread_id": null
       }
     ],
+    "commit_sha": "",
     "id": 77,
     "state": "REQUEST_CHANGES"
   },

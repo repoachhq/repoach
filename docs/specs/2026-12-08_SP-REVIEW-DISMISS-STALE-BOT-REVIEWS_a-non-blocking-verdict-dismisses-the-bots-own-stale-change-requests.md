@@ -11,7 +11,7 @@ owns:
   code: [tests/unit/test_dismiss_stale_bot_reviews.py, tests/integration/test_dismiss_stale_bot_reviews_end_to_end.py]
   resources: []
 
-depends_on: [SP-UNIVERSAL-FORGE, SP-ORCH-DOCSTRING, SP-REVIEW-POST-BATCH, SP-DRY-RUN-NEVER-POSTS, SP-RETRY-BACKOFF-DEDUP]
+depends_on: [SP-UNIVERSAL-FORGE, SP-ORCH-DOCSTRING, SP-REVIEW-POST-BATCH, SP-DRY-RUN-NEVER-POSTS, SP-RETRY-BACKOFF-DEDUP, SP-UNIVERSAL-PROVIDERS]
 provides_to: []
 
 constraints: {}
@@ -202,6 +202,7 @@ verdict at <H7> (run <id>).` `reviewDecision` no longer reads
 - Adds dependency: -> SP-REVIEW-POST-BATCH (the batched path is the trigger).
 - Adds dependency: -> SP-DRY-RUN-NEVER-POSTS (the dismissal is a barrier-guarded write).
 - Adds dependency: -> SP-RETRY-BACKOFF-DEDUP (owner of `review/reviewer.py`; the tests build `ReviewerOutcome`).
+- Adds dependency: -> SP-UNIVERSAL-PROVIDERS (owner of `providers/usage.py`; the message names `current_run_id()` and the unit test opens a real `usage_run`).
 - Amends SP-UNIVERSAL-FORGE: one protocol method (`dismiss_review`) and one `Review` field (`commit_sha`); `fixture_pipeline.WRITE_METHODS` lists the new write; the `reviews` / `post_review` fixtures' results carry `commit_sha` (D9).
 - Amends SP-RECORDER-REDACTS-BY-CLASS: `commit_id` joins `RECORDED_FIELDS` (D9); its redaction test expects the new field.
 - Amends SP-REVIEW-NITS-ONE-COMMENT: its in-memory test forge implements `reviews` / `dismiss_review`, as the protocol now requires.

@@ -1470,6 +1470,7 @@ class GitHubForge:
                 author=comment_author_login(r) or "",
                 state=str(r.get("state") or ""),
                 body=str(r.get("body") or ""),
+                commit_sha=str(r.get("commit_id") or ""),
             )
             for r in data
             if isinstance(r, dict)
@@ -1613,6 +1614,28 @@ class GitHubForge:
             body=review.body,
             comments=posted,
         )
+
+    @write_barrier
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Dismiss review ``review_id`` (``PUT pulls/<N>/reviews/<id>/dismissals``).
+
+        Raises:
+            ForgeError: The forge rejected the dismissal (403, 422, network).
+        """
+        payload = {"message": message, "event": "DISMISS"}
+        res = self._write(
+            [
+                "api",
+                "--method",
+                "PUT",
+                f"repos/:owner/:repo/pulls/{number}/reviews/{review_id}/dismissals",
+                "--input",
+                "-",
+            ],
+            input_data=json.dumps(payload),
+        )
+        if not res.ok:
+            raise_for_gh(res, number=number)
 
     @write_barrier
     def reply(self, number: int, comment_id: int, body: str) -> Comment:

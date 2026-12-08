@@ -899,6 +899,21 @@ class GitLabForge:
         )
 
     @write_barrier
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Refuse: GitLab posts no change request, so there is none to dismiss.
+
+        :meth:`reviews` lists approvals only and :meth:`post_review` posts a
+        note, so :func:`~repoach.forge.protocol.stale_change_requests`
+        never selects a GitLab review (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D6).
+
+        Raises:
+            ForgeError: Always.
+        """
+        raise ForgeError(
+            f"GitLab has no change-request review to dismiss (MR !{number}, review {review_id})"
+        )
+
+    @write_barrier
     def reply(self, number: int, comment_id: int, body: str) -> Comment:
         """Reply in the discussion holding note ``comment_id``.
 

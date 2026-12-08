@@ -598,7 +598,14 @@ def test_recorder_writes_class_words_and_a_replayed_result(
     )
     assert tmp_path.name not in text
     assert fixture["result"] == [
-        {"author": "author", "body": "lgtm", "comments": [], "id": 9, "state": "APPROVED"}
+        {
+            "author": "author",
+            "body": "lgtm",
+            "comments": [],
+            "commit_sha": "",
+            "id": 9,
+            "state": "APPROVED",
+        }
     ]
 
 
@@ -1215,6 +1222,7 @@ def test_a_login_equal_to_a_git_word_is_replaced_everywhere(
             "author": "author",
             "body": "rebase on author",
             "comments": [],
+            "commit_sha": "",
             "id": 9,
             "state": "APPROVED",
         }

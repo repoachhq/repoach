@@ -99,6 +99,12 @@ class MemoryForge:
         self.inline.extend(posted)
         return Review(id=next(self._ids), author="bot", body=review.body, comments=posted)
 
+    def reviews(self, number: int) -> list[Review]:
+        return []
+
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        raise ForgeError(f"no review {review_id} to dismiss")
+
     def post_comment(
         self,
         number: int,
