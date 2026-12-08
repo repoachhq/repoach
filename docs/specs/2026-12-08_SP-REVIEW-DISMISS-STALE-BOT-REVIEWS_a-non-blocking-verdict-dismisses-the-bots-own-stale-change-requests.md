@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-DISMISS-STALE-BOT-REVIEWS
 title: A non-blocking verdict at a head dismisses the bot's own change requests on older heads
-version: 0.2
+version: 0.3
 status: approved
 author: agent
 created: 2026-12-08
@@ -64,7 +64,8 @@ Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
   triggers nothing. A run where every posted verdict is
   `REQUEST_CHANGES` dismisses nothing.
 - D2. **Selection.** A review is dismissed when all hold: its author is
-  the dismissing identity (D10), its state is `CHANGES_REQUESTED`, its
+  the dismissing identity (D10), its body carries the repoach review
+  signature (D12), its state is `CHANGES_REQUESTED`, its
   commit is known and differs from `H`, and its id is known. A review on
   `H` itself, a `DISMISSED` review (already dismissed), a human's review
   and another bot's review are kept. An empty identity selects nothing.
@@ -123,6 +124,29 @@ Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
   `review_team.stale_reviews_no_posted_author` is logged at error level.
   `Forge.bot_username` keeps its other uses (marker trust).
 
+## Decisions (0.3, 2026-12-08)
+
+- D11. **A newer head owns the dismissal.** `commit != H` means
+  "another commit", not "an older one": a slow run at `H1` finishing
+  after a run at `H2` would otherwise dismiss the change request `H2`'s
+  run posted. Just before the first dismissal, the run re-reads the PR
+  head through the forge (`Forge.head_sha`). When it is no longer `H`,
+  nothing is dismissed and `review_team.stale_reviews_head_moved` is
+  logged at info level with both heads: the run at the newer head owns
+  the decision. A head read that fails dismisses nothing and logs
+  `review_team.stale_reviews_head_unreadable` at error level (D5). The
+  read happens only when at least one review is selected.
+- D12. **The review must carry the repoach signature.** Every workflow
+  that runs on `GITHUB_TOKEN` posts as `github-actions[bot]`, so the
+  author alone (D10) cannot tell a repoach review from a lint or policy
+  workflow's. A review is selected only when its body also carries
+  `REVIEW_BODY_SIGNATURE` (`_— Repoach review bot, `), the footer
+  `_render_review_body` already writes on every reviewer's review on
+  both the batched and the per-comment path. The literal is hoisted into
+  that constant, which `_render_review_body` itself uses, so the writer
+  and the selector cannot drift. Author and signature are both
+  required; an empty signature selects nothing.
+
 ## Security
 
 The review job reads its project configuration from the PR head (F10),
@@ -138,7 +162,7 @@ spec and is out of its scope.
 ## Goals
 
 - G1: a non-blocking verdict at `H` leaves no bot `REQUEST_CHANGES` review on another head undismissed (D1, D2).
-- G2: human reviews, other bots' reviews, reviews on `H` and already dismissed reviews are never written to (D2).
+- G2: human reviews, other bots' reviews, reviews another workflow posted under the same login, reviews on `H` and already dismissed reviews are never written to (D2, D12); a run whose head was superseded writes nothing (D11).
 - G3: a failed listing or dismissal is named in the log and changes nothing else in the run (D5).
 - G4: the dismissing identity comes from the forge's answer to the review posted in this run, never from configuration a PR can change; no login literal is added (D10).
 
@@ -170,7 +194,7 @@ class Review(_Model):
     commit_sha: str = ""
 
 def stale_change_requests(
-    reviews: Sequence[Review], *, author: str, head_sha: str
+    reviews: Sequence[Review], *, author: str, head_sha: str, signature: str
 ) -> list[Review]: ...
 
 class Forge(Protocol):
@@ -180,6 +204,7 @@ class Forge(Protocol):
 def dismiss_review(self, number: int, review_id: int, message: str) -> None: ...
 
 # src/repoach/review/orchestrator.py (changed)
+REVIEW_BODY_SIGNATURE = "_— Repoach review bot, "
 ReviewTeamOrchestrator._dismiss_stale_reviews(
     pr_number: int, *, head_sha: str, authors: set[str]
 ) -> None
@@ -188,7 +213,9 @@ ReviewTeamOrchestrator._dismiss_stale_reviews(
 Outputs: log events `review_team.stale_review_dismissed` (info),
 `review_team.stale_review_dismiss_failed` (error),
 `review_team.stale_reviews_unreadable` (error),
-`review_team.stale_reviews_no_posted_author` (error).
+`review_team.stale_reviews_no_posted_author` (error),
+`review_team.stale_reviews_head_moved` (info),
+`review_team.stale_reviews_head_unreadable` (error).
 
 Errors: none raised from the dismissal pass but `ForgeStateRefusedError`
 (D5).
@@ -222,6 +249,10 @@ verdict at <H7> (run <id>).` `reviewDecision` no longer reads
 - `repoach.toml` sets `bot_username` to a maintainer's login → that
   maintainer's change requests are kept; the posting account's stale
   ones are dismissed (D10).
+- A change request by the same login without the repoach signature
+  (another `GITHUB_TOKEN` workflow) → kept (D12).
+- The PR head moved past `H` while the run published → nothing
+  dismissed, info logged; the newer run decides (D11).
 
 ### Failure scenarios
 
@@ -251,8 +282,10 @@ flowchart TD
     P[every reviewer published at H] --> T{any APPROVE/COMMENT batched at H?}
     T -->|no| N[nothing dismissed]
     T -->|yes| L[list reviews, every page]
-    L --> S[select: bot author, CHANGES_REQUESTED, commit known and not H]
-    S --> D[dismiss each, message names H and run]
+    L --> S[select: posted author, repoach signature, CHANGES_REQUESTED, commit known and not H]
+    S --> R{PR head still H?}
+    R -->|no| M[nothing dismissed, newer run owns it]
+    R -->|yes| D[dismiss each, message names H and run]
     D -->|failure| E[error logged, next review, run continues]
 ```
 
@@ -266,10 +299,18 @@ flowchart TD
   page of the listing; `GitHubForge.dismiss_review` sends `PUT
   .../reviews/<id>/dismissals` with the message and `DISMISS`, and is
   refused by a read-only barrier before any process starts —
-  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "page_two or dismissal_endpoint or read_only"`.
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "page_two or dismissal_endpoint or read_only"`;
+  `GitLabForge.dismiss_review` raises `ForgeError` naming the MR and the
+  review id —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "gitlab_dismiss_review"`.
 - [ ] AC3 (D1, D4): an `APPROVE` at `H` dismisses the bot's older change
   request with a message naming `H` and the run; a `REQUEST_CHANGES` at
-  `H`, and a `REQUEST_CHANGES` downgraded to `COMMENT`, dismiss nothing —
+  `H`, and a `REQUEST_CHANGES` downgraded to `COMMENT`, dismiss nothing;
+  a run whose only non-blocking verdict is `COMMENT` dismisses; four
+  reviewers list the reviews once; a batched review rejected for every
+  event with a head set dismisses nothing (D3); a
+  `ForgeStateRefusedError` on a dismissal propagates and no later review
+  is dismissed (D5) —
   `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "orchestrator"`.
 - [ ] AC4 (G3, D5): a rejected dismissal and a failed listing are
   logged at error level, the next stale review is still dismissed, and
@@ -293,6 +334,16 @@ flowchart TD
   `review_team.stale_reviews_no_posted_author` at error level; the
   GitHub forge reads the posted review's author from that response —
   `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "identity or posted_author"`.
+- [ ] AC7 (G2, D11): when the PR head read just before dismissing is no
+  longer `H`, nothing is dismissed and
+  `review_team.stale_reviews_head_moved` is logged at info level with
+  both heads; a head read that fails dismisses nothing and logs
+  `review_team.stale_reviews_head_unreadable` at error level —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "newer_head or head_unreadable"`.
+- [ ] AC8 (G2, D12): a change request by the posting login whose body
+  lacks `REVIEW_BODY_SIGNATURE` is kept, at the selection and through
+  `_publish_all`; the body `_render_review_body` writes carries it —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "signature"`.
 
 ## Open Questions
 
@@ -307,3 +358,10 @@ flowchart TD
   PR-authored `repoach.toml` in CI, so selecting by it let a PR dismiss a
   maintainer's change request. The orchestrator decided the identity is
   the author the forge reports for the review posted in the run.
+- 0.3 (2026-12-08): D11, D12, G2, AC7-AC8, AC2-AC3 widened. Review of
+  PR #413 at `17f5bc7`: a slow run at an older head could dismiss a
+  newer head's change request (architect), and every `GITHUB_TOKEN`
+  workflow posts as `github-actions[bot]`, so the author alone could
+  select another workflow's review (sentinel). The orchestrator accepted
+  both: re-read the head before dismissing, and require the repoach
+  review signature alongside the author.
