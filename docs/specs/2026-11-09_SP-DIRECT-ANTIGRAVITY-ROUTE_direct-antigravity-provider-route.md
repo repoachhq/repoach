@@ -1,17 +1,17 @@
 ---
 id: SP-DIRECT-ANTIGRAVITY-ROUTE
 title: Direct in-process antigravity provider route and doctor preflight
-version: 0.4.13
+version: 0.4.14
 status: approved
 author: agent
 created: 2026-11-09
-updated: 2026-12-04
+updated: 2026-12-08
 
 owns:
   code: [src/repoach/cli/doctor_cmds.py, tests/unit/test_provider_direct_antigravity.py]
   resources: []
 
-depends_on: [SP-PROVIDER-ANTIGRAVITY-CLI, SP-UNIVERSAL-PROVIDERS, SP-UNIVERSAL-PROJECT-CONFIG, SP-USAGE-LEDGER, SP-DB-PATH-XDG]
+depends_on: [SP-PROVIDER-ANTIGRAVITY-CLI, SP-UNIVERSAL-PROVIDERS, SP-UNIVERSAL-PROJECT-CONFIG, SP-USAGE-LEDGER, SP-DB-PATH-XDG, SP-ANTHROPIC-BUDGET-GUARD]
 provides_to: []
 
 constraints:
@@ -25,6 +25,7 @@ constraints:
 
 ## Changelog
 
+- v0.4.14 (2026-12-08): Declare `SP-ANTHROPIC-BUDGET-GUARD` in `depends_on` after `src/repoach/providers/prices.py` moved there from `SP-UNIVERSAL-PROVIDERS` (0.3.2), satisfying `repoach arch check` for `tests/unit/test_provider_direct_antigravity.py`. Docs only.
 - v0.4.13 (2026-12-04): PR #361 review, thread `PRRT_kwDOTKBh0c6_hd0Y` (sentinel, major). An absolute `[provider].cli_path` from `repoach.toml` could still point inside the checkout: runner checkout paths are predictable, so a PR could commit the absolute path of its own script. The file's `cli_path` is now also refused when the executable `shutil.which` finds, with symlinks resolved, lies inside `route.root` (also resolved): a symlink outside the checkout that points inside it counts as inside. The `ProviderConfigError` names `[provider].cli_path` and says it must not point inside the repository (G2, AC5). `REPOACH_ANTIGRAVITY_CLI_PATH`, the `PATH` default and `claude_code`'s `cli_path` are unchanged (#362).
 - v0.4.12 (2026-12-04): PR #361 review, finding #269 (thread `PRRT_kwDOTKBh0c6_hHtz`). A `[provider].cli_path` read from `repoach.toml` for `agy` must be absolute: `shutil.which` resolves a relative value against the process cwd, often the checkout under review, so a committed `cli_path = "./tools/agy"` could make `doctor` or a review run a repository file as `agy`, and turns keep `GEMINI_API_KEY`. A relative file value now raises `ProviderConfigError` naming `[provider].cli_path` before anything runs (G2, AC5). `REPOACH_ANTIGRAVITY_CLI_PATH` and the `PATH` default are unchanged: the operator's environment is not repository content. `claude_code`'s `cli_path` is unchanged; the cross-kind policy stays #362.
 - v0.4.11 (2026-12-04): `owns.code` keeps only the files no other spec owns (`doctor_cmds.py`, this spec's test). `select.py`, `errors.py`, `prices.py` and `tests/provider_fakes.py` stay owned by `SP-UNIVERSAL-PROVIDERS` (it owns `src/repoach/providers/`), and the antigravity `__init__.py`, `client.py` and `probe.py` by `SP-PROVIDER-ANTIGRAVITY-CLI`: claiming them made `repoach arch check` attribute their imports to this spec (7 undeclared edges, the `gate` job failed on 5c017fc). This spec still edits those files, as the shared edits of v0.4.2 describe; it just no longer co-owns them. Docs only.

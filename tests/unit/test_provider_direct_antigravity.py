@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+import errno
 import logging
 import os
 import signal
@@ -492,13 +494,14 @@ def _process_state(pid: int) -> str:
 
     A killed orphan stays visible to ``os.kill(pid, 0)`` until its new parent
     reaps it, which a busy subreaper can delay; the state letter tells the
-    two apart. Returns ``"unknown"`` where ``/proc`` is absent.
+    two apart. Returns ``"unknown"`` where ``/proc`` is absent or the process
+    is reaped mid-read.
     """
     stat_path = f"/proc/{pid}/stat"
     try:
         with open(stat_path, encoding="utf-8") as stat:
             raw = stat.read()
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ProcessLookupError) as exc:
         _log.info("no /proc entry for %s: %s", pid, exc)
         return "unknown"
     return raw.rsplit(")", 1)[1].split()[0]
@@ -583,3 +586,37 @@ def test_version_probe_runs_once_on_each_route_path(
     assert len(read_calls(version_log)) == 1
     build_direct_provider(resolve_route(clone), timeout_s=5.0)
     assert len(read_calls(version_log)) == 2
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(ProcessLookupError(errno.ESRCH, "No such process"), id="esrch"),
+        pytest.param(FileNotFoundError(errno.ENOENT, "No such file or directory"), id="enoent"),
+    ],
+)
+def test_process_state_treats_proc_stat_read_race_as_unknown(
+    monkeypatch: pytest.MonkeyPatch, exc: OSError
+) -> None:
+    """``_process_state`` returns ``"unknown"`` on ENOENT or mid-read ESRCH."""
+    original_open = builtins.open
+
+    class MidReadGone:
+        def __enter__(self) -> MidReadGone:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> str:
+            raise exc
+
+    def fail_on_proc_stat(file: object, *args: object, **kwargs: object) -> object:
+        if file == "/proc/999999/stat":
+            if isinstance(exc, ProcessLookupError):
+                return MidReadGone()
+            raise exc
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fail_on_proc_stat)
+    assert _process_state(999999) == "unknown"
