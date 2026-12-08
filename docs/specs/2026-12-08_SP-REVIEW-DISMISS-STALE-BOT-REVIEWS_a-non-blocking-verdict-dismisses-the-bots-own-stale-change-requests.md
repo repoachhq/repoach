@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-DISMISS-STALE-BOT-REVIEWS
 title: A non-blocking verdict at a head dismisses the bot's own change requests on older heads
-version: 0.3
+version: 0.4
 status: approved
 author: agent
 created: 2026-12-08
@@ -139,13 +139,31 @@ Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
 - D12. **The review must carry the repoach signature.** Every workflow
   that runs on `GITHUB_TOKEN` posts as `github-actions[bot]`, so the
   author alone (D10) cannot tell a repoach review from a lint or policy
-  workflow's. A review is selected only when its body also carries
-  `REVIEW_BODY_SIGNATURE` (`_— Repoach review bot, `), the footer
-  `_render_review_body` already writes on every reviewer's review on
-  both the batched and the per-comment path. The literal is hoisted into
-  that constant, which `_render_review_body` itself uses, so the writer
-  and the selector cannot drift. Author and signature are both
-  required; an empty signature selects nothing.
+  workflow's. A review is selected only when the last non-empty line of
+  its body (its footer) also opens with `REVIEW_BODY_SIGNATURE`
+  (`_— Repoach review bot, `), the footer `_render_review_body` already
+  writes as the last line of every reviewer's review on both the batched
+  and the per-comment path. The literal is hoisted into that constant,
+  which `_render_review_body` itself uses, so the writer and the
+  selector cannot drift. Author and signature are both required; an
+  empty signature selects nothing. Amended in 0.4: the match is
+  `startswith` on the footer line, not a substring of the whole body, so
+  a same-login workflow that quotes PR-author text containing the
+  signature, under a last line of its own, is kept.
+
+## Decisions (0.4, 2026-12-08)
+
+- D13. **`post_review`'s `author` is forge-reported, never configured.**
+  `Forge.post_review` returns the poster the forge reported in its
+  answer to that write, or `""` when the answer names none; never a
+  configured login such as `bot_username`. The protocol docstring states
+  it. GitHub: the created review's `user.login` on the batched path, `""`
+  on the bare `gh pr review` path (D10). GitLab already conforms: its
+  returned author is the `author.username` of the verdict note GitLab
+  answers to the `POST .../notes` (`note_to_comment`, `_username`); the
+  committed GitLab fixtures show `repoach-bot` there because the
+  synthetic note author equals the configured login, not because the
+  configured login is stamped. GitLab never dismisses anyway (D6, NG2).
 
 ## Security
 
@@ -181,9 +199,10 @@ spec and is out of its scope.
 - A1: the token the bot posts with may dismiss a review (`pull-requests:
   write`). When it may not, D5 names the 403 and the review is dismissed
   by hand, as today.
-- A2: GitHub reports the author of a review posted by the Actions
-  `GITHUB_TOKEN` as `github-actions[bot]`, the default
-  `review_bot_login`.
+- A2: GitHub reports the same login (`github-actions[bot]` under the
+  Actions `GITHUB_TOKEN`) for the review the bot posts in this run and
+  for the older reviews it posted with the same credential, so the
+  posted review's `user.login` (D10) names them.
 
 ## Interface
 
@@ -251,6 +270,8 @@ verdict at <H7> (run <id>).` `reviewDecision` no longer reads
   ones are dismissed (D10).
 - A change request by the same login without the repoach signature
   (another `GITHUB_TOKEN` workflow) → kept (D12).
+- A change request by the same login that quotes the signature mid-body
+  but ends on another last line → kept (D12).
 - The PR head moved past `H` while the run published → nothing
   dismissed, info logged; the newer run decides (D11).
 
@@ -302,7 +323,10 @@ flowchart TD
   `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "page_two or dismissal_endpoint or read_only"`;
   `GitLabForge.dismiss_review` raises `ForgeError` naming the MR and the
   review id —
-  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "gitlab_dismiss_review"`.
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "gitlab_dismiss_review"`;
+  the bench's `LocalDiffForge.dismiss_review` refuses like every other
+  write —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "local_forge_refuses_dismiss_review"`.
 - [ ] AC3 (D1, D4): an `APPROVE` at `H` dismisses the bot's older change
   request with a message naming `H` and the run; a `REQUEST_CHANGES` at
   `H`, and a `REQUEST_CHANGES` downgraded to `COMMENT`, dismiss nothing;
@@ -310,7 +334,8 @@ flowchart TD
   reviewers list the reviews once; a batched review rejected for every
   event with a head set dismisses nothing (D3); a
   `ForgeStateRefusedError` on a dismissal propagates and no later review
-  is dismissed (D5) —
+  is dismissed (D5); published outside a `usage_run`, the message ends
+  `(run unrecorded).` (D4) —
   `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "orchestrator"`.
 - [ ] AC4 (G3, D5): a rejected dismissal and a failed listing are
   logged at error level, the next stale review is still dismissed, and
@@ -332,7 +357,9 @@ flowchart TD
   head is kept and the bot's is dismissed; a batched-review response
   without `user` dismisses nothing and logs
   `review_team.stale_reviews_no_posted_author` at error level; the
-  GitHub forge reads the posted review's author from that response —
+  GitHub forge reads the posted review's author from that response, and
+  the GitLab forge from the created note's `author.username`, `""` when
+  absent, never `bot_username` (D13) —
   `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "identity or posted_author"`.
 - [ ] AC7 (G2, D11): when the PR head read just before dismissing is no
   longer `H`, nothing is dismissed and
@@ -342,7 +369,8 @@ flowchart TD
   `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "newer_head or head_unreadable"`.
 - [ ] AC8 (G2, D12): a change request by the posting login whose body
   lacks `REVIEW_BODY_SIGNATURE` is kept, at the selection and through
-  `_publish_all`; the body `_render_review_body` writes carries it —
+  `_publish_all`; one that quotes the signature mid-body under another
+  last line is kept; the body `_render_review_body` writes carries it —
   `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "signature"`.
 
 ## Open Questions
@@ -365,3 +393,8 @@ flowchart TD
   select another workflow's review (sentinel). The orchestrator accepted
   both: re-read the head before dismissing, and require the repoach
   review signature alongside the author.
+- 0.4 (2026-12-08): D12 amended (footer `startswith`, not substring),
+  D13, A2 restated, AC2/AC3/AC6/AC8 widened. Review of PR #413 at
+  `fb62140`/`79101b0`: a quoted signature could spoof D12 (sentinel),
+  and `post_review`'s `author` had no stated contract across forges
+  (architect, scribe). The orchestrator accepted both.
