@@ -23,6 +23,13 @@ decision refuses, one reason per line, when:
 When any of these refuses, the lines naming the findings of older heads
 still blocking after their re-check at head follow them.
 
+For an undeclared PR resolved by ownership against a `draft`/`proposed`
+spec, selectors whose test file is absent at both base and head are
+reported as `planned` (non-blocking) rather than `missing`, while
+deleted or renamed base test files, missing tests in existing files,
+base-approved specs, owned `docs/` paths, unreadable bases, and
+declared PRs keep refusing (SP-OWNERSHIP-DRAFT-IS-PLANNED).
+
 ## An open review thread blocks the merge
 
 Rule (owner, SP-OPEN-THREADS-BLOCK-THE-MERGE): while a review thread is

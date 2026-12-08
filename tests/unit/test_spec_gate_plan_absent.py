@@ -494,8 +494,8 @@ def test_stored_plan_absent_row_is_regraded_by_the_new_rule(tmp_path: Path) -> N
     _, decision = _decide(repo, db, head, changed)
 
     latest = fetch_spec_coverage(db, 7, head_sha=head)[-1]
-    assert SPEC_COVERAGE_RULE_VERSION == 2
-    assert latest.rule_version == 2
+    assert SPEC_COVERAGE_RULE_VERSION == 3
+    assert latest.rule_version == SPEC_COVERAGE_RULE_VERSION
     assert latest.contract == "acceptance-criteria"
     assert decision.merge is True, decision.reasons
 

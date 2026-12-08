@@ -8,6 +8,7 @@ NDJSON stream a scenario asks for. Nothing of the provider itself is patched.
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib
 import inspect
 import json
@@ -318,7 +319,7 @@ def _is_dead(pid: int) -> bool:
     stat = Path("/proc") / str(pid) / "stat"
     try:
         fields = stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return True
     return fields[0] == "Z"
 
@@ -2417,3 +2418,33 @@ def test_antigravity_module_imports_in_a_fresh_interpreter() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(ProcessLookupError(errno.ESRCH, "No such process"), id="esrch"),
+        pytest.param(FileNotFoundError(errno.ENOENT, "No such file or directory"), id="enoent"),
+    ],
+)
+def test_is_dead_treats_proc_stat_read_race_as_dead(
+    monkeypatch: pytest.MonkeyPatch, exc: OSError
+) -> None:
+    """``_is_dead`` treats both ENOENT and mid-read ESRCH on ``/proc/<pid>/stat`` as dead."""
+    target = Path("/proc/999999/stat")
+    original_read_text = Path.read_text
+    original_kill = os.kill
+
+    def alive_on_probe(pid: int, sig: int) -> None:
+        if pid == 999999 and sig == 0:
+            return None
+        original_kill(pid, sig)
+
+    def fail_on_proc_stat(self: Path, *args: object, **kwargs: object) -> str:
+        if self == target:
+            raise exc
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(os, "kill", alive_on_probe)
+    monkeypatch.setattr(Path, "read_text", fail_on_proc_stat)
+    assert _is_dead(999999) is True

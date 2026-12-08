@@ -279,9 +279,12 @@ def coverage_rows_at_head(
 
     A declared spec is graded alone (:func:`coverage_at_head`). With none
     declared, every governed spec owning a changed path at the base ref
-    is graded exactly as if declared (G7), each row marked
-    ``resolution="ownership"``. When the base ref cannot be read, the
-    ownership cannot be resolved: nothing is graded and the line says so.
+    is graded with ``declared=False`` (G7, amended by
+    SP-OWNERSHIP-DRAFT-IS-PLANNED: a draft spec keeps absent-file
+    selectors ``planned`` instead of losing its exemption for code
+    outside ``docs/``), each row marked ``resolution="ownership"``. When
+    the base ref cannot be read, the ownership cannot be resolved:
+    nothing is graded and the line says so.
 
     Args:
         repo_root: The PR head tree.
@@ -320,9 +323,13 @@ def coverage_rows_at_head(
         )
         return CoverageGrading(rows=[unresolved])
     rows = [
-        coverage_at_head(repo_root, spec_id=owner, base_ref=ref, changed_files=changed_files)[
-            0
-        ].model_copy(update={"resolution": RESOLUTION_OWNERSHIP})
+        coverage_at_head(
+            repo_root,
+            spec_id=owner,
+            base_ref=ref,
+            changed_files=changed_files,
+            declared=False,
+        )[0].model_copy(update={"resolution": RESOLUTION_OWNERSHIP})
         for owner in ownership.specs
     ]
     return CoverageGrading(rows=rows, ownership=ownership, lines=ownership.lines())
