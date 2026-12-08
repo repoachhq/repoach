@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-DISMISS-STALE-BOT-REVIEWS
 title: A non-blocking verdict at a head dismisses the bot's own change requests on older heads
-version: 0.1
+version: 0.2
 status: approved
 author: agent
 created: 2026-12-08
@@ -51,6 +51,8 @@ Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
 | F7 | The forge has no dismissal write; every numbered write passes `write_barrier` (read-only refusal, then the PR state) | `src/repoach/forge/protocol.py:425-450` |
 | F8 | GitLab's `reviews` lists only approvals, as `APPROVED`; its `post_review` posts a note and never a change request, so GitLab has nothing to dismiss | `src/repoach/forge/gitlab.py:741-758`, `:856-899` |
 | F9 | `review pr` runs inside `usage_run`, so `current_run_id()` names the run while it publishes | `src/repoach/cli/review_cmds.py:460`, `src/repoach/providers/usage.py:255` |
+| F10 | In CI the review runs from a checkout of the PR head, so the `repoach.toml` it reads is written by the PR author; `effective_bot_username` honours `[review].bot_username` from that file over the forge default | `.github/workflows/auto-review.yml:245-250`, `:633`; `src/repoach/project/resolve.py:209-210` |
+| F11 | The batched review `POST pulls/<N>/reviews` answers with the created review, whose `user.login` is the account the token belongs to | GitHub REST "Create a review for a pull request" response; `src/repoach/forge/github.py:1592-1616` |
 
 ## Decisions (0.1, 2026-12-08)
 
@@ -62,11 +64,10 @@ Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
   triggers nothing. A run where every posted verdict is
   `REQUEST_CHANGES` dismisses nothing.
 - D2. **Selection.** A review is dismissed when all hold: its author is
-  `Forge.bot_username` (F6), its state is `CHANGES_REQUESTED`, its
+  the dismissing identity (D10), its state is `CHANGES_REQUESTED`, its
   commit is known and differs from `H`, and its id is known. A review on
   `H` itself, a `DISMISSED` review (already dismissed), a human's review
-  and another bot's review are kept. An empty `bot_username` selects
-  nothing.
+  and another bot's review are kept. An empty identity selects nothing.
 - D3. **Batched path only.** The bare verdict of the per-comment path
   (F2) is not anchored to `H`, so it triggers nothing: dismissing on it
   could clear a change request posted on a newer head by a concurrent
@@ -106,12 +107,40 @@ Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
   results gain `"commit_sha": ""`, which is what the forge returns on
   that stdout.
 
+## Decisions (0.2, 2026-12-08)
+
+- D10. **The dismissing identity is the author of the review posted in
+  this run, never a configured value.** It is the `user.login` the forge
+  returns for the batched review a non-blocking reviewer posted at `H`
+  in this run (F11), which the credential determines.
+  `GitHubForge.post_review` reads it from that response on the batched
+  path; the bare `gh pr review` path returns no review, so its author is
+  `""`. `Forge.bot_username` and `[review].bot_username` are not read
+  for the dismissal (F10): a `repoach.toml` that names another login
+  dismisses nothing of that login. When a clearing review's author is
+  missing or empty, or two clearing reviews of the run report different
+  authors, nothing is listed or dismissed and
+  `review_team.stale_reviews_no_posted_author` is logged at error level.
+  `Forge.bot_username` keeps its other uses (marker trust).
+
+## Security
+
+The review job reads its project configuration from the PR head (F10),
+so any configured identity is writable by the PR author. Selecting the
+reviews to dismiss by a configured login would let a contributor set
+`[review].bot_username` to a maintainer's login and have the bot dismiss
+that maintainer's `CHANGES_REQUESTED` on an older head. D10 takes the
+identity from the forge's answer to the bot's own write in the same run:
+the PR author cannot change which account the token posts as. The trust
+the marker checks place in a file-sourced `bot_username` predates this
+spec and is out of its scope.
+
 ## Goals
 
 - G1: a non-blocking verdict at `H` leaves no bot `REQUEST_CHANGES` review on another head undismissed (D1, D2).
 - G2: human reviews, other bots' reviews, reviews on `H` and already dismissed reviews are never written to (D2).
 - G3: a failed listing or dismissal is named in the log and changes nothing else in the run (D5).
-- G4: one place names the bot identity (`review_bot_login` through `Forge.bot_username`); no login literal is added (D2).
+- G4: the dismissing identity comes from the forge's answer to the review posted in this run, never from configuration a PR can change; no login literal is added (D10).
 
 ## Non-Goals
 
@@ -151,13 +180,15 @@ class Forge(Protocol):
 def dismiss_review(self, number: int, review_id: int, message: str) -> None: ...
 
 # src/repoach/review/orchestrator.py (changed)
-ReviewTeamOrchestrator._dismiss_stale_reviews(pr_number: int, *, head_sha: str) -> None
+ReviewTeamOrchestrator._dismiss_stale_reviews(
+    pr_number: int, *, head_sha: str, authors: set[str]
+) -> None
 ```
 
 Outputs: log events `review_team.stale_review_dismissed` (info),
 `review_team.stale_review_dismiss_failed` (error),
 `review_team.stale_reviews_unreadable` (error),
-`review_team.stale_reviews_no_bot_identity` (warning).
+`review_team.stale_reviews_no_posted_author` (error).
 
 Errors: none raised from the dismissal pass but `ForgeStateRefusedError`
 (D5).
@@ -185,7 +216,12 @@ verdict at <H7> (run <id>).` `reviewDecision` no longer reads
 - Every reviewer requests changes at `H` → nothing is listed or dismissed.
 - A `REQUEST_CHANGES` downgraded to `COMMENT` on retry → triggers nothing.
 - Per-comment path (no head, or batched review rejected) → nothing dismissed (D3).
-- `bot_username` empty → nothing dismissed, warning logged.
+- The posted review's author is missing or empty, or two clearing
+  reviews report different authors → nothing listed or dismissed, error
+  logged (D10).
+- `repoach.toml` sets `bot_username` to a maintainer's login → that
+  maintainer's change requests are kept; the posting account's stale
+  ones are dismissed (D10).
 
 ### Failure scenarios
 
@@ -247,6 +283,16 @@ flowchart TD
   stays open in the ledger, so the team verdict and exit code are still
   `REQUEST_CHANGES` / 2 (D8) —
   `pytest -q tests/integration/test_dismiss_stale_bot_reviews_end_to_end.py`.
+- [ ] AC6 (G4, D10): the dismissing identity is the author of the review
+  posted in this run, never a configured value; a `repoach.toml` that
+  sets `bot_username` to another login dismisses nothing of that login.
+  With `bot_username = "maintainer"` and the posted review authored by
+  `github-actions[bot]`, the maintainer's change request on an older
+  head is kept and the bot's is dismissed; a batched-review response
+  without `user` dismisses nothing and logs
+  `review_team.stale_reviews_no_posted_author` at error level; the
+  GitHub forge reads the posted review's author from that response —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "identity or posted_author"`.
 
 ## Open Questions
 
@@ -256,3 +302,8 @@ flowchart TD
 
 - 0.1 (2026-12-08): approved (owner pre-approved this backlog item
   2026-12-08). Issue #393.
+- 0.2 (2026-12-08): D10, Security, AC6, F10-F11. Independent
+  verification found that the configured `bot_username` is read from the
+  PR-authored `repoach.toml` in CI, so selecting by it let a PR dismiss a
+  maintainer's change request. The orchestrator decided the identity is
+  the author the forge reports for the review posted in the run.
