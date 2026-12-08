@@ -1,0 +1,257 @@
+---
+id: SP-REVIEW-DISMISS-STALE-BOT-REVIEWS
+title: A non-blocking verdict at a head dismisses the bot's own change requests on older heads
+version: 0.1
+status: approved
+author: agent
+created: 2026-12-08
+updated: 2026-12-08
+
+owns:
+  code: [tests/unit/test_dismiss_stale_bot_reviews.py, tests/integration/test_dismiss_stale_bot_reviews_end_to_end.py]
+  resources: []
+
+depends_on: [SP-UNIVERSAL-FORGE, SP-ORCH-DOCSTRING, SP-REVIEW-POST-BATCH, SP-DRY-RUN-NEVER-POSTS, SP-RETRY-BACKOFF-DEDUP]
+provides_to: []
+
+constraints: {}
+---
+
+# A non-blocking verdict dismisses the bot's own stale change requests
+
+## Intent
+
+When the review bot posts a non-blocking verdict (`APPROVE` or
+`COMMENT`) on head `H`, it dismisses every earlier `REQUEST_CHANGES`
+review it posted itself on another commit of the same pull request. A
+change request the bot no longer stands behind stops blocking the merge
+without a human dismissing it by hand; human reviews and other bots'
+reviews are never touched.
+
+## Context
+
+Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
+
+- R1 (operator reproduction, three times: #385, #408 with five reviews,
+  #389 with review `6224734996` at `0323972`): a `REQUEST_CHANGES`
+  review from `github-actions[bot]` on an older head kept
+  `reviewDecision=CHANGES_REQUESTED` and `mergeStateStatus=BLOCKED`, so
+  `gh pr merge` failed with "the base branch policy prohibits the
+  merge" while every check was green and no thread was open. It was
+  dismissed by hand each time.
+
+| # | Fact (at `ad28e4f`) | Where |
+|---|---|---|
+| F1 | Each reviewer's verdict and inline comments go out as one review anchored to the run's head (`commit_id = head_sha`); a rejected `APPROVE` / `REQUEST_CHANGES` is retried once as `COMMENT` | `src/repoach/review/orchestrator.py:2213-2307` (`_publish_batched_review`) |
+| F2 | With no head resolved, or a batched review rejected twice, the verdict is posted bare through `gh pr review`, which anchors to whatever the PR's head is at that moment | `orchestrator.py:2309-2405` (`_publish_per_comment`), `src/repoach/forge/github.py:964-996` |
+| F3 | `_publish_all` posts every reviewer, then the auto-challenges, the nit digest and the archive; nothing in it reads or touches the bot's earlier reviews. This is the root cause | `orchestrator.py:1931-1990` |
+| F4 | `Forge.reviews` exists; `GitHubForge.reviews` reads `pulls/<N>/reviews` through `_paginated` (`gh api --paginate --slurp`, every page flattened) but drops each review's `commit_id` | `src/repoach/forge/protocol.py:758`, `src/repoach/forge/github.py:1464-1476`, `:1087-1096` |
+| F5 | `Review` carries no commit, so a listed review cannot say which head it was posted on | `src/repoach/forge/protocol.py:574-590` |
+| F6 | The bot's own identity is one setting, `review_bot_login` (`REPOACH_REVIEW_BOT_LOGIN`, default `github-actions[bot]`), resolved once into the forge and exposed as `Forge.bot_username`; `post_review` stamps it as the posted review's author | `src/repoach/core/config.py:445`, `src/repoach/forge/select.py:137`, `src/repoach/forge/github.py:613`, `:1590`, `:1611` |
+| F7 | The forge has no dismissal write; every numbered write passes `write_barrier` (read-only refusal, then the PR state) | `src/repoach/forge/protocol.py:425-450` |
+| F8 | GitLab's `reviews` lists only approvals, as `APPROVED`; its `post_review` posts a note and never a change request, so GitLab has nothing to dismiss | `src/repoach/forge/gitlab.py:741-758`, `:856-899` |
+| F9 | `review pr` runs inside `usage_run`, so `current_run_id()` names the run while it publishes | `src/repoach/cli/review_cmds.py:460`, `src/repoach/providers/usage.py:255` |
+
+## Decisions (0.1, 2026-12-08)
+
+- D1. **Trigger.** After every reviewer is published, when at least one
+  reviewer whose own verdict is `APPROVE` or `COMMENT` posted its
+  batched review at `H` (F1), the run dismisses the stale change
+  requests once. The reviewer's verdict counts, not the event the forge
+  accepted: a `REQUEST_CHANGES` downgraded to `COMMENT` on retry (F1)
+  triggers nothing. A run where every posted verdict is
+  `REQUEST_CHANGES` dismisses nothing.
+- D2. **Selection.** A review is dismissed when all hold: its author is
+  `Forge.bot_username` (F6), its state is `CHANGES_REQUESTED`, its
+  commit is known and differs from `H`, and its id is known. A review on
+  `H` itself, a `DISMISSED` review (already dismissed), a human's review
+  and another bot's review are kept. An empty `bot_username` selects
+  nothing.
+- D3. **Batched path only.** The bare verdict of the per-comment path
+  (F2) is not anchored to `H`, so it triggers nothing: dismissing on it
+  could clear a change request posted on a newer head by a concurrent
+  run. The stale review then keeps blocking, which is the safe side.
+- D4. **Message.** `Superseded: repoach review posted a non-blocking
+  verdict at <H7> (run <run>).` `<H7>` is the head's first 7 characters;
+  `<run>` is `current_run_id()` (F9), `unrecorded` outside a run.
+- D5. **Fail-open for the dismissal only.** A listing that fails, or a
+  dismissal the forge rejects (403, 422, network), is logged at error
+  level (`review_team.stale_reviews_unreadable`,
+  `review_team.stale_review_dismiss_failed`, with the review id, its
+  commit and the error) and the run goes on: the next stale review is
+  still tried, the verdict, the posted reviews and the exit code do not
+  change. A `ForgeStateRefusedError` (the PR is no longer open)
+  propagates, as for every other write of `_publish_all`.
+- D6. **Forge surface.** `Review.commit_sha` carries GitHub's
+  `commit_id` (`""` when unreported; GitLab reports none, F8).
+  `Forge.dismiss_review(number, review_id, message)` is a numbered write
+  behind `write_barrier`. GitHub: `PUT
+  pulls/<N>/reviews/<id>/dismissals` with `{"message", "event":
+  "DISMISS"}`. GitLab: raises `ForgeError` (nothing to dismiss, F8);
+  never reached because D2 selects no GitLab review. The bench's local
+  forge refuses it like every other write.
+- D7. **Pagination.** The listing is `Forge.reviews`, which already
+  reads every page (F4); a stale review on page 2 is dismissed.
+- D8. **Per-reviewer verdict, not the team verdict.** GitHub blocks on
+  the reviews it holds, which are the per-reviewer reviews; the team
+  verdict is computed from the findings ledger and is not a forge
+  review. The trigger is therefore a reviewer's posted verdict (D1). A
+  finding still open in the ledger keeps the team verdict
+  `REQUEST_CHANGES` and keeps the evidence-first merge gate refusing:
+  the dismissal removes only the forge's stale block, never the gate's.
+- D9. **Recorded field.** `commit_id` joins the recorder's
+  `RECORDED_FIELDS` (`src/repoach/forge/fixture_reading.py`), the keys
+  a forge reads, so a new recording keeps it. The committed `reviews`
+  and `post_review` fixtures were recorded without it: their expected
+  results gain `"commit_sha": ""`, which is what the forge returns on
+  that stdout.
+
+## Goals
+
+- G1: a non-blocking verdict at `H` leaves no bot `REQUEST_CHANGES` review on another head undismissed (D1, D2).
+- G2: human reviews, other bots' reviews, reviews on `H` and already dismissed reviews are never written to (D2).
+- G3: a failed listing or dismissal is named in the log and changes nothing else in the run (D5).
+- G4: one place names the bot identity (`review_bot_login` through `Forge.bot_username`); no login literal is added (D2).
+
+## Non-Goals
+
+- NG1: no dismissal of a stale `REQUEST_CHANGES` when the run itself
+  requests changes, nor of the run's own reviews at `H` (D1, D2).
+- NG2: no GitLab equivalent (F8): GitLab never posts a change request.
+- NG3: no new field in the `review pr` JSON or the archive; the log is
+  the audit trail.
+- NG4: no retry of a rejected dismissal; the next non-blocking run tries
+  again.
+
+## Assumptions
+
+- A1: the token the bot posts with may dismiss a review (`pull-requests:
+  write`). When it may not, D5 names the 403 and the review is dismissed
+  by hand, as today.
+- A2: GitHub reports the author of a review posted by the Actions
+  `GITHUB_TOKEN` as `github-actions[bot]`, the default
+  `review_bot_login`.
+
+## Interface
+
+```python
+# src/repoach/forge/protocol.py
+class Review(_Model):
+    ...
+    commit_sha: str = ""
+
+def stale_change_requests(
+    reviews: Sequence[Review], *, author: str, head_sha: str
+) -> list[Review]: ...
+
+class Forge(Protocol):
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None: ...
+
+# src/repoach/forge/github.py, gitlab.py, src/repoach/bench/local_forge.py
+def dismiss_review(self, number: int, review_id: int, message: str) -> None: ...
+
+# src/repoach/review/orchestrator.py (changed)
+ReviewTeamOrchestrator._dismiss_stale_reviews(pr_number: int, *, head_sha: str) -> None
+```
+
+Outputs: log events `review_team.stale_review_dismissed` (info),
+`review_team.stale_review_dismiss_failed` (error),
+`review_team.stale_reviews_unreadable` (error),
+`review_team.stale_reviews_no_bot_identity` (warning).
+
+Errors: none raised from the dismissal pass but `ForgeStateRefusedError`
+(D5).
+
+## Behavior
+
+### Nominal
+
+PR #389: the Tester requested changes at `0323972`; the author pushed
+`H`; the next run's four reviewers post `APPROVE` / `COMMENT` at `H`.
+After publishing, the run lists the PR's reviews, selects review
+`6224734996` (bot, `CHANGES_REQUESTED`, commit `0323972` ≠ `H`) and
+dismisses it with `Superseded: repoach review posted a non-blocking
+verdict at <H7> (run <id>).` `reviewDecision` no longer reads
+`CHANGES_REQUESTED` from it.
+
+### Edge cases
+
+- Bot `REQUEST_CHANGES` on `H` → kept.
+- Human `REQUEST_CHANGES` on any head → kept.
+- Another bot's `REQUEST_CHANGES` → kept.
+- An already `DISMISSED` review → skipped, no write.
+- A review whose commit is unreported → kept.
+- The stale review is on page 2 of the listing → dismissed.
+- Every reviewer requests changes at `H` → nothing is listed or dismissed.
+- A `REQUEST_CHANGES` downgraded to `COMMENT` on retry → triggers nothing.
+- Per-comment path (no head, or batched review rejected) → nothing dismissed (D3).
+- `bot_username` empty → nothing dismissed, warning logged.
+
+### Failure scenarios
+
+- The listing fails → error logged, nothing dismissed, run continues.
+- One dismissal fails (403/422/network) → error logged, the remaining
+  stale reviews are still tried, run continues with its verdict.
+- The PR closed meanwhile → `ForgeStateRefusedError` propagates, the run
+  ends `SKIP_STATE` as for any write.
+
+## Architecture Impact
+
+- Adds dependency: SP-REVIEW-DISMISS-STALE-BOT-REVIEWS -> SP-UNIVERSAL-FORGE (`Review.commit_sha`, `stale_change_requests`, `Forge.dismiss_review` live in its `forge/`).
+- Adds dependency: -> SP-ORCH-DOCSTRING (`_publish_all`, `_dismiss_stale_reviews`).
+- Adds dependency: -> SP-REVIEW-POST-BATCH (the batched path is the trigger).
+- Adds dependency: -> SP-DRY-RUN-NEVER-POSTS (the dismissal is a barrier-guarded write).
+- Adds dependency: -> SP-RETRY-BACKOFF-DEDUP (owner of `review/reviewer.py`; the tests build `ReviewerOutcome`).
+- Amends SP-UNIVERSAL-FORGE: one protocol method (`dismiss_review`) and one `Review` field (`commit_sha`); `fixture_pipeline.WRITE_METHODS` lists the new write; the `reviews` / `post_review` fixtures' results carry `commit_sha` (D9).
+- Amends SP-RECORDER-REDACTS-BY-CLASS: `commit_id` joins `RECORDED_FIELDS` (D9); its redaction test expects the new field.
+- Amends SP-REVIEW-NITS-ONE-COMMENT: its in-memory test forge implements `reviews` / `dismiss_review`, as the protocol now requires.
+- No new table, column or enum value.
+
+## Diagram
+
+```mermaid
+flowchart TD
+    P[every reviewer published at H] --> T{any APPROVE/COMMENT batched at H?}
+    T -->|no| N[nothing dismissed]
+    T -->|yes| L[list reviews, every page]
+    L --> S[select: bot author, CHANGES_REQUESTED, commit known and not H]
+    S --> D[dismiss each, message names H and run]
+    D -->|failure| E[error logged, next review, run continues]
+```
+
+## Acceptance Criteria
+
+- [ ] AC1 (G1, G2, D2): selection keeps a human's, another bot's, an
+  `H` and a dismissed review, and one with no commit; selects the bot's
+  change request on an older head —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "selects or keeps"`.
+- [ ] AC2 (D7, D6): `GitHubForge.reviews` reads `commit_id` from every
+  page of the listing; `GitHubForge.dismiss_review` sends `PUT
+  .../reviews/<id>/dismissals` with the message and `DISMISS`, and is
+  refused by a read-only barrier before any process starts —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "page_two or dismissal_endpoint or read_only"`.
+- [ ] AC3 (D1, D4): an `APPROVE` at `H` dismisses the bot's older change
+  request with a message naming `H` and the run; a `REQUEST_CHANGES` at
+  `H`, and a `REQUEST_CHANGES` downgraded to `COMMENT`, dismiss nothing —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "orchestrator"`.
+- [ ] AC4 (G3, D5): a rejected dismissal and a failed listing are
+  logged at error level, the next stale review is still dismissed, and
+  the run's posted review count is unchanged —
+  `pytest -q tests/unit/test_dismiss_stale_bot_reviews.py -k "fails"`.
+- [ ] AC5 (G1, G2): end to end through `review pr` and `GitHubForge`
+  with a stubbed `gh`: the bot requests changes at head A, a human
+  requests changes too, head B is pushed, every reviewer approves at B →
+  the bot's review at A is dismissed with a message naming B and the
+  run, the human's stays `CHANGES_REQUESTED`; the finding raised at A
+  stays open in the ledger, so the team verdict and exit code are still
+  `REQUEST_CHANGES` / 2 (D8) —
+  `pytest -q tests/integration/test_dismiss_stale_bot_reviews_end_to_end.py`.
+
+## Open Questions
+
+(none)
+
+## History
+
+- 0.1 (2026-12-08): approved (owner pre-approved this backlog item
+  2026-12-08). Issue #393.
