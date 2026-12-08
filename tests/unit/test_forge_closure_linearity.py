@@ -190,3 +190,40 @@ def test_a_quadratic_prefix_copying_reader_fails_the_linearity_bound(
     with monkeypatch.context() as patch:
         patch.setattr(closure, "_version_context", quad_vc)
         assert _ops_ratio(closure.hosts, _ipv4) >= _LINEARITY_BOUND
+
+
+def _count_prefix(text: str, start: int) -> None:
+    text.count("/", 0, start)
+
+
+def _find_prefix(text: str, start: int) -> None:
+    text.find("\0", 0, start)
+
+
+def _rfind_prefix(text: str, start: int) -> None:
+    text.rfind("\0", 0, start)
+
+
+def _iterate_prefix(text: str, start: int) -> None:
+    for _ in zip(range(start), text, strict=False):
+        pass
+
+
+@pytest.mark.parametrize("scan", [_count_prefix, _find_prefix, _rfind_prefix, _iterate_prefix])
+def test_a_quadratic_prefix_scanning_reader_fails_the_linearity_bound(
+    monkeypatch: pytest.MonkeyPatch, scan: Callable[[str, int], None]
+) -> None:
+    """C15 (0.35, AC10): a ``_led`` that rescans its prefix exceeds the 4n bound.
+
+    One case per counted scan (``count``, ``find``, ``rfind``, iteration), so a method that
+    stops counting its reads fails its own case. The searched NUL is absent from the input,
+    which makes ``find`` and ``rfind`` read the whole prefix.
+    """
+    real_led = closure._led
+
+    def quad_led(text: str, start: int) -> bool:
+        scan(text, start)
+        return real_led(text, start)
+
+    monkeypatch.setattr(closure, "_led", quad_led)
+    assert _ops_ratio(closure.hosts, _urls) >= _LINEARITY_BOUND
