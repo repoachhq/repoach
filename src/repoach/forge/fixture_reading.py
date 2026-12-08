@@ -96,6 +96,7 @@ RECORDED_FIELDS: frozenset[str] = frozenset(
         "path",
         "permission",
         "position",
+        "pull_request_review_id",
         "pullRequest",
         "renamed_file",
         "repository",
