@@ -854,12 +854,13 @@ The tests live in:
   `tests/forge_corpus_rows_1.py` to `tests/forge_corpus_rows_5.py` and the model of
   `tests/forge_corpus_model.py`;
 - `tests/unit/test_forge_closure.py`: the oracle, by enumeration and by construction;
+- `tests/unit/test_forge_closure_linearity.py`: the linearity of the oracle's readers (C15, AC10);
 - `tests/unit/test_forge_recorder_sweep.py`: the class sweep;
 - `tests/unit/test_forge_recording_review_fit.py`: the size of each file of the change against the review's cap.
 
 ## Success conditions
 
-- C1 (oracle: pytest, CI): `pytest -q tests/unit/test_forge_recording_redaction*.py tests/unit/test_forge_recording_acceptance_corpus.py tests/unit/test_forge_closure.py tests/unit/test_forge_conformance.py tests/unit/test_review_gate_forge_parity.py tests/unit/test_forge_recorder_sweep.py` → green, the deny-list test by the file route; the acceptance module without its `xfail` mark (0.20: the sweep module joins the condition).
+- C1 (oracle: pytest, CI): `pytest -q tests/unit/test_forge_recording_redaction*.py tests/unit/test_forge_recording_acceptance_corpus.py tests/unit/test_forge_closure.py tests/unit/test_forge_closure_linearity.py tests/unit/test_forge_conformance.py tests/unit/test_review_gate_forge_parity.py tests/unit/test_forge_recorder_sweep.py` → green, the deny-list test by the file route; the acceptance module without its `xfail` mark (0.20: the sweep module joins the condition; 0.35: the linearity module joins it).
 - C2 (oracle: the script and git): `scripts/redact_forge_fixtures.py --check` → `forge fixtures: 0 would change`, exit 0; the rebuild from `7fd31af`'s fixtures (the two hand edits of 0.10 applied first) is byte-identical to the branch's, a second run changes 0 files; `git grep -o -E 'https?://([a-z0-9.-]+\.)?(github|gitlab)\.com' -- tests/fixtures/forge` → empty but `docs.*`.
 - C3 (oracle: the script, by the implementer, output written beside AC5): the six read methods of 0.11 against repoachhq/repoach PR #316 (`--trim 5`, `--cwd` the checkout, the deny-list by the file route), each exit 0, 0 real-value hits in the six files, measured with the maintainer's own deny-list and reported as counts.
 
