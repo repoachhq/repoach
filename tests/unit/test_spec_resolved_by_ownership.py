@@ -507,3 +507,166 @@ def test_resolution_constants_are_the_documented_sources() -> None:
         "none",
     )
     assert OWNERSHIP_UNRESOLVED == "ownership-unresolved"
+
+
+def _draft_spec(selectors: list[str]) -> str:
+    criteria = "\n".join(
+        f"- [ ] AC{index}: `pytest -q {selector}` -> green."
+        for index, selector in enumerate(selectors, start=1)
+    )
+    return (
+        "---\n"
+        "id: SP-DRAFT\n"
+        "title: Draft owner\n"
+        "version: 0.1\n"
+        "status: draft\n"
+        "owns:\n"
+        f"  code: [{_OWNED}]\n"
+        "  resources: []\n"
+        "depends_on: []\n"
+        "---\n\n"
+        "# Draft owner\n\n"
+        "## Acceptance Criteria\n\n"
+        f"{criteria}\n\n"
+        "## Open Questions\n\nNone.\n"
+    )
+
+
+def _draft_repo(
+    tmp_path: Path,
+    *,
+    selectors: list[str],
+    base_files: dict[str, str],
+    head_files: dict[str, str],
+) -> tuple[Path, str]:
+    repo = tmp_path / "draft_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "docs/specs").mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "develop")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Test Runner")
+    (repo / "docs/specs/2026-12-08_SP-DRAFT_draft.md").write_text(
+        _draft_spec(selectors), encoding="utf-8"
+    )
+    (repo / _OWNED).write_text("A = 1\n", encoding="utf-8")
+    for relpath, content in base_files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", _BRANCH)
+    for relpath, content in head_files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "head")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def test_undeclared_pr_on_draft_spec_plans_absent_file_selectors(tmp_path: Path) -> None:
+    present_file = "tests/unit/test_present.py"
+    present_selector = f"{present_file}::test_ok"
+    absent_file_selector = "tests/unit/test_merge_race.py"
+    repo, head = _draft_repo(
+        tmp_path,
+        selectors=[present_selector, absent_file_selector],
+        base_files={present_file: "def test_ok() -> None:\n    assert 1 == 1\n"},
+        head_files={_OWNED: "A = 2\n"},
+    )
+
+    team = _review(repo, head, [_OWNED])
+    facts, decision = _decide(repo, head)
+
+    assert team.spec_source == "ownership"
+    assert team.spec_covered is True
+    assert decision.merge is True, decision.reasons
+    assert decision.reasons == []
+    assert facts.spec_planned == [absent_file_selector]
+    assert facts.spec_missing == []
+    (row,) = facts.spec_rows
+    assert row.spec_id == "SP-DRAFT"
+    assert row.resolution == "ownership"
+    assert row.rule_version == SPEC_COVERAGE_RULE_VERSION == 3
+    assert row.draft_refusals == []
+
+    stale_db = tmp_path / "stale_v2.db"
+    stale_row = SpecCoverage(
+        spec_id="SP-DRAFT",
+        n_promised=2,
+        n_present=1,
+        missing=[absent_file_selector],
+        covered=False,
+        draft_refusals=[
+            f"draft spec PR touches code outside docs ({_OWNED}): "
+            "its acceptance selectors must be present"
+        ],
+        rule_version=2,
+        resolution="ownership",
+    )
+    record_spec_coverages(stale_db, pr_number=9, head_sha=head, coverages=[stale_row])
+    refreshed = refresh_stale_coverage(
+        stale_db,
+        pr_number=9,
+        head_sha=head,
+        repo_root=repo,
+        base_ref="develop",
+        changed_files=lambda: [_OWNED],
+    )
+    assert refreshed is not None
+    assert [(r.spec_id, r.resolution, r.rule_version, r.covered) for r in refreshed] == [
+        ("SP-DRAFT", "ownership", SPEC_COVERAGE_RULE_VERSION, True)
+    ]
+    assert refreshed[0].planned == [absent_file_selector]
+    assert refreshed[0].missing == []
+    assert refreshed[0].draft_refusals == []
+
+
+def test_undeclared_pr_on_draft_spec_still_refuses_missing_test_in_existing_file(
+    tmp_path: Path,
+) -> None:
+    existing_file = "tests/unit/test_existing.py"
+    missing_in_existing = f"{existing_file}::test_missing_one"
+    absent_file_selector = "tests/unit/test_merge_race.py"
+    repo, head = _draft_repo(
+        tmp_path,
+        selectors=[missing_in_existing, absent_file_selector],
+        base_files={existing_file: "def test_other() -> None:\n    assert 1 == 1\n"},
+        head_files={_OWNED: "A = 2\n"},
+    )
+
+    team = _review(repo, head, [_OWNED])
+    facts, decision = _decide(repo, head)
+
+    assert team.spec_source == "ownership"
+    assert team.spec_covered is False
+    assert decision.merge is False
+    assert facts.spec_missing == [missing_in_existing]
+    assert facts.spec_planned == [absent_file_selector]
+    assert (
+        f"SP-DRAFT: spec acceptance selectors not all present: {missing_in_existing} (AC1)"
+        in decision.reasons
+    )
+
+
+def test_declared_pr_on_draft_spec_touching_code_still_refuses(tmp_path: Path) -> None:
+    present_file = "tests/unit/test_present.py"
+    present_selector = f"{present_file}::test_ok"
+    absent_file_selector = "tests/unit/test_merge_race.py"
+    repo, head = _draft_repo(
+        tmp_path,
+        selectors=[present_selector, absent_file_selector],
+        base_files={present_file: "def test_ok() -> None:\n    assert 1 == 1\n"},
+        head_files={_OWNED: "A = 2\n"},
+    )
+
+    team = _review(repo, head, [_OWNED], body="Spec: SP-DRAFT\n")
+    facts, decision = _decide(repo, head)
+
+    assert team.spec_id == "SP-DRAFT"
+    assert team.spec_covered is False
+    assert decision.merge is False
+    assert facts.spec_planned == []
+    assert facts.spec_missing == [absent_file_selector]
+    assert any("draft spec PR touches code outside docs" in reason for reason in decision.reasons)

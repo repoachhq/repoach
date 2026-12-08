@@ -60,15 +60,18 @@ _log = get_logger(__name__)
 
 _metadata = MetaData()
 
-SPEC_COVERAGE_RULE_VERSION = 2
+SPEC_COVERAGE_RULE_VERSION = 3
 """Version of the rule that graded a coverage row (SP-PLAN-SELECTOR-AUDIT-WIRE 0.3).
 
 ``0`` marks a row recorded before the marker existed, by code that knew
 neither planned selectors nor the ``origin/<base>`` retry; ``1`` graded a
 spec past draft only against its plan (``plan-absent`` otherwise); ``2``
-is today's rule, which grades a spec without a plan against its
-Acceptance Criteria whatever its status
-(SP-APPROVED-SPEC-WITHOUT-PLAN-GRADES-ITS-ACS).
+graded a spec without a plan against its Acceptance Criteria whatever its
+status (SP-APPROVED-SPEC-WITHOUT-PLAN-GRADES-ITS-ACS); ``3`` is today's
+rule, under which an undeclared PR resolved by ownership against a draft
+spec keeps absent-file selectors ``planned`` instead of withholding the
+draft exemption for touching code outside ``docs/``
+(SP-OWNERSHIP-DRAFT-IS-PLANNED).
 
 ``review gate`` recomputes a row at head whose version is below this one
 (:func:`~repoach.review.spec_grading.refresh_stale_coverage`), so a row graded by retired code can
@@ -805,15 +808,21 @@ def draft_scope(
     owns_code: tuple[str, ...],
     changed_files: list[str],
     spec_path: str | None,
+    declared: bool = True,
 ) -> DraftScope | None:
     """Build the draft scope of a spec, or ``None`` when it is not a draft.
 
-    The exemption is for a PR that only writes documentation: it is
-    withheld when the PR changes any path outside :data:`DOCS_ROOT`
-    other than the spec file itself, when it changes a path under
-    :data:`DOCS_ROOT` that the spec owns (head or base ``owns``), and
-    when the spec exists at base with a status past draft — a PR cannot
-    step its own spec back to draft to escape its selectors.
+    For a declared PR (``declared=True``), the exemption is for a PR that
+    only writes documentation: it is withheld when the PR changes any path
+    outside :data:`DOCS_ROOT` other than the spec file itself, when it
+    changes a path under :data:`DOCS_ROOT` that the spec owns (head or
+    base ``owns``), and when the spec exists at base with a status past
+    draft — a PR cannot step its own spec back to draft to escape its
+    selectors. For an undeclared PR resolved by ownership
+    (``declared=False``, SP-OWNERSHIP-DRAFT-IS-PLANNED), touching code
+    outside :data:`DOCS_ROOT` does not withhold the exemption, so
+    absent-file selectors stay ``planned``; all other refusals remain
+    enforced.
 
     Args:
         head_status: The spec's frontmatter status at the PR head.
@@ -822,6 +831,8 @@ def draft_scope(
         owns_code: The union of the head and base ``owns.code`` paths.
         changed_files: The paths the PR diff touches.
         spec_path: The spec's repo-relative path, never counted as owned code.
+        declared: ``True`` when the PR explicitly declared the spec,
+            ``False`` when the spec was resolved by ownership.
 
     Returns:
         ``None`` when *head_status* is not pre-implementation; else the scope.
@@ -835,12 +846,13 @@ def draft_scope(
             "does not make its selectors planned"
         )
     others = sorted(path for path in changed_files if path != spec_path)
-    outside_docs = [path for path in others if not path_contains(DOCS_ROOT, path)]
-    if outside_docs:
-        refusals.append(
-            f"{head_status} spec PR touches code outside {DOCS_ROOT} "
-            f"({', '.join(outside_docs)}): its acceptance selectors must be present"
-        )
+    if declared:
+        outside_docs = [path for path in others if not path_contains(DOCS_ROOT, path)]
+        if outside_docs:
+            refusals.append(
+                f"{head_status} spec PR touches code outside {DOCS_ROOT} "
+                f"({', '.join(outside_docs)}): its acceptance selectors must be present"
+            )
     owned_in_docs = [
         path
         for path in others
@@ -1350,7 +1362,12 @@ def latest_batch(rows: list[SpecCoverage]) -> list[SpecCoverage]:
 
 
 def draft_scope_at_head(
-    repo_root: Path, spec_id: str, *, base_ref: str | None, changed_files: list[str]
+    repo_root: Path,
+    spec_id: str,
+    *,
+    base_ref: str | None,
+    changed_files: list[str],
+    declared: bool = True,
 ) -> tuple[DraftScope | None, str]:
     """Return the draft scope of *spec_id* at head, and the spec's markdown.
 
@@ -1365,6 +1382,8 @@ def draft_scope_at_head(
         spec_id: The spec under review.
         base_ref: The PR's base branch, or ``None`` when unknown.
         changed_files: The paths the PR diff touches.
+        declared: ``True`` when the PR explicitly declared *spec_id*,
+            ``False`` when resolved by ownership.
 
     Returns:
         The scope (or ``None``) and the spec's markdown at head.
@@ -1389,6 +1408,7 @@ def draft_scope_at_head(
         owns_code=tuple(dict.fromkeys((*head.owns_code, *(base.owns_code if base else ())))),
         changed_files=changed_files,
         spec_path=spec_path,
+        declared=declared,
     )
     if scope is None:
         return None, ""
@@ -1410,6 +1430,7 @@ def coverage_at_head(
     base_ref: str | None,
     changed_files: list[str],
     fetch_base: Callable[[str], None] | None = None,
+    declared: bool = True,
 ) -> tuple[SpecCoverage, ContractResolution]:
     """Grade *spec_id*'s acceptance contract at the head tree, without any model call.
 
@@ -1432,6 +1453,8 @@ def coverage_at_head(
         base_ref: The PR's base branch, or ``None`` when unknown.
         changed_files: The paths the PR diff touches.
         fetch_base: Fetches ``origin/<base_ref>`` into *repo_root*.
+        declared: ``True`` when the PR explicitly declared *spec_id*,
+            ``False`` when resolved by ownership.
 
     Returns:
         The coverage report and the contract resolution it used.
@@ -1448,6 +1471,7 @@ def coverage_at_head(
         base_ref=base_ref,
         changed_files=changed_files,
         resolution=resolution,
+        declared=declared,
     )
     return coverage, resolution
 
@@ -1472,6 +1496,7 @@ def _grade(
     base_ref: str | None,
     changed_files: list[str],
     resolution: ContractResolution,
+    declared: bool = True,
 ) -> SpecCoverage:
     """Grade *spec_id* against the contract *resolution* names (see :func:`coverage_at_head`)."""
     if resolution.error:
@@ -1485,7 +1510,7 @@ def _grade(
             spec_id, "unavailable", base_ref_unavailable_reason(resolution.ref or "(unknown)")
         )
     draft, _ = draft_scope_at_head(
-        repo_root, spec_id, base_ref=base_ref, changed_files=changed_files
+        repo_root, spec_id, base_ref=base_ref, changed_files=changed_files, declared=declared
     )
     if resolution.plan is not None:
         return compute_spec_coverage(repo_root, spec_id=spec_id, plan=resolution.plan, draft=draft)

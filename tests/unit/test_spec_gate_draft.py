@@ -24,6 +24,7 @@ from repoach.review.orchestrator import ReviewTeamOrchestrator
 from repoach.review.spec_gate import (
     coverage_of_selectors,
     draft_scope,
+    draft_scope_at_head,
     fetch_spec_coverage,
     init_spec_coverage_schema,
     record_spec_coverage,
@@ -266,3 +267,81 @@ def test_ledger_round_trips_planned_and_adds_columns_to_an_old_table(tmp_path: P
     assert old.planned == [] and old.draft_refusals == [] and old.covered is True
     assert new.draft_refusals == list(scope.refusals)
     assert len(new.draft_refusals) == 2
+
+
+def test_draft_scope_undeclared_skips_only_the_code_outside_docs_refusal(tmp_path: Path) -> None:
+    undeclared_code = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert undeclared_code is not None
+    assert undeclared_code.allows_planned is True
+    assert undeclared_code.refusals == ()
+
+    declared_code = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=True,
+    )
+    assert declared_code is not None
+    assert declared_code.allows_planned is False
+    assert any("touches code outside docs" in refusal for refusal in declared_code.refusals)
+
+    approved_at_base = draft_scope(
+        head_status="draft",
+        base_status="approved",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert approved_at_base is not None
+    assert approved_at_base.allows_planned is False
+    assert len(approved_at_base.refusals) == 1
+    assert "'approved' at base" in approved_at_base.refusals[0]
+
+    owned_in_docs_path = "docs/prompts/drafty.md"
+    owned_in_docs = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED, owned_in_docs_path),
+        changed_files=[_OWNED, owned_in_docs_path],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert owned_in_docs is not None
+    assert owned_in_docs.allows_planned is False
+    assert owned_in_docs.refusals == (
+        f"draft spec PR touches owned code ({owned_in_docs_path}): "
+        "its acceptance selectors must be present",
+    )
+
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    unreadable_scope, _ = draft_scope_at_head(
+        repo,
+        "SP-DRAFTY",
+        base_ref="no-such-branch",
+        changed_files=[_OWNED],
+        declared=False,
+    )
+    assert unreadable_scope is not None
+    assert unreadable_scope.allows_planned is False
+    assert len(unreadable_scope.refusals) == 1
+    assert "unreadable" in unreadable_scope.refusals[0]
+
+    approved_head = draft_scope(
+        head_status="approved",
+        base_status="approved",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert approved_head is None
