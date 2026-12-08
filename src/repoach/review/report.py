@@ -177,10 +177,10 @@ def render_ledger_report(
             recorded finding thread seen resolved on the forge, rendered
             as a ``## Closed threads`` section, fenced because the login
             comes from the forge (SP-FINDING-THREAD-IDS); omitted when empty.
-        round_budget_lines: The lines of an exhausted round budget, the
-            count and the sentence saying the Coder will not push again,
+        round_budget_lines: The round budget's lines, given when it is
+            exhausted or counted from the ledger alone (no bot identity),
             rendered as a ``## Round budget`` section
-            (SP-REVIEW-ROUND-BUDGET D6); omitted when empty.
+            (SP-REVIEW-ROUND-BUDGET D6, D9); omitted when empty.
 
     Returns:
         The full markdown body for the sticky archive comment.
