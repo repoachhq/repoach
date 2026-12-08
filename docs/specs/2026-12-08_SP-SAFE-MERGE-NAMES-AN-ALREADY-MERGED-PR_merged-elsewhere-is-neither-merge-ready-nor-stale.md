@@ -1,7 +1,7 @@
 ---
 id: SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR
 title: safe_merge tells a PR merged by someone else from a merge-ready PR and from a stale head
-version: 0.1
+version: 0.2
 status: approved
 author: agent
 created: 2026-12-08
@@ -24,7 +24,8 @@ constraints: {}
 When the Auto-merge lane (or anyone) merges a pull request while
 `scripts/safe_merge.sh` runs on it, the script says so, in one line
 naming who merged it and at which commit, and exits 0 without trying to
-merge. It no longer prints "pure gate satisfied — merge-ready" with
+merge. A PR closed without merge while the script runs is refused by
+name before `gh pr merge`. It no longer prints "pure gate satisfied — merge-ready" with
 facts it never read, and no longer refuses on a "stale head" whose only
 cause is the deleted branch of a merged PR. A real stale head, a real
 refusal and a gate it cannot evaluate keep failing closed.
@@ -55,13 +56,19 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
   fail-closed rules get unit tests; the shell keeps no inline Python.
 - D2. **Gate verdicts.** `merge-ready` only for exit 0 with `merge: true`.
   `already-merged` for exit 0 with `outcome == ALREADY_MERGED`; its line
-  is `PR #<N> already merged (<reasons[0]>)`. `refused` for exit 5
+  is `PR #<N> already merged (<reasons[0]>)`, which the script prints
+  only when the D3 re-read does not name the actor and commit. `refused` for exit 5
   (with the `reasons`, or the raw output when it does not decode).
   `unevaluable` for everything else, an exit 0 that is not `merge: true`
   included: the script retries it like exit 1, then exits 1.
-- D3. **Already merged at step 5.** The script prints the line, skips
-  steps 6 and 7, restores the original branch and exits 0. No
-  `gh pr merge` call.
+- D3. **Already merged at step 5.** The script re-reads
+  `gh pr view --json state,mergedAt,mergeCommit,mergedBy` through the
+  same helper as D4. `MERGED` prints the D4 line
+  (`PR #<N> already merged by <login> at <sha7>`); any other answer, an
+  unreadable state included, prints the D2 gate line instead and still
+  exits 0: the gate already proved the PR merged, and the re-read only
+  adds the actor and commit. Then the facts line, steps 6 and 7
+  skipped, the original branch restored, exit 0. No `gh pr merge` call.
 - D4. **Already merged at step 6.** When the remote head is empty or
   differs from the API head, the script re-reads
   `gh pr view --json state,mergedAt,mergeCommit,mergedBy`. `MERGED`
@@ -73,6 +80,8 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
   line and exits 0 without calling `gh pr merge`. A state that cannot
   be read refuses (`could not re-read the state of PR #<N> — refusing to
   merge`, exit 1): the merge is never attempted on an unread state.
+  `CLOSED` refuses by name (`PR #<N> was closed without merge`, exit 1)
+  instead of leaving the refusal to `gh pr merge` (D8).
 - D6. **Unknown is printed as unknown.** For the gate's three
   short-circuit outcomes (`ALREADY_MERGED`, `SKIP_STALE_HEAD`,
   `SKIP_LEDGER_SKEW`, F2-F3), every fact is printed `unknown`. For an
@@ -85,6 +94,9 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
 - D7. **Missing actor or commit.** A `MERGED` state without `mergedBy`
   or `mergeCommit` prints `unknown` in its place; the state alone
   decides.
+- D8. **Closed without merge.** The PR-state verdict names `CLOSED` as
+  its own word, `closed`. Only step 7 acts on it (D5); at step 6 a
+  closed PR keeps the stale-head refusal (D4), which exits 1 as well.
 
 ## Goals
 
@@ -93,6 +105,7 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
 - G2: "pure gate satisfied — merge-ready" is printed only for `merge: true` (D2).
 - G3: a real stale head still refuses with exit 1 (D4).
 - G4: no fact is printed `false` when it was not read (D6).
+- G5: a PR closed without merge is never handed to `gh pr merge` (D8).
 
 ## Non-Goals
 
@@ -106,10 +119,10 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
 ```python
 # src/repoach/review/safe_merge_verdict.py
 VerdictWord = Literal["merge-ready", "already-merged", "refused", "unevaluable"]
-StateWord = Literal["already-merged", "not-merged", "unevaluable"]
+StateWord = Literal["already-merged", "closed", "not-merged", "unevaluable"]
 
 class SafeMergeVerdict(BaseModel):
-    word: str
+    word: VerdictWord | StateWord
     lines: list[str]
     def render(self) -> str: ...
 
@@ -129,8 +142,8 @@ input on stdin, verdict word on the first stdout line, exit 0.
 
 Issue #396: `app/repoach-merge` merges PR #N while `safe_merge` runs
 step 4. Step 5's gate answers exit 0 with `outcome: ALREADY_MERGED`; the
-script prints `PR #N already merged (ALREADY_MERGED: #N is already
-merged into 'develop')` with `facts` all `unknown`, and exits 0.
+script re-reads the PR state and prints `PR #N already merged by
+app/repoach-merge at <sha7>` with `facts` all `unknown`, and exits 0.
 
 ### Edge cases
 
@@ -139,6 +152,9 @@ merged into 'develop')` with `facts` all `unknown`, and exits 0.
   exit 0 (D4).
 - The merge lands between steps 6 and 7: the pre-merge re-read says
   `MERGED` → same line, exit 0, no `gh pr merge` (D5).
+- The gate answers `ALREADY_MERGED` and the state re-read fails →
+  `PR #N already merged (ALREADY_MERGED: #N is already merged into
+  'develop')`, exit 0 (D3).
 - The gate exits 0 with `merge: false` and another outcome → retried
   as could-not-evaluate, then exit 1 (D2).
 
@@ -147,6 +163,8 @@ merged into 'develop')` with `facts` all `unknown`, and exits 0.
 - Heads differ and the PR is open → "stale head detected", exit 1 (D4).
 - Heads differ and the re-read fails → the same refusal (D4).
 - The pre-merge re-read fails → refusal, exit 1 (D5).
+- The pre-merge re-read says `CLOSED` → `PR #N was closed without
+  merge`, exit 1, no `gh pr merge` (D5, D8).
 
 ## Architecture Impact
 
@@ -173,19 +191,20 @@ merged into 'develop')` with `facts` all `unknown`, and exits 0.
   payload, garbage JSON and `merge: false` with exit 0; facts printed
   `unknown` when not read —
   `pytest -q tests/unit/test_safe_merge_verdict.py`.
-- [x] AC2 (D4, D7): the PR-state verdict over `MERGED`, `OPEN`, a
-  `MERGED` state without actor or commit, and garbage —
+- [x] AC2 (D4, D7, D8): the PR-state verdict over `MERGED`, `OPEN`,
+  `CLOSED`, a `MERGED` state without actor or commit, and garbage —
   `pytest -q tests/unit/test_safe_merge_verdict.py -k pr_state`.
-- [x] AC3 (G1, D3): the gate answers `ALREADY_MERGED` → exit 0, the
-  "already merged" line, no `gh pr merge`, no "merge-ready", no "stale
-  head" —
+- [x] AC3 (G1, D3): the gate answers `ALREADY_MERGED` and the re-read
+  reads `MERGED` → exit 0, `already merged by <login> at <sha7>`, facts
+  `unknown`, no `gh pr merge`, no "merge-ready", no "stale head", the
+  original branch checked out last —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_gate_already_merged_exits_zero_without_merging`.
 - [x] AC4 (G1, D4): the branch is gone at step 6 and the PR reads
   `MERGED` → exit 0 with `already merged by <login> at <sha7>`, no
-  `gh pr merge` —
+  `gh pr merge`, the original branch checked out last —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_merged_during_run_exits_zero_without_merging`.
 - [x] AC5 (G1, D5): heads agree, the pre-merge re-read reads `MERGED` →
-  exit 0, no `gh pr merge` —
+  exit 0, no `gh pr merge`, the original branch checked out last —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_merged_just_before_the_merge_exits_zero_without_merging`.
 - [x] AC6 (G3, D4): heads differ and the PR is open → exit 1, "stale
   head detected", no `gh pr merge` —
@@ -199,8 +218,18 @@ merged into 'develop')` with `facts` all `unknown`, and exits 0.
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_unreadable_state_before_the_merge_refuses`.
 - [x] AC10 (F7, F8): the existing harnesses stay green —
   `pytest -q tests/unit/test_safe_merge_skip_review_warns.py tests/unit/test_automerge_fresh_head.py::test_safe_merge_script_contains_fresh_head_guard`.
+- [x] AC11 (D3): the gate answers `ALREADY_MERGED` and the re-read
+  fails → exit 0 with the gate reason line, no `gh pr merge`, the
+  original branch checked out last —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_gate_already_merged_with_unreadable_state_names_the_gate_reason`.
+- [x] AC12 (G5, D8): heads agree, the pre-merge re-read reads `CLOSED`
+  → exit 1, `PR #<N> was closed without merge`, no `gh pr merge` —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_closed_without_merge_before_the_merge_refuses`.
 
 ## History
 
 - 0.1 (2026-12-08): approved (owner pre-approved the backlog item,
   issue #396).
+- 0.2 (2026-12-08): owner-ordered verifier follow-ups — step 5 names the
+  actor and commit (D3), a closed PR is refused by name (D8, AC11-AC12),
+  `word` typed as the code types it.

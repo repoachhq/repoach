@@ -235,7 +235,12 @@ else
         fi
 
         if [[ "$gate_word" == "already-merged" ]] ; then
-            ok "$(sed -n '2p' <<<"$gate_verdict")"
+            state_verdict=$(pr_state_verdict) || state_verdict=""
+            if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
+                ok "$(verdict_lines "$state_verdict")"
+            else
+                ok "$(sed -n '2p' <<<"$gate_verdict")"
+            fi
             tail -n +3 <<<"$gate_verdict"
             restore_branch "$original_branch"
             exit 0
@@ -294,6 +299,10 @@ state_verdict=$(pr_state_verdict)
 case "$(verdict_word "$state_verdict")" in
     already-merged)
         exit_already_merged "$(verdict_lines "$state_verdict")"
+        ;;
+    closed)
+        fail "$(verdict_lines "$state_verdict")"
+        exit 1
         ;;
     not-merged)
         ;;

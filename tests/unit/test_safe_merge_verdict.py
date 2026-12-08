@@ -216,6 +216,16 @@ def test_pr_state_open_is_not_merged() -> None:
     assert verdict.word == "not-merged"
 
 
+def test_pr_state_closed_is_closed_without_merge() -> None:
+    verdict = pr_state_verdict(
+        json.dumps({"state": "CLOSED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}),
+        pr_number=396,
+    )
+
+    assert verdict.word == "closed"
+    assert verdict.lines == ["PR #396 was closed without merge"]
+
+
 @pytest.mark.parametrize("stdout", ["", "OPEN", "[]", '{"mergedAt": null}'])
 def test_pr_state_garbage_is_unevaluable(stdout: str) -> None:
     assert pr_state_verdict(stdout, pr_number=396).word == "unevaluable"

@@ -31,7 +31,7 @@ from .auto_merge import OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_LEDGER_SKEW, OUTCOM
 _log = get_logger(__name__)
 
 VerdictWord = Literal["merge-ready", "already-merged", "refused", "unevaluable"]
-StateWord = Literal["already-merged", "not-merged", "unevaluable"]
+StateWord = Literal["already-merged", "closed", "not-merged", "unevaluable"]
 
 GATE_REFUSED_RC = 5
 """Exit code of ``repoach review gate`` when the gate refuses the merge."""
@@ -180,13 +180,16 @@ def pr_state_verdict(stdout: str, *, pr_number: int) -> SafeMergeVerdict:
     Returns:
         ``already-merged`` with ``PR #<N> already merged by <login> at
         <sha7>`` (``unknown`` for a missing actor or commit) when the
-        state is ``MERGED``; ``not-merged`` for any other state;
-        ``unevaluable`` when the output carries no state.
+        state is ``MERGED``; ``closed`` with ``PR #<N> was closed without
+        merge`` when the state is ``CLOSED``; ``not-merged`` for any other
+        state; ``unevaluable`` when the output carries no state.
     """
     payload = _decode_object(stdout)
     state = payload.get("state") if payload is not None else None
     if payload is None or not isinstance(state, str):
         return SafeMergeVerdict(word="unevaluable", lines=["PR state unreadable"])
+    if state == "CLOSED":
+        return SafeMergeVerdict(word="closed", lines=[f"PR #{pr_number} was closed without merge"])
     if state != "MERGED":
         return SafeMergeVerdict(word="not-merged", lines=[f"PR #{pr_number} state is {state}"])
     actor = _nested_text(payload, "mergedBy", "login") or UNKNOWN

@@ -1,4 +1,4 @@
-"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9 — safe_merge on a PR merged by someone else.
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9, AC11-AC12 — safe_merge on a PR merged elsewhere.
 
 Issue #396: ``repoach review gate`` exits 0 for an already-merged PR,
 ``safe_merge.sh`` printed "pure gate satisfied — merge-ready" with facts
@@ -25,6 +25,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _REAL_SAFE_MERGE = _REPO_ROOT / "scripts" / "safe_merge.sh"
 
 _HEAD_BRANCH = "fix/some-branch"
+_ORIGINAL_BRANCH = "feat/original-work"
 _HEAD_SHA = "cafefeed0000cafefeed0000cafefeed0000cafe"
 _OTHER_SHA = "deadbeef0000deadbeef0000deadbeef0000beef"
 _MERGE_SHA = "abcdef1234567890abcdef1234567890abcdef12"
@@ -33,6 +34,9 @@ _FAKE_GH = f"""#!/usr/bin/env bash
 set -euo pipefail
 printf 'gh %s\\n' "$*" >> "$FAKE_CALL_LOG"
 case "$*" in
+    "pr checkout"*)
+        echo "{_HEAD_BRANCH}" > "$FAKE_BRANCH_FILE"
+        ;;
     "pr merge"*)
         printf 'MERGE_FAKE_INVOKED\\n' >> "$FAKE_CALL_LOG"
         exit 0
@@ -70,7 +74,10 @@ set -euo pipefail
 printf 'git %s\\n' "$*" >> "$FAKE_CALL_LOG"
 case "$1" in
     symbolic-ref)
-        echo "{_HEAD_BRANCH}"
+        cat "$FAKE_BRANCH_FILE"
+        ;;
+    checkout)
+        echo "$2" > "$FAKE_BRANCH_FILE"
         ;;
     ls-remote)
         if [[ -n "$FAKE_REMOTE_SHA" ]] ; then
@@ -185,6 +192,8 @@ def _run(
         state_file.write_text(json.dumps(pr_state), encoding="utf-8")
     call_log = tmp_path / "calls.log"
     call_log.write_text("", encoding="utf-8")
+    branch_file = tmp_path / "current_branch"
+    branch_file.write_text(f"{_ORIGINAL_BRANCH}\n", encoding="utf-8")
 
     env = dict(os.environ)
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
@@ -193,6 +202,7 @@ def _run(
     env["FAKE_GATE_RC"] = str(gate_rc)
     env["FAKE_REMOTE_SHA"] = remote_sha
     env["FAKE_PR_STATE_JSON"] = str(state_file)
+    env["FAKE_BRANCH_FILE"] = str(branch_file)
     result = subprocess.run(
         [str(fixture_scripts / "safe_merge.sh"), "42"],
         input="",
@@ -205,17 +215,36 @@ def _run(
     return result, call_log.read_text(encoding="utf-8")
 
 
+def _restored_last(calls: str) -> bool:
+    """Whether the last ``git checkout`` of the run went back to the original branch."""
+    checkouts = [line for line in calls.splitlines() if line.startswith("git checkout ")]
+    return bool(checkouts) and checkouts[-1] == f"git checkout {_ORIGINAL_BRANCH}"
+
+
 def test_gate_already_merged_exits_zero_without_merging(tmp_path: Path) -> None:
-    result, calls = _run(tmp_path, gate=_ALREADY_MERGED_GATE, remote_sha="")
+    result, calls = _run(tmp_path, gate=_ALREADY_MERGED_GATE, remote_sha="", pr_state=_MERGED_STATE)
 
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-    assert "PR #42 already merged (ALREADY_MERGED: #42 is already merged into 'develop')" in out
+    assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
     assert "merge-ready" not in out
     assert "stale head" not in out
     assert '"ci_green": "unknown"' in out
     assert '"ci_green": false' not in out
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_gate_already_merged_with_unreadable_state_names_the_gate_reason(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_ALREADY_MERGED_GATE, remote_sha="", pr_state=None)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "PR #42 already merged (ALREADY_MERGED: #42 is already merged into 'develop')" in out
+    assert "already merged by" not in out
+    assert "merge-ready" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
 
 
 def test_merged_during_run_exits_zero_without_merging(tmp_path: Path) -> None:
@@ -226,6 +255,7 @@ def test_merged_during_run_exits_zero_without_merging(tmp_path: Path) -> None:
     assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
     assert "stale head" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
 
 
 def test_merged_just_before_the_merge_exits_zero_without_merging(tmp_path: Path) -> None:
@@ -236,6 +266,19 @@ def test_merged_just_before_the_merge_exits_zero_without_merging(tmp_path: Path)
     assert "head verified" in out
     assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_closed_without_merge_before_the_merge_refuses(tmp_path: Path) -> None:
+    closed = {"state": "CLOSED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=closed)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "head verified" in out
+    assert "PR #42 was closed without merge" in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
 
 
 def test_truly_stale_head_still_refuses(tmp_path: Path) -> None:
