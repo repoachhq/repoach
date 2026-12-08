@@ -765,6 +765,23 @@ def test_bot_identity_is_read_at_the_base(tmp_path: Path, monkeypatch: pytest.Mo
     assert trusted_bot_username(at_base, forge_name="github", root=repo) == "operator-bot"
 
 
+def test_unknown_forge_name_trusts_nobody(tmp_path: Path) -> None:
+    bare = _based_repo(tmp_path / "bare", base=None, head=_PR_DISARMS)
+    no_file = trusted_base_config(bare, "develop")
+
+    with capture_logs() as logs:
+        github = trusted_bot_username(no_file, forge_name="github", root=bare)
+        gitlab = trusted_bot_username(no_file, forge_name="gitlab", root=bare)
+        unknown = trusted_bot_username(no_file, forge_name="local", root=bare)
+
+    assert github == _BOT
+    assert gitlab == ""
+    assert unknown == ""
+    [entry] = [log for log in logs if log["event"] == "base_config.unknown_forge"]
+    assert entry["forge"] == "local"
+    assert entry["log_level"] == "warning"
+
+
 def test_pr_config_cannot_disarm_the_review_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

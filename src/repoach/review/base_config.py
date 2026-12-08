@@ -15,12 +15,13 @@ FU1), never onto a second reader.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import get_args
 
 from pydantic import BaseModel, ConfigDict
 
 from ..core.config import configured_env_value
 from ..core.logging import get_logger
-from ..project.config import ConfigError, ProjectConfig, parse_project_config
+from ..project.config import ConfigError, ForgeName, ProjectConfig, parse_project_config
 from ..project.resolve import ENV_NAMES, default_bot_username
 from .generated_git import blob_at, resolve_commit
 
@@ -114,11 +115,12 @@ def trusted_bot_username(base_config: BaseConfig, *, forge_name: str, root: Path
     the process environment or an untracked env file, never a file the
     pull request ships), then ``[review].bot_username`` when the base's
     ``repoach.toml`` sets it, then the forge's default
-    (``github-actions[bot]`` on GitHub, empty on GitLab).
+    (``github-actions[bot]`` on GitHub, empty on GitLab). A forge name
+    that is neither has no default: it is logged and trusts nobody.
 
     Args:
         base_config: The configuration at the base.
-        forge_name: The forge actually in use (``github`` or ``gitlab``).
+        forge_name: The name of the forge actually in use.
         root: The project root the environment layer is read for.
 
     Returns:
@@ -129,4 +131,8 @@ def trusted_bot_username(base_config: BaseConfig, *, forge_name: str, root: Path
         return from_env
     if base_config.from_base and base_config.config.is_set(_BOT_KEY):
         return base_config.config.review.bot_username
-    return default_bot_username("gitlab" if forge_name == "gitlab" else "github")
+    for known in get_args(ForgeName):
+        if forge_name == known:
+            return default_bot_username(known)
+    _log.warning("base_config.unknown_forge", forge=forge_name)
+    return ""
