@@ -146,6 +146,10 @@ class LocalDiffForge:
         """Refuse: a bench never posts."""
         raise self._refuse("post_review")
 
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Refuse: a bench never posts."""
+        raise self._refuse("dismiss_review")
+
     def reply(self, number: int, comment_id: int, body: str) -> Comment:
         """Refuse: a bench never posts."""
         raise self._refuse("reply")

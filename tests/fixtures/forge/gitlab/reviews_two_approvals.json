@@ -26,6 +26,7 @@
       "author": "author-2",
       "body": "",
       "comments": [],
+      "commit_sha": "",
       "id": 1009,
       "state": "APPROVED"
     },
@@ -33,6 +34,7 @@
       "author": "author-3",
       "body": "",
       "comments": [],
+      "commit_sha": "",
       "id": 1010,
       "state": "APPROVED"
     }

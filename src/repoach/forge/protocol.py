@@ -426,7 +426,8 @@ def write_barrier(method: _WriteMethod) -> _WriteMethod:
     """Guard a numbered forge write: the read-only barrier, then the state (G7).
 
     Every numbered write method of both forges (``post_comment``,
-    ``post_review``, ``reply``, ``upsert_marked_comment``, ``merge``) is
+    ``post_review``, ``dismiss_review``, ``reply``,
+    ``upsert_marked_comment``, ``merge``) is
     decorated with this one barrier. A closed :class:`ForgeWriteBarrier`
     refuses first, before any read; otherwise :meth:`Forge.pr_state` is
     read for the method's first argument (the PR / MR number) right
@@ -581,6 +582,9 @@ class Review(_Model):
             ``COMMENTED``…).
         body: Review body.
         comments: Inline comments the review created, with their ids.
+        commit_sha: The commit the review was posted on (GitHub
+            ``commit_id``); ``""`` when the forge reports none
+            (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D6).
     """
 
     id: int = 0
@@ -588,6 +592,57 @@ class Review(_Model):
     state: str = ""
     body: str = ""
     comments: list[Comment] = Field(default_factory=list)
+    commit_sha: str = ""
+
+
+CHANGES_REQUESTED = "CHANGES_REQUESTED"
+"""The forge state of a review that requests changes (GitHub)."""
+
+
+def _footer(body: str) -> str:
+    """The last non-empty line of ``body``, stripped; ``""`` when there is none."""
+    return body.rstrip().rsplit("\n", 1)[-1].strip()
+
+
+def stale_change_requests(
+    reviews: Sequence[Review], *, author: str, head_sha: str, signature: str
+) -> list[Review]:
+    """Select ``author``'s signed change requests posted on a commit other than ``head_sha``.
+
+    SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D2: a review is selected when its
+    author is ``author``, the last non-empty line of its body opens with
+    ``signature`` (D12), its state is ``CHANGES_REQUESTED``, its commit
+    is known and is not ``head_sha``, and its id is known. A review on
+    ``head_sha``, a dismissed one, anyone else's, one the same login
+    posted without the signature as its footer (quoting it elsewhere
+    does not count) and one whose commit is unreported are kept. An
+    empty ``author``, ``head_sha`` or ``signature`` selects nothing.
+
+    Args:
+        reviews: The pull request's reviews, every page.
+        author: The login the forge reported for the review the bot
+            posted in this run (D10), never a configured value.
+        head_sha: The head the non-blocking verdict was posted on.
+        signature: The footer the bot writes as the last line of every
+            review body; every ``GITHUB_TOKEN`` workflow posts under the
+            same login, so the author alone does not name the bot's
+            reviews.
+
+    Returns:
+        The reviews to dismiss, in listing order.
+    """
+    if not author or not head_sha or not signature:
+        return []
+    return [
+        review
+        for review in reviews
+        if review.author == author
+        and _footer(review.body).startswith(signature)
+        and review.state == CHANGES_REQUESTED
+        and review.commit_sha
+        and review.commit_sha != head_sha
+        and review.id
+    ]
 
 
 class ReviewThread(_Model):
@@ -800,7 +855,27 @@ class Forge(Protocol):
         ...
 
     def post_review(self, number: int, review: ReviewDraft) -> Review:
-        """Post a verdict with its inline comments."""
+        """Post a verdict with its inline comments.
+
+        The returned review's ``author`` is the poster the forge reported
+        in its answer to this write, or ``""`` when the answer names none;
+        it is never a configured login such as :attr:`bot_username`
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D13). GitHub: the
+        ``user.login`` of the created review on the batched path, ``""``
+        on the bare ``gh pr review`` path. GitLab: the ``author.username``
+        of the created verdict note.
+        """
+        ...
+
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Dismiss review ``review_id`` with ``message`` (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D6).
+
+        GitHub: ``PUT pulls/<N>/reviews/<id>/dismissals``. GitLab posts
+        no change request, so it has nothing to dismiss and raises.
+
+        Raises:
+            ForgeError: The forge rejected the dismissal or has none.
+        """
         ...
 
     def reply(self, number: int, comment_id: int, body: str) -> Comment:

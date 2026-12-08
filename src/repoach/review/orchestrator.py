@@ -71,7 +71,7 @@ from ..forge import (
     WriteRefusal,
     select_forge,
 )
-from ..forge.protocol import diff_files
+from ..forge.protocol import diff_files, stale_change_requests
 from ..gates.config import (
     load_gates_config,
     resolve_refuter_budget,
@@ -215,6 +215,14 @@ from .thread_context import ResolvedDisagreement
 
 _log = get_logger(__name__)
 
+_NON_BLOCKING_VERDICTS = frozenset({ReviewVerdict.APPROVE, ReviewVerdict.COMMENT})
+"""Reviewer verdicts whose batched review at a head dismisses the bot's stale change requests.
+
+SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D1: the reviewer's own verdict
+counts, not the event the forge accepted, so a ``REQUEST_CHANGES``
+downgraded to ``COMMENT`` on retry dismisses nothing.
+"""
+
 
 def _render_comment_body(outcome: ReviewerOutcome, comment: ReviewComment) -> str:
     """Render one inline comment's markdown body for posting.
@@ -230,18 +238,31 @@ def _render_comment_body(outcome: ReviewerOutcome, comment: ReviewComment) -> st
     )
 
 
+REVIEW_BODY_SIGNATURE = "_— Repoach review bot, "
+"""The opening text of the footer that ends every reviewer's review body.
+
+:func:`_render_review_body` writes it as the body's last line.
+
+SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D12: a stale change request is
+dismissed only when the last non-empty line of its body opens with it,
+since every ``GITHUB_TOKEN`` workflow posts under the same login as the
+bot and a quote of the footer elsewhere in a body must not count.
+"""
+
+
 def _render_review_body(outcome: ReviewerOutcome) -> str:
     """Render one reviewer's verdict + summary footer as review body markdown.
 
     Shared by :meth:`ReviewTeamOrchestrator._publish_batched_review`
     and :meth:`ReviewTeamOrchestrator._publish_per_comment` so both
-    paths submit the exact same review body.
+    paths submit the exact same review body. The footer opens with
+    :data:`REVIEW_BODY_SIGNATURE`.
     """
     return (
         f"### {outcome.role.value.title()} review\n\n"
         f"**Verdict:** {outcome.verdict.value}\n\n"
         f"{outcome.summary}\n\n"
-        f"_— Repoach review bot, {outcome.model_used}, "
+        f"{REVIEW_BODY_SIGNATURE}{outcome.model_used}, "
         f"{outcome.tokens_used} tokens, {outcome.elapsed_s}s_"
     )
 
@@ -1949,6 +1970,12 @@ class ReviewTeamOrchestrator:
         a fresh run and a replay alike; the forge threads are read at
         most once for the whole run.
 
+        Once every reviewer is posted, when one whose verdict is
+        ``APPROVE`` or ``COMMENT`` posted its batched review at
+        ``head_sha``, the change requests on other commits authored by
+        the account that posted it are dismissed
+        (:meth:`_dismiss_stale_reviews`, SP-REVIEW-DISMISS-STALE-BOT-REVIEWS).
+
         A :class:`~repoach.forge.ForgeStateRefusedError` from any write
         propagates out of every nested fallback, so a PR / MR that is no
         longer open stops the whole sequence at its first write — one
@@ -1966,14 +1993,19 @@ class ReviewTeamOrchestrator:
             for outcome in outcomes
         ]
         posted_ids: dict[tuple[str, int], int] = {}
+        clearing_authors: set[str] = set()
         for outcome in threaded:
-            self._publish_outcome(
+            anchored = self._publish_outcome(
                 pr_number=pr_number,
                 outcome=outcome,
                 head_sha=head_sha,
                 team=team,
                 posted_ids=posted_ids,
             )
+            if anchored is not None and outcome.verdict in _NON_BLOCKING_VERDICTS:
+                clearing_authors.add(anchored.author)
+        if clearing_authors and head_sha:
+            self._dismiss_stale_reviews(pr_number, head_sha=head_sha, authors=clearing_authors)
         self._run_auto_challenge_pass(
             pr_number=pr_number,
             outcomes=threaded,
@@ -2172,7 +2204,7 @@ class ReviewTeamOrchestrator:
         head_sha: str | None,
         team: TeamOutcome,
         posted_ids: dict[tuple[str, int], int] | None = None,
-    ) -> None:
+    ) -> Review | None:
         """Post inline comments + final review verdict for one reviewer.
 
         SP-REVIEW-POST-BATCH: when ``head_sha`` is known, every inline
@@ -2192,6 +2224,13 @@ class ReviewTeamOrchestrator:
         successfully posted inline comment is recorded so the
         orchestrator's auto-challenge pass can target replies on the
         right thread.
+
+        Returns:
+            The batched review anchored to ``head_sha``, as the forge
+            answered it, when the reviewer's review was posted that way;
+            None on the per-comment path, whose bare verdict anchors to
+            whatever the head is when it lands
+            (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D3).
         """
         if head_sha is None:
             self._publish_per_comment(
@@ -2201,8 +2240,8 @@ class ReviewTeamOrchestrator:
                 team=team,
                 posted_ids=posted_ids,
             )
-            return
-        self._publish_batched_review(
+            return None
+        return self._publish_batched_review(
             pr_number=pr_number,
             outcome=outcome,
             head_sha=head_sha,
@@ -2218,7 +2257,7 @@ class ReviewTeamOrchestrator:
         head_sha: str,
         team: TeamOutcome,
         posted_ids: dict[tuple[str, int], int] | None,
-    ) -> None:
+    ) -> Review | None:
         """Submit one reviewer's verdict + inline comments as a single review.
 
         ``GITHUB_TOKEN``-authenticated bots cannot submit APPROVE /
@@ -2234,6 +2273,13 @@ class ReviewTeamOrchestrator:
         :meth:`_publish_per_comment`'s pre-batching sequence, so a
         single bad anchor degrades in isolation rather than losing the
         whole reviewer's output.
+
+        Returns:
+            The batched review anchored to ``head_sha``, as the forge
+            answered it (its ``author`` is the poster the forge reported,
+            ``""`` when it reported none, never a configured login:
+            :meth:`Forge.post_review`, D13), or None
+            when the per-comment fallback ran instead.
         """
         drafts = [
             InlineCommentDraft(
@@ -2293,7 +2339,7 @@ class ReviewTeamOrchestrator:
                 team=team,
                 posted_ids=posted_ids,
             )
-            return
+            return None
 
         team.posted_reviews += 1
         team.posted_comments += len(outcome.comments)
@@ -2309,6 +2355,119 @@ class ReviewTeamOrchestrator:
             review_id=posted.id or None,
             team=team,
         )
+        return posted
+
+    def _dismiss_stale_reviews(self, pr_number: int, *, head_sha: str, authors: set[str]) -> None:
+        """Dismiss the posting account's change requests on commits other than ``head_sha``.
+
+        SP-REVIEW-DISMISS-STALE-BOT-REVIEWS: called once by
+        :meth:`_publish_all` after a reviewer whose verdict is ``APPROVE``
+        or ``COMMENT`` posted its batched review at ``head_sha``. The
+        reviews are listed on every page and selected by
+        :func:`~repoach.forge.protocol.stale_change_requests` against the
+        author the forge reported for those posted reviews (D10), which
+        :meth:`Forge.post_review` guarantees is the forge's answer or
+        ``""`` and never a configured login (D13); this method does not
+        read :attr:`Forge.bot_username` either: in CI the configuration is
+        read from the PR head, so a configured login is the PR author's
+        to choose. The last line of a review's body must also open with
+        :data:`REVIEW_BODY_SIGNATURE` (D12): every ``GITHUB_TOKEN``
+        workflow posts under the bot's login. A
+        human's or another account's review, an unsigned one, a review
+        on ``head_sha`` and a dismissed one are never written to. Each
+        dismissal names the head and the run.
+
+        Just before dismissing, the PR head is read again (D11): a run
+        at an older head that finishes after a run at a newer one would
+        otherwise dismiss the newer head's change request. When the head
+        moved, nothing is dismissed and the newer run decides; when it
+        cannot be read, nothing is dismissed and the gap is logged at
+        error level.
+
+        When the posted reviews report no author, an empty one or two
+        different ones, nothing is listed or dismissed and the gap is
+        logged at error level.
+
+        Fail-open for the dismissal only (D5): a listing or a dismissal
+        the forge rejects is logged at error level and the run goes on
+        with its verdict; the stale review keeps blocking, the safe side.
+        A :class:`~repoach.forge.ForgeStateRefusedError` propagates, as
+        for every write of :meth:`_publish_all`.
+
+        Args:
+            pr_number: The pull request.
+            head_sha: The head the non-blocking reviews were posted on.
+            authors: The author of every non-blocking review this run
+                posted at ``head_sha``, as the forge reported it.
+        """
+        if len(authors) != 1 or "" in authors:
+            _log.error(
+                "review_team.stale_reviews_no_posted_author",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                authors=sorted(authors),
+            )
+            return
+        [bot] = authors
+        try:
+            reviews = self._forge.reviews(pr_number)
+        except ForgeError as exc:
+            _log.error(
+                "review_team.stale_reviews_unreadable",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                error=exc.message[:200],
+            )
+            return
+        stale = stale_change_requests(
+            reviews, author=bot, head_sha=head_sha, signature=REVIEW_BODY_SIGNATURE
+        )
+        if not stale:
+            return
+        try:
+            current_head = self._forge.head_sha(pr_number)
+        except ForgeError as exc:
+            _log.error(
+                "review_team.stale_reviews_head_unreadable",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                error=exc.message[:200],
+            )
+            return
+        if current_head != head_sha:
+            _log.info(
+                "review_team.stale_reviews_head_moved",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                current_head=current_head,
+            )
+            return
+        message = (
+            f"Superseded: repoach review posted a non-blocking verdict at {head_sha[:7]} "
+            f"(run {current_run_id() or 'unrecorded'})."
+        )
+        for review in stale:
+            try:
+                self._forge.dismiss_review(pr_number, review.id, message)
+            except ForgeStateRefusedError:
+                raise
+            except ForgeError as exc:
+                _log.error(
+                    "review_team.stale_review_dismiss_failed",
+                    pr_number=pr_number,
+                    review_id=review.id,
+                    commit_sha=review.commit_sha,
+                    head_sha=head_sha,
+                    error=exc.message[:200],
+                )
+                continue
+            _log.info(
+                "review_team.stale_review_dismissed",
+                pr_number=pr_number,
+                review_id=review.id,
+                commit_sha=review.commit_sha,
+                head_sha=head_sha,
+            )
 
     def _publish_per_comment(
         self,

@@ -43,6 +43,7 @@ RECORDED_FIELDS: frozenset[str] = frozenset(
         "bucket",
         "checks",
         "comments",
+        "commit_id",
         "commits",
         "conclusion",
         "context",

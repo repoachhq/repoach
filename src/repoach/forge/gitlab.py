@@ -858,7 +858,10 @@ class GitLabForge:
 
         The MR is not approved (spec Q1). An inline comment that fails
         for a reason other than its position is logged and skipped so
-        the verdict note still lands.
+        the verdict note still lands. The returned ``author`` is the
+        ``author.username`` GitLab answers for the verdict note, ``""``
+        when it names none, never :attr:`bot_username`
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D13).
 
         Raises:
             ValueError: Inline comments were given without ``commit_sha``.
@@ -896,6 +899,21 @@ class GitLabForge:
             state=review.verdict.upper(),
             body=review.body,
             comments=posted,
+        )
+
+    @write_barrier
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Refuse: GitLab posts no change request, so there is none to dismiss.
+
+        :meth:`reviews` lists approvals only and :meth:`post_review` posts a
+        note, so :func:`~repoach.forge.protocol.stale_change_requests`
+        never selects a GitLab review (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D6).
+
+        Raises:
+            ForgeError: Always.
+        """
+        raise ForgeError(
+            f"GitLab has no change-request review to dismiss (MR !{number}, review {review_id})"
         )
 
     @write_barrier
