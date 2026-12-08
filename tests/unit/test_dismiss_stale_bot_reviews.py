@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from structlog.testing import capture_logs
 
+from repoach.bench.local_forge import LocalDiffForge
 from repoach.forge.github import GhResult, GitHubForge
 from repoach.forge.gitlab import GitLabForge
 from repoach.forge.protocol import (
@@ -103,7 +104,7 @@ def test_keeps_a_review_whose_commit_or_id_is_unreported() -> None:
 
 
 def test_keeps_everything_without_a_bot_identity_or_a_head() -> None:
-    """D2: an empty ``bot_username`` or head selects nothing."""
+    """D2: an empty ``author`` or ``head_sha`` selects nothing."""
     reviews = [_review(1, author="")]
 
     assert _select(reviews, author="") == []
@@ -115,6 +116,20 @@ def test_keeps_the_same_logins_change_request_without_the_signature() -> None:
     lint = _review(1, body="### Lint\n\nRequesting changes: 3 lint errors.")
 
     assert _select([lint, _review(2)]) == [_review(2)]
+
+
+def test_keeps_a_change_request_quoting_the_signature_above_another_last_line() -> None:
+    """D12: the signature counts only as the footer; quoted mid-body under another last line, kept."""
+    quoting = _review(
+        1,
+        body=(
+            "### Policy\n\nThe PR description says:\n\n"
+            f"> {REVIEW_BODY_SIGNATURE}spoof_\n\n{REVIEW_BODY_SIGNATURE}spoof_\n\n"
+            "_— policy bot_"
+        ),
+    )
+
+    assert _select([quoting, _review(2)]) == [_review(2)]
 
 
 def test_an_empty_signature_selects_nothing() -> None:
@@ -262,12 +277,17 @@ class ScriptedGlab(GitLabForge):
     def __init__(self, tmp_path: Path) -> None:
         super().__init__(cwd=tmp_path, glab_path="/nonexistent/glab", bot_username=BOT)
         self.calls: list[list[str]] = []
+        self.created_note: dict[str, object] = {"id": 80, "body": "ok"}
 
     def _run(self, args: list[str], *, input_data: str | None = None) -> CommandResult:
         self.calls.append(list(args))
         if args[0] == "api" and args[-1].endswith(f"/merge_requests/{PR}"):
             payload = {"iid": PR, "state": "opened", "sha": HEAD_B}
             return CommandResult(0, json.dumps(payload), "", argv=args)
+        if args[:3] == ["api", "--method", "POST"] and args[3].endswith(
+            f"/merge_requests/{PR}/notes"
+        ):
+            return CommandResult(0, json.dumps(self.created_note), "", argv=args)
         raise AssertionError(f"unexpected glab call: {args}")
 
 
@@ -282,6 +302,32 @@ def test_gitlab_dismiss_review_raises_forge_error(tmp_path: Path) -> None:
     assert f"MR !{PR}" in raised.value.message
     assert "review 31" in raised.value.message
     assert all(call[-1].endswith(f"/merge_requests/{PR}") for call in forge.calls)
+
+
+@pytest.mark.parametrize(
+    ("note_author", "expected"),
+    [({"username": "gitlab-poster"}, "gitlab-poster"), (None, "")],
+)
+def test_gitlab_posted_author_is_the_notes_author_never_the_configured_login(
+    tmp_path: Path, note_author: dict[str, str] | None, expected: str
+) -> None:
+    """D13: GitLab's posted author is the note's ``author.username``, or ``""``, never ``bot_username``."""
+    forge = ScriptedGlab(tmp_path)
+    if note_author is not None:
+        forge.created_note["author"] = note_author
+
+    posted = forge.post_review(PR, ReviewDraft(verdict="APPROVE", body="ok"))
+
+    assert (posted.id, posted.author) == (80, expected)
+    assert forge.bot_username == BOT
+
+
+def test_local_forge_refuses_dismiss_review(tmp_path: Path) -> None:
+    """D6: the bench's local forge refuses the dismissal like every other write."""
+    forge = LocalDiffForge(tmp_path, number=PR, base_sha=HEAD_A, head_sha=HEAD_B, title="t")
+
+    with pytest.raises(ForgeError, match="read-only: dismiss_review refused"):
+        forge.dismiss_review(PR, 31, "m")
 
 
 class ReviewsForge:
@@ -434,6 +480,29 @@ def test_orchestrator_approve_at_head_dismisses_the_bots_older_change_request(
             f"(run {run_id}).",
         )
     ]
+
+
+def test_orchestrator_dismissal_outside_a_usage_run_names_unrecorded(tmp_path: Path) -> None:
+    """D4: published with no ``usage_run`` open, the message names the run ``unrecorded``."""
+    forge = ReviewsForge([_review(11)])
+    orch = ReviewTeamOrchestrator(
+        forge=forge, db_path=tmp_path / "review.db", post_to_github=True, repo_root=tmp_path
+    )
+    team = TeamOutcome(
+        pr_number=PR, final_verdict=ReviewVerdict.APPROVE, n_blockers=0, n_majors=0, head_sha=HEAD_B
+    )
+
+    orch._publish_all(
+        pr_number=PR,
+        outcomes=[_outcome(BotRole.ARCHITECT, ReviewVerdict.APPROVE)],
+        head_sha=HEAD_B,
+        team=team,
+        resolved_per_role={},
+    )
+
+    [(review_id, message)] = forge.dismissed
+    assert review_id == 11
+    assert message.endswith("(run unrecorded).")
 
 
 def test_orchestrator_comment_at_head_dismisses_once_for_the_whole_run(tmp_path: Path) -> None:

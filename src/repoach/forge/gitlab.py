@@ -858,7 +858,10 @@ class GitLabForge:
 
         The MR is not approved (spec Q1). An inline comment that fails
         for a reason other than its position is logged and skipped so
-        the verdict note still lands.
+        the verdict note still lands. The returned ``author`` is the
+        ``author.username`` GitLab answers for the verdict note, ``""``
+        when it names none, never :attr:`bot_username`
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D13).
 
         Raises:
             ValueError: Inline comments were given without ``commit_sha``.

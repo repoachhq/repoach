@@ -239,11 +239,14 @@ def _render_comment_body(outcome: ReviewerOutcome, comment: ReviewComment) -> st
 
 
 REVIEW_BODY_SIGNATURE = "_— Repoach review bot, "
-"""The footer every reviewer's review body opens with (:func:`_render_review_body`).
+"""The opening text of the footer that ends every reviewer's review body.
+
+:func:`_render_review_body` writes it as the body's last line.
 
 SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D12: a stale change request is
-dismissed only when its body carries it, since every ``GITHUB_TOKEN``
-workflow posts under the same login as the bot.
+dismissed only when the last non-empty line of its body opens with it,
+since every ``GITHUB_TOKEN`` workflow posts under the same login as the
+bot and a quote of the footer elsewhere in a body must not count.
 """
 
 
@@ -2273,7 +2276,9 @@ class ReviewTeamOrchestrator:
 
         Returns:
             The batched review anchored to ``head_sha``, as the forge
-            answered it (its ``author`` is the posting account), or None
+            answered it (its ``author`` is the poster the forge reported,
+            ``""`` when it reported none, never a configured login:
+            :meth:`Forge.post_review`, D13), or None
             when the per-comment fallback ran instead.
         """
         drafts = [
@@ -2360,11 +2365,14 @@ class ReviewTeamOrchestrator:
         or ``COMMENT`` posted its batched review at ``head_sha``. The
         reviews are listed on every page and selected by
         :func:`~repoach.forge.protocol.stale_change_requests` against the
-        author the forge reported for those posted reviews (D10), never
-        :attr:`Forge.bot_username`: in CI the configuration is read from
-        the PR head, so a configured login is the PR author's to choose.
-        A review must also carry :data:`REVIEW_BODY_SIGNATURE` (D12):
-        every ``GITHUB_TOKEN`` workflow posts under the bot's login. A
+        author the forge reported for those posted reviews (D10), which
+        :meth:`Forge.post_review` guarantees is the forge's answer or
+        ``""`` and never a configured login (D13); this method does not
+        read :attr:`Forge.bot_username` either: in CI the configuration is
+        read from the PR head, so a configured login is the PR author's
+        to choose. The last line of a review's body must also open with
+        :data:`REVIEW_BODY_SIGNATURE` (D12): every ``GITHUB_TOKEN``
+        workflow posts under the bot's login. A
         human's or another account's review, an unsigned one, a review
         on ``head_sha`` and a dismissed one are never written to. Each
         dismissal names the head and the run.

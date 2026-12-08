@@ -599,27 +599,34 @@ CHANGES_REQUESTED = "CHANGES_REQUESTED"
 """The forge state of a review that requests changes (GitHub)."""
 
 
+def _footer(body: str) -> str:
+    """The last non-empty line of ``body``, stripped; ``""`` when there is none."""
+    return body.rstrip().rsplit("\n", 1)[-1].strip()
+
+
 def stale_change_requests(
     reviews: Sequence[Review], *, author: str, head_sha: str, signature: str
 ) -> list[Review]:
     """Select ``author``'s signed change requests posted on a commit other than ``head_sha``.
 
     SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D2: a review is selected when its
-    author is ``author``, its body carries ``signature`` (D12), its state
-    is ``CHANGES_REQUESTED``, its commit is known and is not
-    ``head_sha``, and its id is known. A review on ``head_sha``, a
-    dismissed one, anyone else's, one the same login posted without the
-    signature and one whose commit is unreported are kept. An empty
-    ``author``, ``head_sha`` or ``signature`` selects nothing.
+    author is ``author``, the last non-empty line of its body opens with
+    ``signature`` (D12), its state is ``CHANGES_REQUESTED``, its commit
+    is known and is not ``head_sha``, and its id is known. A review on
+    ``head_sha``, a dismissed one, anyone else's, one the same login
+    posted without the signature as its footer (quoting it elsewhere
+    does not count) and one whose commit is unreported are kept. An
+    empty ``author``, ``head_sha`` or ``signature`` selects nothing.
 
     Args:
         reviews: The pull request's reviews, every page.
         author: The login the forge reported for the review the bot
             posted in this run (D10), never a configured value.
         head_sha: The head the non-blocking verdict was posted on.
-        signature: The footer the bot writes in every review body; every
-            ``GITHUB_TOKEN`` workflow posts under the same login, so the
-            author alone does not name the bot's reviews.
+        signature: The footer the bot writes as the last line of every
+            review body; every ``GITHUB_TOKEN`` workflow posts under the
+            same login, so the author alone does not name the bot's
+            reviews.
 
     Returns:
         The reviews to dismiss, in listing order.
@@ -630,7 +637,7 @@ def stale_change_requests(
         review
         for review in reviews
         if review.author == author
-        and signature in review.body
+        and _footer(review.body).startswith(signature)
         and review.state == CHANGES_REQUESTED
         and review.commit_sha
         and review.commit_sha != head_sha
@@ -848,7 +855,16 @@ class Forge(Protocol):
         ...
 
     def post_review(self, number: int, review: ReviewDraft) -> Review:
-        """Post a verdict with its inline comments."""
+        """Post a verdict with its inline comments.
+
+        The returned review's ``author`` is the poster the forge reported
+        in its answer to this write, or ``""`` when the answer names none;
+        it is never a configured login such as :attr:`bot_username`
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D13). GitHub: the
+        ``user.login`` of the created review on the batched path, ``""``
+        on the bare ``gh pr review`` path. GitLab: the ``author.username``
+        of the created verdict note.
+        """
         ...
 
     def dismiss_review(self, number: int, review_id: int, message: str) -> None:
