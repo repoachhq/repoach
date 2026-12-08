@@ -359,7 +359,7 @@ flowchart TD
   `pytest -q "tests/unit/test_forge_conformance.py::test_post_review[github]"`,
   `pytest -q tests/unit/test_forge_conformance.py::test_post_review_pairs_comments_listed_on_a_later_page`,
   `pytest -q tests/unit/test_forge_conformance.py::test_post_review_returns_no_comments_and_logs_when_the_listing_fails`.
-- [ ] AC14 (G7, D9): a thread opened at an older head, linked by
+- [x] AC14 (G7, D9): a thread opened at an older head, linked by
   `backfill_finding_posts` to the finding at `H` and still open on the
   forge → the comment at `H` is posted, nothing is held back or released
   and no thread is read; a `posted` root at `H` beside the backfill row

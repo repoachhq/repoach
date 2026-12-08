@@ -18,7 +18,7 @@ One row per posted inline comment that states a recorded finding:
 | `thread_id` | the root comment id (a reply takes it) | the discussion id (40 hex characters) |
 | `review_id` | the batched review id | empty: GitLab has no review object |
 | `in_reply_to` | the root id when the post is itself a reply | same |
-| `head_sha` | the head the comment was anchored on | same |
+| `head_sha` | the head the comment was anchored on; for a `backfill` row, its finding's head | same |
 | `provenance` | `posted`, or `backfill` for a legacy link | same |
 | `thread_closed_at_head`, `thread_closed_by` | the head at which the thread was first seen resolved, and by whom | same |
 
@@ -80,8 +80,10 @@ wrote.
   released only when every one does, with one `repost released` line
   per thread. If the ledger cannot be read, the comment is
   posted and `repost check unreadable for <role>: <ExceptionName>` is
-  printed. A root post at another head holds nothing back, and two
-  reviewers raising the same finding in one run both post.
+  printed. A root post at another head holds nothing back, nor does a
+  `backfill` row: its `head_sha` is its finding's, not the head its
+  thread was opened at (0.7 D9). Two reviewers raising the same finding
+  in one run both post.
 
 The auto-challenge pass answers comments posted in the same run, from
 the ids that run received, and reads nothing here.
