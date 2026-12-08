@@ -1,7 +1,7 @@
 ---
 id: SP-OWNERSHIP-DRAFT-IS-PLANNED
 title: An undeclared PR resolved by ownership against a draft spec keeps absent-file selectors planned
-version: 0.1
+version: 0.2
 status: approved
 author: agent
 created: 2026-12-08
@@ -50,16 +50,23 @@ yet, so the merge gate refused PR #427.
 - G1: For an undeclared PR resolved by ownership (`declared=False`),
   `draft_scope` does not withhold the draft exemption for touching code
   outside `docs/`: selectors of a `draft`/`proposed` spec whose test
-  file does not exist at head are graded as `planned` (reported,
-  non-blocking).
-- G2: Every other coverage and draft refusal stays unchanged:
+  file is absent at BOTH base and head are graded as `planned`
+  (reported, non-blocking).
+- G2: Every other coverage and draft refusal stays unchanged, and
+  delivered test files remain protected:
+  - a selector whose test file existed at base and is absent at head
+    (deleted or renamed by the PR, including when the PR also edits
+    the spec's `owns`) stays `missing` and refuses the merge — a
+    selector is `planned` only when its file is absent at both base
+    and head;
   - a selector whose test file exists at head while the named test is
     absent or trivial stays `missing` and refuses the merge;
   - a spec whose base status is past draft (`approved`, `delivered`,
     `reviewed`, etc.) still withholds the exemption;
   - a diff touching an `owns.code` path under `docs/` still withholds
     the exemption;
-  - an unreadable base ref still refuses (fail closed);
+  - an unreadable (or missing when `declared=False`) base ref still
+    refuses (fail closed, no silent fallback);
   - a declared PR (`declared=True`, default) keeps the current
     "touches code outside `docs`" refusal;
   - a non-pre-implementation (`approved`) spec never has `planned`
@@ -97,10 +104,20 @@ yet, so the merge gate refused PR #427.
 `src/repoach/review/spec_gate.py`:
 
 - `SPEC_COVERAGE_RULE_VERSION = 3`
+- `DraftScope(status: str, refusals: tuple[str, ...] = (), declared: bool = True, base_ref: str | None = None)`
+- `compute_spec_coverage(repo_root: Path, *, spec_id: str, plan: ActionPlan, draft: DraftScope | None = None, base_ref: str | None = None) -> SpecCoverage`
+- `coverage_of_selectors(repo_root: Path, *, spec_id: str, selectors: list[str], draft: DraftScope | None = None, origins: dict[str, str] | None = None, base_ref: str | None = None) -> SpecCoverage`
 - `draft_scope(*, head_status: str, base_status: str | None, owns_code: tuple[str, ...], changed_files: list[str], spec_path: str | None, declared: bool = True) -> DraftScope | None`
 - `draft_scope_at_head(repo_root: Path, spec_id: str, *, base_ref: str | None, changed_files: list[str], declared: bool = True) -> tuple[DraftScope | None, str]`
 - `coverage_at_head(repo_root: Path, *, spec_id: str, base_ref: str | None, changed_files: list[str], fetch_base: Callable[[str], None] | None = None, declared: bool = True) -> tuple[SpecCoverage, ContractResolution]`
 - `_grade(repo_root: Path, *, spec_id: str, base_ref: str | None, changed_files: list[str], resolution: ContractResolution, declared: bool = True) -> SpecCoverage`
+
+Base-file check: reads the base commit tree via `git rev-parse --verify`
+(`ref_resolves`) and `git ls-tree --name-only <ref> -- :(literal)<path>`
+without touching the working tree. When `base_ref` is unreadable (or
+missing on an undeclared scope), fails closed with
+`base_ref_unavailable_reason` and never falls back to treating a
+selector as `planned`.
 
 `src/repoach/review/spec_grading.py`:
 
@@ -129,12 +146,24 @@ spec whose AC lists present tests and an absent-file selector for an
 open slice. `coverage_rows_at_head` resolves the spec by ownership and
 calls `coverage_at_head(..., declared=False)`. `draft_scope` skips only
 the "touches code outside `docs`" refusal, so `allows_planned` stays
-`True`. Present tests count toward `n_present`, absent-file selectors
-are recorded in `planned` (non-blocking), `missing` is empty, and
-`covered` is `True`.
+`True`. Present tests count toward `n_present`; for each absent-at-head
+selector file, `coverage_of_selectors` checks the base commit via git
+and records the selector in `planned` (non-blocking) only when the file
+is absent at base as well, `missing` is empty, and `covered` is `True`.
 
 ### Edge cases
 
+- Undeclared PR on a `draft` spec that DELETES a delivered test file
+  present at base -> file exists at base, so the selector is `missing`
+  (not `planned`), `covered=False`, merge refused.
+- Undeclared PR on a `draft` spec that RENAMES a delivered test file
+  present at base -> original selector's file exists at base and is
+  absent at head, so the selector is `missing` (not `planned`),
+  `covered=False`, merge refused.
+- Undeclared PR on a `draft` spec that deletes a delivered test file
+  present at base AND edits the spec's `owns` -> ownership is still
+  resolved at base, original file exists at base, selector is
+  `missing`, `covered=False`, merge refused.
 - Undeclared PR on a `draft` spec where a selector's test file EXISTS
   at head but the named test function is missing (or trivial) ->
   `missing` (not `planned`), `covered=False`, merge refused.
@@ -160,6 +189,12 @@ are recorded in `planned` (non-blocking), `missing` is empty, and
 - Base ref unreadable inside `draft_scope_at_head(..., declared=False)`
   -> appends the unreadable-base refusal, `allows_planned=False`,
   unchanged.
+- Base ref unreadable (or missing when `declared=False`) inside
+  `coverage_of_selectors` while checking whether an absent-at-head
+  selector file existed at base -> appends
+  `base_ref_unavailable_reason`, sets `allows_planned` off, records
+  absent selectors in `missing`, `covered=False` (fail closed, no
+  silent fallback).
 
 ## Architecture Impact
 
@@ -176,7 +211,7 @@ flowchart TD
     B -->|no, ownership| D["coverage_at_head (declared=False)"]
     C --> E["draft_scope: refuse code outside docs"]
     D --> F["draft_scope: skip outside-docs refusal"]
-    F --> G["absent file -> planned; missing test in existing file -> missing"]
+    F --> G["absent at base & head -> planned; present at base (deleted/renamed) or test missing -> missing"]
 ```
 
 ## Acceptance Criteria
@@ -202,6 +237,22 @@ flowchart TD
   `SPEC_COVERAGE_RULE_VERSION == 3` —
   `pytest -q tests/unit/test_spec_gate_plan_absent.py::test_stored_plan_absent_row_is_regraded_by_the_new_rule`
   and `pytest -q tests/unit/test_replay_recomputes_spec_coverage.py`.
+- [ ] AC6 (G1, G2): an undeclared PR touching code owned by a `draft`
+  spec cannot turn a delivered test file present at base into `planned`
+  by deleting it, renaming it, or deleting it while editing the spec's
+  `owns`, and an unreadable base fails closed —
+  `pytest -q tests/unit/test_spec_resolved_by_ownership.py::test_undeclared_pr_on_draft_spec_refuses_deleting_base_test_file`,
+  `pytest -q tests/unit/test_spec_resolved_by_ownership.py::test_undeclared_pr_on_draft_spec_refuses_renaming_base_test_file`,
+  `pytest -q tests/unit/test_spec_resolved_by_ownership.py::test_undeclared_pr_on_draft_spec_refuses_deleting_base_test_file_with_owns_edit`,
+  and `pytest -q tests/unit/test_spec_gate_draft.py::test_coverage_of_selectors_fails_closed_when_base_unreadable_for_planned`.
+
+## Amendments
+
+- **0.2 (2026-12-08):** Tightened G1/G2 and added AC6: on an undeclared
+  PR against a draft spec, a selector is `planned` only when its test
+  file is absent at BOTH base and head (checked via git at `base_ref`,
+  failing closed when unreadable); deleting or renaming a test file
+  present at base stays `missing`.
 
 ## Open Questions
 

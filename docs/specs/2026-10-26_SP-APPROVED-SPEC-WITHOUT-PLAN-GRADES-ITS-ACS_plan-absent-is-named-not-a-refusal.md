@@ -81,10 +81,11 @@ Taken by the owner on 2026-10-26, on the 0.1 open questions and F7.
 - G7 is narrowed for `draft` / `proposed` specs: losing the draft
   exemption for touching code outside `docs/` is restricted to PRs that
   declare the spec (`declared=True`). An undeclared PR resolved by
-  ownership (`declared=False`) against a draft spec keeps absent-file
-  selectors as `planned` (reported, non-blocking); missing tests in
-  existing files, specs past draft at base, owned paths under `docs/`,
-  and unreadable base refs still refuse.
+  ownership (`declared=False`) against a draft spec keeps selectors
+  whose test file is absent at both base and head as `planned`
+  (reported, non-blocking); deleting or renaming a test file present at
+  base, missing tests in existing files, specs past draft at base,
+  owned paths under `docs/`, and unreadable base refs still refuse.
 - `SPEC_COVERAGE_RULE_VERSION` moves from `2` to `3` so stored
   ownership batches graded under rule `2` are recomputed at head.
 
@@ -238,10 +239,11 @@ Measured 2026-10-26 on `origin/develop` `3412d55`, read-only
   at base (a PR cannot disown its code by editing a spec's `owns`), each
   spec graded under G1–G4 with `declared=False`: losing the draft
   exemption for touching code outside `docs/` is restricted to declared
-  PRs, so a draft spec resolved by ownership keeps absent-file selectors
-  as `planned` (SP-OWNERSHIP-DRAFT-IS-PLANNED), while missing tests in
-  existing files, base-approved specs, owned `docs/` paths, and
-  unreadable bases still refuse. The merge
+  PRs, so a draft spec resolved by ownership keeps selectors whose test
+  file is absent at both base and head as `planned`
+  (SP-OWNERSHIP-DRAFT-IS-PLANNED), while deleted or renamed base test
+  files, missing tests in existing files, base-approved specs, owned
+  `docs/` paths, and unreadable bases still refuse. The merge
   needs every resolved spec covered; each coverage refusal line is
   prefixed with `<id>: `. One line per resolved spec is reported:
   `spec resolved by ownership: <id> (<n> paths)`. The changed paths
