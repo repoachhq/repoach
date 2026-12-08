@@ -145,6 +145,7 @@ FAKE_SHA = "0" * 40
 
 BASE_RESOLVERS = (
     "repoach.review.orchestrator.require_forge_pr_base",
+    "repoach.review.orchestrator.require_pr_base",
     "repoach.review.auto_merge.require_forge_pr_base",
     "repoach.review.coder_findings.require_forge_pr_base",
     "repoach.review.release_gate.require_merge_base",
