@@ -81,7 +81,11 @@ def _ipv6(n: int) -> str:
 
 
 def _ops_ratio(reader: Callable[[str], object], make: Callable[[int], str], n: int = 200) -> float:
-    """Character-operation growth ratio between inputs of size ``n`` and ``4n``."""
+    """Character-operation growth ratio between inputs of size ``n`` and ``4n``.
+
+    The size-``n`` run must count at least ``n`` operations, one per repeated unit of the input,
+    so a handful of instrumented reads cannot stand for a measurement of the reader.
+    """
     counts = []
     for size in (n, 4 * n):
         closure._url_userinfo_spans.cache_clear()
@@ -89,26 +93,27 @@ def _ops_ratio(reader: Callable[[str], object], make: Callable[[int], str], n: i
         sample = _CountedStr(make(size))
         reader(sample)
         counts.append(sample.ops)
-    assert counts[0] > 0
+    assert counts[0] >= n, (counts[0], n)
     return counts[1] / counts[0]
+
+
+def _judge(text: str) -> object:
+    return closure.judge(text, closure.Known(()))
 
 
 def test_the_readers_are_linear_in_the_text() -> None:
     """C15 (0.20, 0.35): host readers grow linearly from n to 4n; 5 000 URLs and a 1 MB diff judge correctly."""
     none = closure.Known(())
 
-    def judge(text: str) -> object:
-        return closure.judge(text, none)
-
     def public_urls(n: int) -> str:
         return " ".join(f"https://example.com/a{i}/b" for i in range(n))
 
     for label, reader, make in (
         ("hosts(urls)", closure.hosts, _urls),
-        ("judge(urls)", judge, _urls),
-        ("judge(public)", judge, public_urls),
+        ("judge(urls)", _judge, _urls),
+        ("judge(public)", _judge, public_urls),
         ("hosts(diff)", closure.hosts, _diff),
-        ("judge(diff)", judge, _diff),
+        ("judge(diff)", _judge, _diff),
         ("hosts(ipv4)", closure.hosts, _ipv4),
         ("pub(ipv6)", closure.public_addresses, _ipv6),
     ):
@@ -162,7 +167,11 @@ def test_the_readers_are_linear_in_the_text() -> None:
 def test_a_quadratic_prefix_copying_reader_fails_the_linearity_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C15 (0.35, AC10): a prefix-copying quadratic ``_led`` or ``_version_context`` exceeds the 4n bound."""
+    """C15 (0.35, AC10): a prefix-copying quadratic ``_led`` or ``_version_context`` exceeds the 4n bound.
+
+    The ``_led`` mutant is also measured through ``judge``, which proves that its measurement
+    sees the reads of the readers it calls.
+    """
     real_led, real_vc = closure._led, closure._version_context
 
     def quad_led(text: str, start: int) -> bool:
@@ -177,6 +186,7 @@ def test_a_quadratic_prefix_copying_reader_fails_the_linearity_bound(
         patch.setattr(closure, "_led", quad_led)
         assert _ops_ratio(closure.hosts, _urls) >= _LINEARITY_BOUND
         assert _ops_ratio(closure.public_addresses, _ipv6) >= _LINEARITY_BOUND
+        assert _ops_ratio(_judge, _urls) >= _LINEARITY_BOUND
     with monkeypatch.context() as patch:
         patch.setattr(closure, "_version_context", quad_vc)
         assert _ops_ratio(closure.hosts, _ipv4) >= _LINEARITY_BOUND
