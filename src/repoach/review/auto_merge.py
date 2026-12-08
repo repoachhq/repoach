@@ -593,6 +593,20 @@ def _unknown_facts() -> MergeFacts:
     )
 
 
+UNEVALUATED_OUTCOMES: frozenset[str] = frozenset(
+    {OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_STALE_HEAD, OUTCOME_SKIP_LEDGER_SKEW}
+)
+"""Gate outcomes :func:`evaluate_merge_gate` returns with :func:`_unknown_facts`.
+
+The facts of these outcomes were never read, so a reader prints them as
+unknown, not false (``safe_merge_verdict``,
+SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR). A new short-circuit that
+returns ``_unknown_facts()`` adds its outcome here. The CI outcomes
+(``SKIP_CI_RED`` and the like) are not in this set: they come from an
+evaluated gate whose facts are real.
+"""
+
+
 def _ls_remote_tip(forge: Forge, head_ref: str) -> tuple[str | None, str]:
     """Resolve the branch tip via ``git ls-remote origin refs/heads/<head_ref>``.
 
