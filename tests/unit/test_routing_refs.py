@@ -14,6 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from repoach.llm_proxy.api.model_router import ResolvedModel
+from repoach.llm_proxy.providers.catalog import PROVIDER_DESCRIPTORS
 from repoach.llm_proxy.routing.refs import ModelRef
 
 _CHAINS_ENV = Path(__file__).resolve().parents[2] / "chains.env"
@@ -89,3 +90,15 @@ def test_to_resolved_matches_resolved_model() -> None:
     )
     actual = ModelRef.parse(ref).to_resolved(name)
     assert actual == expected
+
+
+def test_chains_env_entries_resolve_to_registered_providers() -> None:
+    """Every entry of the three committed MODEL_* chains resolves against
+    PROVIDER_DESCRIPTORS (SP-CI-PROVIDER-KEYS-PROXY-ONLY AC6)."""
+    refs = _chain_refs()
+    assert refs, "expected at least one MODEL_* chain entry in chains.env"
+    for ref in refs:
+        parsed = ModelRef.parse(ref)
+        assert parsed.provider_id in PROVIDER_DESCRIPTORS, (
+            f"Provider {parsed.provider_id!r} from {ref!r} not in PROVIDER_DESCRIPTORS"
+        )

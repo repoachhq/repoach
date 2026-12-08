@@ -29,11 +29,19 @@
 # as KEY=VALUE lines on stdout, and exits 0, 1 (timeout or spawned proxy
 # dead) or 3 (foreign proxy).
 #
+# JOB_PROXY_PROVIDER_ENV (optional): path to a KEY=VALUE file holding the
+# provider API keys.  When set, ``start`` loads its entries into the spawned
+# proxy's environment ONLY, so those keys reach the proxy child and no
+# other process of the step.  The file is parsed line by line (never
+# sourced), so it is data, not code.  A malformed line aborts the spawn and
+# ``start`` fails.  When unset, the proxy inherits the caller's environment
+# unchanged.
+#
 # The script uses bash, coreutils, awk, curl and the Python standard
 # library only; it imports nothing from repoach.
 #
 # Tunables (env): JOB_PROXY_HOST (127.0.0.1), JOB_PROXY_DIR (logs),
-# JOB_PROXY_TIMEOUT_S (20), PYTHON (python).
+# JOB_PROXY_TIMEOUT_S (20), PYTHON (python), JOB_PROXY_PROVIDER_ENV (unset).
 set -euo pipefail
 
 host="${JOB_PROXY_HOST:-127.0.0.1}"
@@ -118,9 +126,39 @@ prove() {
     return 0
 }
 
+# Export each KEY=VALUE line of the file "$1" into the current shell, skipping
+# blank lines and comments. The file is parsed, never sourced. A file that
+# cannot be opened, or whose opened descriptor is not a regular file (swapped
+# after start checked it), exits the shell. A line without
+# "=" or whose KEY is not an identifier exits the shell: export would print the
+# whole line, value included, so the error names the line number only.
+load_provider_env() {
+    local line provider_line_number=0
+    exec 3< "$1" || exit 1
+    if [ ! -f /dev/fd/3 ]; then
+        err "provider env file is not a readable file: $1"
+        exit 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        provider_line_number=$((provider_line_number + 1))
+        case "$line" in ''|'#'*) continue ;; esac
+        if [[ "$line" != *=* || ! "${line%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            err "malformed provider env file: line ${provider_line_number} is not KEY=VALUE"
+            exit 1
+        fi
+        export "${line?}"
+    done <&3
+    exec 3<&-
+}
+
 start() {
     mkdir -p "$dir"
-    local port instance base_url pid rc message deadline rand
+    local port instance base_url pid rc message deadline rand provider_env proxy_module
+    provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
+    if [ -n "$provider_env" ] && { [ ! -f "$provider_env" ] || [ ! -r "$provider_env" ]; }; then
+        err "JOB_PROXY_PROVIDER_ENV is set but not a readable file: $provider_env"
+        return 1
+    fi
     port="$("$py" -c 'import socket, sys
 s = socket.socket()
 s.bind((sys.argv[1], 0))
@@ -129,10 +167,17 @@ s.close()' "$host")"
     rand="$("$py" -c 'import secrets; print(secrets.token_hex(8))')"
     instance="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}-$$-${rand}"
     base_url="http://${host}:${port}"
+    proxy_module="repoach.llm_proxy"
 
-    REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-        REPOACH_PROXY_INSTANCE="$instance" \
-        nohup "$py" -m repoach.llm_proxy > "$log" 2>&1 &
+    (
+        trap '' HUP
+        if [ -n "$provider_env" ]; then
+            load_provider_env "$provider_env"
+        fi
+        export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+            REPOACH_PROXY_INSTANCE="$instance"
+        exec "$py" -m "$proxy_module"
+    ) > "$log" 2>&1 &
     pid=$!
     echo "$pid" > "$pidfile"
 
