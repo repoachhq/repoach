@@ -103,6 +103,11 @@ schema = 1
 # optional producer_inputs (globs). For instance path "data/embeddings.json",
 # check ["scripts/build_embeddings.py", "--check"], sources ["docs/**"].
 # generated = []
+# Fix rounds a pull request gets: pushes a review then reviewed, counted from
+# the ledger whoever pushed. Once spent with blocking findings left, the
+# Coder pushes nothing more and the review escalates by name. An integer of
+# at least 1.
+# max_rounds = 4
 
 [gates]
 # Paths exempt from docstring rules. Default: the test roots

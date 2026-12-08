@@ -196,6 +196,7 @@ from .reviewer import (
     Tester,
     make_file_excerpts,
 )
+from .round_budget import DOSSIER_KIND, RoundBudget, read_round_budget, round_budget_dossier
 from .spec import SpecPlan, load_spec
 from .spec_gate import (
     RESOLUTION_DECLARED,
@@ -493,6 +494,9 @@ class TeamOutcome:
     from the ledger (SP-REVIEW-NITS-ONE-COMMENT): rendered on a dry run,
     posted or edited by a posting run, which then sets its URL or the
     forge's refusal; None when the ledger could not be read.
+    ``round_budget`` is the pull request's round budget at the head
+    (SP-REVIEW-ROUND-BUDGET D6), computed by every run, replay included;
+    None only when the run ended before it was read.
     """
 
     pr_number: int
@@ -543,6 +547,7 @@ class TeamOutcome:
     repost_lines: list[str] = field(default_factory=list)
     open_threads: OpenThreads = field(default_factory=lambda: OpenThreads(read=False))
     nit_digest: NitDigest | None = None
+    round_budget: RoundBudget | None = None
 
     def nits_json(self, *, with_body: bool) -> dict[str, object]:
         """Return the ``nits`` block the review JSON and the archive carry (SP-REVIEW-NITS-ONE-COMMENT D4).
@@ -1202,6 +1207,20 @@ class ReviewTeamOrchestrator:
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha or "")
+        team.round_budget = read_round_budget(
+            self._db_path,
+            pr_number,
+            head_sha=self._pinned_head or head_sha or "",
+            config_root=self._config_root,
+            blocking=bool(ledger_facts.open_blocking_ids),
+        )
+        if publish and team.round_budget.exhausted and team.round_budget.head_is_new:
+            self._escalate_round_budget(
+                team.round_budget,
+                pr_number=pr_number,
+                head_sha=self._pinned_head or head_sha or "",
+                open_blocking_ids=list(ledger_facts.open_blocking_ids),
+            )
 
         if not errored_roles and recorded is not None and self._pinned_head:
             self._store_completed_run(
@@ -1412,6 +1431,13 @@ class ReviewTeamOrchestrator:
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha)
+        team.round_budget = read_round_budget(
+            self._db_path,
+            pr_number,
+            head_sha=head_sha,
+            config_root=self._config_root,
+            blocking=bool(facts.open_blocking_ids),
+        )
         if self._post:
             self._publish_replayed(pr_number, team)
         self._refresh_open_threads(pr_number, team)
@@ -2592,37 +2618,62 @@ class ReviewTeamOrchestrator:
         newly = select_newly_escalated(eligible)
         if not newly:
             return
-
-        settings = get_settings()
-        routine_id = settings.claude_code_routine_id
-        token_secret = settings.claude_code_routine_token
-        if not routine_id or token_secret is None:
-            return
-        token = token_secret.get_secret_value()
-        if not token:
-            return
-
-        dossier = build_proposed_escalation_dossier(newly)
-        self._forge.barrier.refuse_if_closed("routine fire proposed_escalation")
-        result = fire_review_routine(
-            routine_id=routine_id,
-            token=token,
-            payload=dossier,
+        _fire_escalation_dossier(
+            lambda reason: self._forge.barrier.refuse_if_closed(reason),
+            pr_number,
+            build_proposed_escalation_dossier(newly),
+            kind="proposed_escalation",
+            n_findings=len(newly),
         )
-        if result.ok:
-            _log.info(
-                "review_team.proposed_escalation_fired",
-                pr_number=pr_number,
-                routine_id=routine_id,
-                n_findings=len(newly),
+
+    def _escalate_round_budget(
+        self,
+        budget: RoundBudget,
+        *,
+        pr_number: int,
+        head_sha: str,
+        open_blocking_ids: list[int],
+    ) -> None:
+        """Fire the ``round_budget_exhausted`` dossier (SP-REVIEW-ROUND-BUDGET D5).
+
+        Called by :meth:`review_pr` only when posting, at a head no
+        completed run was stored at, with the budget exhausted. The
+        warning line is logged whether or not the routine is configured;
+        a fire failure is logged and never fails the review.
+
+        Args:
+            budget: The exhausted budget.
+            pr_number: The pull request.
+            head_sha: The head whose review found it exhausted.
+            open_blocking_ids: The findings still blocking at that head.
+        """
+        _log.warning(
+            "review_team.round_budget_exhausted",
+            pr_number=pr_number,
+            head_sha=head_sha[:12],
+            rounds_used=budget.rounds_used,
+            max_rounds=budget.max_rounds,
+            n_blocking=len(open_blocking_ids),
+        )
+        try:
+            _fire_escalation_dossier(
+                lambda reason: self._forge.barrier.refuse_if_closed(reason),
+                pr_number,
+                round_budget_dossier(
+                    budget,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    open_blocking_ids=open_blocking_ids,
+                ),
+                kind=DOSSIER_KIND,
+                n_findings=len(open_blocking_ids),
             )
-        else:
+        except Exception as exc:
             _log.warning(
-                "review_team.proposed_escalation_fire_failed",
+                "review_team.round_budget_escalation_failed",
                 pr_number=pr_number,
-                routine_id=routine_id,
-                status_code=result.status_code,
-                error=(result.error or "")[:200],
+                exc=type(exc).__name__,
+                message=str(exc)[:200],
             )
 
     def _fire_routine(self, team: TeamOutcome) -> None:
@@ -2832,6 +2883,11 @@ class ReviewTeamOrchestrator:
             generated_lines=team.generated_lines,
             owner_lines=team.owner_settlement_lines,
             thread_lines=team.thread_lines,
+            round_budget_lines=(
+                team.round_budget.lines()
+                if team.round_budget is not None and team.round_budget.exhausted
+                else None
+            ),
         )
 
 
@@ -2917,6 +2973,60 @@ def _optional_str(value: object) -> str | None:
     return None if value is None else str(value)
 
 
+def _fire_escalation_dossier(
+    refuse_if_closed: Callable[[str], None],
+    pr_number: int,
+    dossier: dict[str, object],
+    *,
+    kind: str,
+    n_findings: int,
+) -> None:
+    """Fire one escalation dossier through the settings-guarded routine seam.
+
+    Absent routine secrets mean a silent no-op, never an error, and the
+    barrier is not consulted; with them, ``refuse_if_closed`` (the
+    forge's write barrier) refuses the fire on a dry run.
+
+    Args:
+        refuse_if_closed: The forge barrier's refusal check, called with
+            the write's name before the routine fires.
+        pr_number: The pull request the dossier is about.
+        dossier: The JSON-serialisable payload; its ``kind`` names it.
+        kind: The dossier kind, used in the log event names.
+        n_findings: How many findings the dossier names, for the log.
+    """
+    settings = get_settings()
+    routine_id = settings.claude_code_routine_id
+    token_secret = settings.claude_code_routine_token
+    if not routine_id or token_secret is None:
+        return
+    token = token_secret.get_secret_value()
+    if not token:
+        return
+
+    refuse_if_closed(f"routine fire {kind}")
+    result = fire_review_routine(
+        routine_id=routine_id,
+        token=token,
+        payload=dossier,
+    )
+    if result.ok:
+        _log.info(
+            f"review_team.{kind}_fired",
+            pr_number=pr_number,
+            routine_id=routine_id,
+            n_findings=n_findings,
+        )
+    else:
+        _log.warning(
+            f"review_team.{kind}_fire_failed",
+            pr_number=pr_number,
+            routine_id=routine_id,
+            status_code=result.status_code,
+            error=(result.error or "")[:200],
+        )
+
+
 def team_outcome_to_dict(team: TeamOutcome) -> dict:
     """Serialise a TeamOutcome to a JSON-friendly dict (idempotent shape).
 
@@ -2936,6 +3046,7 @@ def team_outcome_to_dict(team: TeamOutcome) -> dict:
         "reverify_reasons": list(team.reverify_reasons),
         "findings_recorded": dict(team.findings_recorded),
         "cached": team.cached,
+        "round_budget": team.round_budget.as_json() if team.round_budget is not None else None,
         "findings": [entry.as_json() for entry in team.findings],
         "verdict_basis": list(team.verdict_basis),
         "owner_resolved": list(team.owner_resolved),

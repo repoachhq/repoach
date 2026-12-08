@@ -662,14 +662,26 @@ class GeneratedSection(_Section):
         return value
 
 
+DEFAULT_MAX_ROUNDS = 4
+"""Fix rounds a pull request gets when ``[review].max_rounds`` is not set (SP-REVIEW-ROUND-BUDGET)."""
+
+
 class ReviewSection(_Section):
-    """``[review]``: the bot identity, the spec resolution order, the generated artefacts."""
+    """``[review]``: the bot identity, the spec resolution order, the generated artefacts, the round budget.
+
+    ``max_rounds`` is how many fix rounds (pushes a review then reviewed)
+    a pull request gets before the Coder stops pushing and the review
+    escalates (SP-REVIEW-ROUND-BUDGET D2): a strict integer of at least
+    1, so ``0``, a negative number, a boolean, a float or a string is
+    refused when the file is parsed.
+    """
 
     bot_username: str = ""
     spec_sources: list[SpecSource] = Field(default_factory=lambda: list(DEFAULT_SPEC_SOURCES))
     generated: Annotated[list[GeneratedSection], Field(max_length=GENERATED_ENTRIES_MAX)] = Field(
         default_factory=list
     )
+    max_rounds: StrictInt = Field(default=DEFAULT_MAX_ROUNDS, ge=1)
 
 
 class GatesSection(_Section):

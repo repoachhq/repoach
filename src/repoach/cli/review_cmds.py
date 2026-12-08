@@ -516,6 +516,7 @@ def review_pr(
         "reverify_reasons": team.reverify_reasons,
         "findings_recorded": team.findings_recorded,
         "cached": team.cached,
+        "round_budget": team.round_budget.as_json() if team.round_budget is not None else None,
         "reviews": [
             {
                 "role": o.role.value,
@@ -560,6 +561,8 @@ def review_pr(
         typer.echo(line, err=True)
     if team.reverify_line:
         typer.echo(team.reverify_line, err=True)
+    for line in team.round_budget.lines() if team.round_budget is not None else []:
+        typer.echo(line, err=True)
     for line in team.generated_lines:
         typer.echo(line, err=True)
     for line in team.owner_lines:
@@ -788,7 +791,11 @@ def review_fix(
         (``stuck.MAX_CODER_ROUNDS`` rounds) or a no-progress stall was
         hit; the surviving open blocking findings were driven to
         ``stuck``, a routine dossier was fired, and no fix was attempted.
-        The push/CI loop stops here for human intervention.
+        The push/CI loop stops here for human intervention. Also when the
+        pull request's round budget is spent (SP-REVIEW-ROUND-BUDGET:
+        ``[review].max_rounds`` fix rounds reviewed, or an unreadable
+        count): ``round_budget_exhausted`` is true, nothing is pushed and
+        no finding changes state.
       * ``2`` — ``--spec`` names no spec document, or the forge is unusable.
       * ``10`` — the base branch does not resolve, or has no merge base
         with the head; nothing was recorded or fixed, and stdout carries
@@ -825,6 +832,7 @@ def review_fix(
                 "still_open": fr.still_open,
                 "placeholder_rejected": fr.placeholder_rejected,
                 "stuck": fr.stuck,
+                "round_budget_exhausted": fr.round_budget_exhausted,
                 "no_op_reason": fr.no_op_reason,
             },
             indent=2,
@@ -835,7 +843,7 @@ def review_fix(
         raise typer.Exit(code=5)
     if fr.placeholder_rejected:
         raise typer.Exit(code=9)
-    if fr.stuck:
+    if fr.stuck or fr.round_budget_exhausted:
         raise typer.Exit(code=3)
     if not fr.pushed:
         raise typer.Exit(code=4)

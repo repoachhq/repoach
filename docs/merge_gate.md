@@ -125,6 +125,44 @@ SP-REVIEW-SETTLED-STAYS-SETTLED, which delivers it.
   gate counts every unresolved thread whatever its severity, so it is
   answered and resolved like any other (`/resolve <reason>` included).
 
+## A pull request has a round budget
+
+SP-REVIEW-ROUND-BUDGET. A fix round is a push that a review then
+reviewed, whoever pushed it (the Coder, a person, another agent) and
+whatever finding it answered. The count comes from the ledger, never
+from memory: the distinct heads of the pull request's completed review
+runs (`pr_review_runs`), plus the head under review, minus the opening
+review. A forced re-review or a replay at the same head adds no round;
+an errored run adds none. GitHub and GitLab count the same way.
+
+- `[review].max_rounds` in `repoach.toml` sets the budget: an integer of
+  at least 1, default 4 (the opening review plus four fix rounds). `0`,
+  a negative number, a boolean, a float or a string is refused when the
+  file is parsed, naming `review.max_rounds`.
+- Every `review pr` prints `round budget: <used> of <max> fix rounds
+  used ([review].max_rounds)` on stderr and carries a `round_budget`
+  object (`max_rounds`, `rounds_used`, `reviewed_heads`, `spent`,
+  `exhausted`, `error`) in its JSON and in the archive comment's JSON.
+- The budget is exhausted when the rounds used reach `max_rounds` and
+  the review still leaves blocking findings. The review then prints
+  `round budget exhausted: <used> of <max> fix rounds used
+  ([review].max_rounds = <max>); the Coder will not push again; a human
+  decides the next step`, adds a `## Round budget` section to the archive
+  comment and, when posting, fires one `round_budget_exhausted` dossier
+  through the escalation routine (the same seam as the proposed-finding
+  escalation; nothing fires without the routine settings). A replay
+  never fires; a later push that is still blocking fires again.
+- `review fix` reads the same count before it plans a fix. Once the
+  budget is spent it plans and pushes nothing, changes no finding's
+  state, prints `round_budget_exhausted: true` with the sentence above as
+  `no_op_reason`, and exits 3. An unreadable count (`round budget:
+  unknown (<reason>)`) is treated as spent: the Coder never takes an
+  unknown count for a free round.
+- The review keeps running on every push: the budget stops the Coder,
+  not the review, and does not change the merge gate. The Coder's own
+  cap (`MAX_CODER_ROUNDS`, its pushes only) still applies; the first to
+  fire stops it.
+
 ## What starts a review and what re-arms a merge
 
 SP-REVIEW-SURVIVES-TRANSPORT-FAILURES. `auto-review.yml` reviews:
