@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-ROUND-BUDGET
 title: A pull request gets a bounded number of fix rounds, counted from the ledger, and the review escalates when they run out
-version: 0.2
+version: 0.3
 status: approved
 author: agent
 created: 2026-12-08
@@ -11,11 +11,13 @@ owns:
   code: [src/repoach/review/round_budget.py]
   resources: []
 
-depends_on: [SP-FINDINGS-INIT-RACE, SP-UNIVERSAL-PROJECT-CONFIG]
+depends_on: [SP-FINDINGS-INIT-RACE, SP-UNIVERSAL-PROJECT-CONFIG, SP-UNIVERSAL-FORGE, SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ]
 provides_to: []
 
 constraints:
   default_max_rounds: 4
+  max_rounds_ceiling: 100
+  archive_heads_max: 101
 ---
 
 # A pull request gets a bounded number of fix rounds
@@ -56,7 +58,11 @@ Measured on `develop` `48c262d`.
 | # | Fact | Where |
 |---|---|---|
 | F1 | Every completed `review pr` run at a pinned head stores one `pr_review_runs` row (`pr_number`, `head_sha`, `completed_at`, `final_verdict`); an errored run stores none; a forced re-review at the same head stores another row at that head | `src/repoach/review/findings.py:306-316`, `:564-583`; `src/repoach/review/orchestrator.py:1206-1209` |
-| F2 | The production review path always pins the head (`run_review` resolves it and passes `head_sha=sha`); the config is read from the trusted checkout (`config_root=checkout`) | `orchestrator.py:3300`, `:3307-3315` |
+| F2 | The production review path always pins the head (`run_review` resolves it and passes `head_sha=sha`). **0.3 correction:** `config_root=checkout` is `Path.cwd()`, and in CI the review job runs from the pull request's head checkout (`cd pr_head`), as does the re-review of `auto_fix`: the checkout is the PR's, not a trusted one | `orchestrator.py:3406`, `:3424` (at `2eb496a`); `.github/workflows/auto-review.yml:627-634` |
+| F9 (0.3) | Every `auto-review.yml` job writes its ledger under `${{ runner.temp }}` and the ledger artifact lives one workflow run; no job restores an earlier run's ledger (SP-CI-LEDGER-PERSISTS is not implemented). A CI review therefore starts from an empty `pr_review_runs` | `.github/workflows/auto-review.yml:615`, `:667-673`, `:855-860`, `:1240`, `:1315` |
+| F10 (0.3) | The bot's sticky archive comment (`ARCHIVE_MARKER`) survives every run on both forges; `find_marked_comment` returns the oldest one whose author the forge trusts for that marker (the bot only: `MARKER_TRUST_ROLES` admits the merge identity for `MERGE_ATTEMPTS_MARKER` alone); its JSON fence carries the `round_budget` object, `reviewed_heads` included, and `archive_json` escapes every backtick so no text closes the fence | `src/repoach/forge/protocol.py:47`, `:61-63`, `:885`; `src/repoach/forge/github.py:1680`; `src/repoach/forge/gitlab.py:963`; `src/repoach/review/report.py:223-244` |
+| F11 (0.3) | The Coder resolves the PR's base and discards it (`require_forge_pr_base(repo, base, "HEAD", forge=forge)`); the review resolves `base_tip`; `generated_git.blob_at(root, ref, path)` reads a file at a revision, `parse_project_config(text, path)` validates it | `src/repoach/review/coder_findings.py:525`; `orchestrator.py:857-860`; `src/repoach/review/generated_git.py:22-36`; `src/repoach/project/config.py:1031` |
+| F12 (0.3) | `publish` is false whenever a role errored, so an errored run never fired; but the dossier fired before `_store_completed_run`, which is skipped when the ledger write returned nothing and swallows its own failure: a run whose row was not stored fired, and the next run at the same head fired again | `orchestrator.py:1008`, `:1217-1228`, `:1295-1333` (at `2eb496a`) |
 | F3 | A run at a head that already has a completed run replays it and returns before any reviewer, refuter or escalation runs | `orchestrator.py:757-759`, `:1316` |
 | F4 | The review's escalation seam: `_fire_proposed_escalation_dossier` fires a dossier through `fire_review_routine`, guarded by the routine settings (absent → no-op) and the forge barrier; called only when `publish` is true | `orchestrator.py:1135-1146`, `:2566-2626` |
 | F5 | The Coder already has a cap, narrower than a round budget: `MAX_CODER_ROUNDS = 3` counts only the Coder's own pushes (`pr_coder_rounds`), never a push by a person or another agent; at the cap it drives open blocking findings to `stuck` and fires its own dossier; `review fix` exits 3 | `src/repoach/review/stuck.py:48-51`, `:183-218`; `src/repoach/review/coder_findings.py:542-568`, `:739-744`; `src/repoach/cli/review_cmds.py:787-791`, `:838-839` |
@@ -72,16 +78,42 @@ Measured on `develop` `48c262d`.
   distinct reviewed heads are the `head_sha` values of the pull
   request's `pr_review_runs` rows (F1), plus the head under review when
   the run is fresh. The first reviewed head is the opening review, not a
-  fix round. Rationale: the rows survive restarts and travel with the
-  ledger (SP-CI-LEDGER-PERSISTS), hold no forge vocabulary (GitHub and
-  GitLab write the same row), and count every push whoever wrote it, so
-  the budget spans every thread family and every author. A forced
-  re-review or a replay at the same head adds no round; an errored run
-  adds none (it stores no row).
-- D2 (`[review].max_rounds`): an integer ≥ 1, default 4; a boolean, 0, a
-  negative number or a non-integer is refused when `repoach.toml` is
-  parsed, naming the key (`ConfigError`). With 4, a pull request gets its
-  opening review plus four fix rounds; the fifth reviewed head is the last.
+  fix round. Rationale: the rows survive restarts, hold no forge
+  vocabulary (GitHub and GitLab write the same row), and count every push
+  whoever wrote it, so the budget spans every thread family and every
+  author. A forced re-review or a replay at the same head adds no round;
+  a run whose row is not stored (an errored run, a failed ledger write)
+  adds none and does not count its head.
+- D1b (0.3, the durable source): the ledger alone is not durable in CI
+  (F9). The distinct reviewed heads are the **union** of the ledger's
+  heads and the `round_budget.reviewed_heads` of the bot's archive
+  comment (F10), read through `find_marked_comment` and kept only when
+  `forge.is_trusted_author(comment)` holds (the configured bot identity;
+  any other author is ignored: forgery guard). Every ```` ```json ````
+  fence of that comment is read and their heads united, and a value that
+  is not a hexadecimal SHA (7 to 64 characters) is dropped: text quoted
+  into the comment can only add heads, which spends the budget sooner,
+  never refunds it. Every run, fresh or replayed, writes the union back
+  through the archive JSON, so the count survives across CI runs on both
+  forges with no new store. The list is bounded: the most recent
+  `ARCHIVE_HEADS_MAX = 101` heads are kept (D2 caps `max_rounds` at 100,
+  so a truncated list still counts at least `max_rounds`: once spent,
+  always spent). A forge failure reading the archive makes the count
+  unknown (D7), and that run does not rewrite the archive, so a read
+  failure never erases the history.
+- D2 (`[review].max_rounds`): an integer from 1 to 100
+  (`MAX_ROUNDS_CEILING`, 0.3), default 4; a boolean, 0, a negative
+  number, a number above 100 or a non-integer is refused when
+  `repoach.toml` is parsed, naming the key (`ConfigError`). With 4, a
+  pull request gets its opening review plus four fix rounds; the fifth
+  reviewed head is the last.
+- D2b (0.3, where the value is read): `max_rounds` is read from
+  `repoach.toml` at the pull request's **base** (the resolved base tip:
+  `blob_at(root, base_tip, "repoach.toml")` then `parse_project_config`),
+  for the review and the Coder alike, never from the PR's checkout (F2):
+  a pull request cannot raise its own budget. No base known, no file at
+  the base, or a file that does not parse → `DEFAULT_MAX_ROUNDS` (4),
+  logged with the reason; never the PR's value.
 - D3 (exhausted): the budget is exhausted when `rounds_used ≥
   max_rounds` **and** the review at the head leaves open blocking
   findings (`ledger_facts.open_blocking_ids` non-empty). A head that the
@@ -102,6 +134,13 @@ Measured on `develop` `48c262d`.
   fires; each later fresh head that is still blocking fires again, since
   it is a push made after the budget ran out. The Coder fires nothing
   for the budget: the review that preceded it already did.
+  0.3 (once per head, F12): the dossier fires only **after** the run's
+  row was stored and the archive was published, so the two durable keys
+  of "this head was reviewed" (the ledger row, the archive's
+  `reviewed_heads`) exist before the fire; a run whose row was not stored
+  fires nothing and does not count its head, so its retry is the one
+  that fires. Residual: a crash between the store and the fire loses that
+  dossier (at most once, never twice).
 - D6 (operator-visible): every review run, fresh or replayed, computes
   the budget and carries it in `TeamOutcome.round_budget`: the
   `round_budget` object in the `review pr` JSON and in the archive JSON,
@@ -111,10 +150,18 @@ Measured on `develop` `48c262d`.
   <max>); the Coder will not push again; a human decides the next step`
   on stderr and in a `## Round budget` section of the archive comment.
   The wording names the setting and no workflow, agent, channel or model.
-- D7 (failure): a ledger read failure while counting is logged with the
-  exception and the run reports `round budget: unknown (<reason>)`; the
-  Coder then refuses to push (an unknown count is not a free round, no
-  silent fallback) and the review fires no dossier.
+- D7 (failure): a ledger or archive read failure while counting is
+  logged with the exception and the run reports `round budget: unknown
+  (<reason>)`; the Coder then refuses to push (an unknown count is not a
+  free round, no silent fallback) and the review fires no dossier. 0.3:
+  the configuration is no longer a failure source (D2b: the base's value
+  or the default), so `max_rounds` is always known.
+- D8 (0.3, interplay with `MAX_CODER_ROUNDS`): with the defaults the
+  Coder's own cap (3 of its own pushes, F5) fires before a budget of 4 on
+  a pull request only the Coder pushes to; the budget is what stops a
+  pull request where people or other agents push too, and a project that
+  sets `max_rounds` below 3 makes it fire first. Folding the two is a
+  follow-up (below), not this slice.
 
 ## Goals
 
@@ -138,10 +185,15 @@ Measured on `develop` `48c262d`.
 
 ## Assumptions
 
-- A1: the ledger a run reads is the one earlier runs of the same pull
-  request wrote (the per-user database locally, the cached ledger in CI,
-  SP-CI-LEDGER-PERSISTS). A job that starts from an empty ledger counts
-  zero rounds and stops nothing: the budget is as durable as the ledger.
+- A1 (0.2, **retracted in 0.3**): "the ledger a run reads is the one
+  earlier runs of the same pull request wrote (the cached ledger in CI,
+  SP-CI-LEDGER-PERSISTS)". False: that spec is not implemented and every
+  CI job starts from an empty ledger (F9), so the budget never passed 1
+  in CI. Replaced by D1b: the archive comment is the durable source, the
+  ledger adds what it holds.
+- A2 (0.3): the archive comment is written by the bot identity the forge
+  is configured with; a project whose `bot_username` is empty trusts no
+  archive (fail-closed, F10) and counts from the ledger alone.
 
 ## Interface
 
@@ -168,10 +220,32 @@ Measured on `develop` `48c262d`.
   blocking) -> RoundBudget` — reads `[review].max_rounds` from
   `config_root` and the heads from the ledger; never raises (D7: a
   configuration or ledger failure is an unknown budget).
+  **Superseded in 0.3** by the signature below.
 - `round_budget_dossier(budget, *, pr_number, head_sha,
   open_blocking_ids) -> dict[str, object]`.
 
-`[review].max_rounds: int = 4` in `ReviewSection`.
+0.3 changes to `src/repoach/review/round_budget.py`:
+
+- `RoundBudget.max_rounds: int` (always known, D2b);
+  `RoundBudget.archive_read: bool` (False when the archive could not be
+  read: the caller then does not rewrite it, D1b). `reviewed_heads` holds
+  at most `ARCHIVE_HEADS_MAX` heads, the most recent; `rounds_used` is
+  counted before the cut.
+- `ARCHIVE_HEADS_MAX: int = 101`.
+- `heads_in_archive(body: str) -> list[str]` — pure: the SHAs of every
+  JSON fence's `round_budget.reviewed_heads`, in order, each once.
+- `archive_heads(forge, pr_number) -> list[str]` — the heads of the
+  archive comment when `forge.is_trusted_author` holds, `[]` when there
+  is none or another author wrote it; raises `ForgeError` when the
+  comment cannot be read.
+- `read_max_rounds(root: Path, base: str | None) -> int` — D2b; never
+  raises.
+- `read_round_budget(db_path, pr_number, *, head_sha, forge, root, base,
+  blocking) -> RoundBudget` — `max_rounds` from `read_max_rounds(root,
+  base)`, heads from the archive ∪ the ledger; never raises.
+
+`[review].max_rounds: int = 4` (1 to `MAX_ROUNDS_CEILING = 100`, 0.3) in
+`ReviewSection`.
 `CoderFindingsResult.round_budget_exhausted: bool`.
 `TeamOutcome.round_budget: RoundBudget | None`.
 `render_ledger_report(..., round_budget_lines: list[str] | None = None)`.
@@ -192,8 +266,19 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - `max_rounds = 1` → the opening review plus one fix round.
 - the PR approves at a head past the budget → not exhausted, no dossier.
 
+- (0.3) a CI job with an empty ledger and an archive naming N heads →
+  counts the N heads (plus the head under review).
+- (0.3) an archive-marked comment authored by anyone but the bot →
+  ignored.
+- (0.3) the PR's checkout sets `max_rounds = 99`, the base sets 2 → 2.
+- (0.3) a run whose row was not stored → no dossier, head not counted;
+  the next run at that head fires once.
+- (0.3) a dry run (no `publish`) → nothing fires.
+
 ### Failure scenarios
-- ledger unreadable → D7.
+- ledger or archive unreadable → D7; an unread archive is not rewritten.
+- base unresolvable, no `repoach.toml` at the base, or a base file that
+  does not parse → `max_rounds` = 4, logged (D2b).
 - routine settings absent → the dossier is a logged no-op, as F4.
 
 ## Architecture Impact
@@ -207,6 +292,12 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - The orchestrator, the Coder, the report and the project config call
   `round_budget.py`; those files belong to older specs and gain one call
   site each. No table, no cycle.
+- Adds dependency (0.3): SP-REVIEW-ROUND-BUDGET -> SP-UNIVERSAL-FORGE
+  (`round_budget.py` reads the archive comment through the forge protocol
+  and `ARCHIVE_MARKER`).
+- Adds dependency (0.3): SP-REVIEW-ROUND-BUDGET ->
+  SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ (`round_budget.py` reads the
+  base's `repoach.toml` through `generated_git.blob_at`).
 
 ## Acceptance Criteria
 
@@ -216,6 +307,9 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - [ ] AC4 (D4, D7): `pytest -q tests/unit/test_review_round_budget.py -k "coder_refuses_when_spent or coder_refuses_when_unknown or cli_exits_3_on_spent_budget"` → green; the fake Coder records no call.
 - [ ] AC5: `pytest -q tests/unit/test_project_config.py -k TestTemplate` → green with the new key; `docs/merge_gate.md` has a `## A pull request has a round budget` section.
 - [ ] AC6: `repoach arch check --base origin/develop` → `edge-honesty: ok`; SP-REVIEW-CONVERGES 0.10 replaces NG3 and amends F6.
+- [ ] AC7 (0.3, D1b): `pytest -q tests/unit/test_review_round_budget.py -k "archive_heads_count_with_an_empty_ledger or archive_by_another_author_is_ignored or archive_heads_are_bounded or unread_archive_is_not_rewritten"` → green.
+- [ ] AC8 (0.3, D2, D2b): `pytest -q tests/unit/test_review_round_budget.py -k "max_rounds_is_read_at_the_base or base_without_config_is_the_default or coder_reads_max_rounds_at_the_base or max_rounds_refuses"` → green; `101` is refused naming `max_rounds`.
+- [ ] AC9 (0.3, D5): `pytest -q tests/unit/test_review_round_budget.py -k "unstored_run_fires_nothing or new_blocking_head_fires_again or dry_run_fires_nothing"` → green.
 
 ## Open Questions
 
@@ -223,3 +317,14 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
   (F5) should later be folded into `[review].max_rounds` (recommendation:
   yes, in its own spec, since SP-CI-RED-IS-EVIDENCE AC11 and
   SP-THREAD-REPLY-AGENT pin it at 3 today).
+
+## Follow-ups (0.3)
+
+- FU1: `[review].spec_sources` and `[gates]` are read from the PR's
+  checkout in CI too (F2), so a pull request can change how its own spec
+  is resolved and which gates run on it. Same defect as D2b, out of this
+  slice: an issue reads them at the base the same way.
+- FU2: fold `MAX_CODER_ROUNDS` into `[review].max_rounds` (D8), its own
+  spec.
+- FU3: SP-CI-LEDGER-PERSISTS stays unimplemented; D1b no longer depends
+  on it, but every other ledger-backed fact in CI still does.
