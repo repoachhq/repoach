@@ -41,6 +41,9 @@ from tests.unit.test_budget_gate_dispatch import CountingProvider, FakeRegistry
 from tests.unit.test_review_team import _StubGitHubForge
 from tests.unit.test_universal_install import _repo
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 APPROVE = json.dumps({"verdict": "APPROVE", "summary": "looks right", "comments": []})
 SINCE = date(2026, 11, 15)
 FALLBACK_LINE = re.compile(

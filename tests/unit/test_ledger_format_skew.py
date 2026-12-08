@@ -66,6 +66,9 @@ from tests.merge_wait_fakes import (
 from tests.unit.test_review_team import _StubGitHubForge
 from tests.unit.test_review_transport_error_verdict import _install_unreachable_reviewers
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FORMATS = REPO_ROOT / "tests" / "fixtures" / "ledger_format"
 SKEWED_SQL = REPO_ROOT / "tests" / "fixtures" / "ledger_skew" / "format_2_with_later_severity.sql"
