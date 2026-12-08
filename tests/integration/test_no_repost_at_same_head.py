@@ -49,8 +49,9 @@ class GitHub(Forge):
     root ids resolved to who resolved them. Only ``MAINTAINER`` holds the
     ``maintain`` role; the permission of ``UNREADABLE`` cannot be read.
     As on GitHub (measured on PR #408, 2026-12-08), ``GET
-    pulls/<N>/reviews/<id>/comments`` answers ``line: null``; only
-    ``GET pulls/<N>/comments`` carries the line.
+    pulls/<N>/reviews/<id>/comments`` omits the ``line`` and
+    ``original_line`` keys; only ``GET pulls/<N>/comments`` carries the
+    line.
     """
 
     def __init__(self, repo: Repo, head: str) -> None:
@@ -118,7 +119,7 @@ class GitHub(Forge):
         if "/reviews/" in endpoint and endpoint.endswith("/comments"):
             review_id = int(endpoint.split("/")[-2])
             listed = [
-                {**c, "line": None, "original_line": None}
+                {key: value for key, value in c.items() if key not in {"line", "original_line"}}
                 for c in self.inline
                 if c.get("pull_request_review_id") == review_id
             ]

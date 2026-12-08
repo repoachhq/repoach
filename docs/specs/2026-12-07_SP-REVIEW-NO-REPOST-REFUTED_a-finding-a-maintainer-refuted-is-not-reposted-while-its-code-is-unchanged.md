@@ -57,7 +57,7 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
 | F6 | A digest row (`provenance = digest`) opens no thread: `FindingPost.is_root` is false for it | `src/repoach/review/finding_posts.py:134-148` |
 | F7 | `forge.Comment` carries no commit sha, so the forge's own comments cannot say at which head a thread was opened; the ledger can (F3) | `src/repoach/forge/protocol.py:512-539` |
 | F8 | `detect_closed_threads` counts a resolved thread only when its resolver is the bot or a maintainer (`_resolver_counts`); a resolution by anyone else is reported and not recorded, and an unreadable permission records nothing | `src/repoach/review/finding_post_threads.py:262-342` (at `3d68e04`) |
-| F9 (0.6) | F3 does not hold on GitHub for a batched review. `GitHubForge.post_review` read the created comments from `GET pulls/<N>/reviews/<id>/comments`, which answers `line: null` (measured 2026-12-08 on PR #408, review `6229854271`, comment `4832228022`: `position` 130, `line` and `original_line` null); `pair_posted` matches on path and line, so it paired nothing and `record_posted_comments` wrote no row. In the local ledger, every `provenance = posted` row (14, PRs #286-#331) has `review_id` null (the per-comment path); PR #408's findings 309, 311 and 312 have no row, and the merge gate's replays at `d5cb918` posted the same three threads four times (21:22Z, 21:38Z, 22:09Z, 22:13Z) with `"finding_posts": 0` | `src/repoach/forge/github.py:1060-1094`, `:1615` (at `f95b626`); `src/repoach/review/finding_post_record.py:96-104` |
+| F9 (0.6) | F3 does not hold on GitHub for a batched review. `GitHubForge.post_review` read the created comments from `GET pulls/<N>/reviews/<id>/comments`, which omits the `line` key (measured 2026-12-08 on PR #408, review `6229854271`, comment `4832228022`: `position` 130, no `line` nor `original_line` key); `pair_posted` matches on path and line, so it paired nothing and `record_posted_comments` wrote no row. In the local ledger, every `provenance = posted` row (14, PRs #286-#331) has `review_id` null (the per-comment path); PR #408's findings 309, 311 and 312 have no row, and the merge gate's replays at `d5cb918` posted the same three threads four times (21:22Z, 21:38Z, 22:09Z, 22:13Z) with `"finding_posts": 0` | `src/repoach/forge/github.py:1060-1094`, `:1615` (at `f95b626`); `src/repoach/review/finding_post_record.py:96-104` |
 
 ## Decisions (0.3, 2026-12-07)
 
@@ -110,7 +110,7 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   carries `line`, so `pair_posted` pairs each with its draft and
   `record_posted_comments` writes its row (F9). A fresh run and a
   replay post through the same `_publish_all`, so both record alike.
-  The test forge plays GitHub's `line: null` on the per-review listing,
+  The test forge omits `line` on the per-review listing, as GitHub does,
   so a fake can no longer hide F9.
 
 ## Goals
@@ -324,7 +324,7 @@ flowchart TD
   (`finding_posts == 1`, the row names its comment and `H`); a
   maintainer resolves it; a second replay at `H` posts nothing
   (`finding_posts == 0`, `repost_skipped` names the thread, unresolved
-  0). The test forge answers `line: null` on the per-review listing, as
+  0). The test forge omits `line` on the per-review listing, as
   GitHub does; AC1-AC3 and AC6-AC11 run on the same forge —
   `pytest -q tests/integration/test_no_repost_at_same_head.py::test_a_replay_that_posted_the_threads_records_them_and_the_next_replay_posts_nothing`.
 - [x] AC13 (D8): `GitHubForge.post_review` returns the created comments

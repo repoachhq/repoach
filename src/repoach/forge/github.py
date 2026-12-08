@@ -1062,8 +1062,8 @@ class GitHubForge:
 
         Reads ``GET /repos/.../pulls/{pr}/comments`` (paged) and keeps the
         entries whose ``pull_request_review_id`` is ``review_id``.
-        ``GET .../reviews/{review_id}/comments`` is not used: it answers
-        ``line: null`` (measured on PR #408, 2026-12-08), so no created
+        ``GET .../reviews/{review_id}/comments`` is not used: it omits
+        the ``line`` key (measured on PR #408, 2026-12-08), so no created
         comment could be paired with its draft and no ``finding_posts``
         row was written for a batched review (SP-REVIEW-NO-REPOST-REFUTED
         0.6 D8).
