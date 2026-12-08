@@ -26,7 +26,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from ..core.logging import get_logger, route_default_logs_to_stderr
-from .auto_merge import OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_LEDGER_SKEW, OUTCOME_SKIP_STALE_HEAD
+from .auto_merge import OUTCOME_ALREADY_MERGED, UNEVALUATED_OUTCOMES
 
 _log = get_logger(__name__)
 
@@ -38,15 +38,6 @@ GATE_REFUSED_RC = 5
 
 UNKNOWN = "unknown"
 """What a fact the gate did not read is printed as."""
-
-UNEVALUATED_OUTCOMES: frozenset[str] = frozenset(
-    {OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_STALE_HEAD, OUTCOME_SKIP_LEDGER_SKEW}
-)
-"""Gate outcomes that return before any fact is read (``_unknown_facts``).
-
-The CI outcomes (``SKIP_CI_RED`` and the like) are not in this set: they
-come from an evaluated gate whose facts are real.
-"""
 
 _FACT_KNOWN_FLAGS: dict[str, str] = {
     "spec_covered": "spec_coverage_known",

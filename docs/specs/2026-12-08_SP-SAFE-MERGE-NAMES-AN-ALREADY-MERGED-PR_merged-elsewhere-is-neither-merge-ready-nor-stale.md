@@ -1,7 +1,7 @@
 ---
 id: SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR
 title: safe_merge tells a PR merged by someone else from a merge-ready PR and from a stale head
-version: 0.2
+version: 0.3
 status: approved
 author: agent
 created: 2026-12-08
@@ -11,7 +11,7 @@ owns:
   code: [src/repoach/review/safe_merge_verdict.py, tests/unit/test_safe_merge_verdict.py, tests/unit/test_safe_merge_already_merged.py]
   resources: []
 
-depends_on: []
+depends_on: [SP-UNIVERSAL-FORGE, SP-LEDGER-FORMAT-IS-VERSIONED, SP-REVIEW-PERSIST-RECORDED-AT]
 provides_to: []
 
 constraints: {}
@@ -73,13 +73,16 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
   differs from the API head, the script re-reads
   `gh pr view --json state,mergedAt,mergeCommit,mergedBy`. `MERGED`
   prints `PR #<N> already merged by <login> at <sha7>` and exits 0.
-  Anything else, an unreadable state included, keeps the existing
-  refusal, still without override.
+  Anything else, an unreadable state or a crash of the helper itself
+  included, keeps the existing refusal, still without override.
 - D5. **Already merged before step 7.** The script re-reads the same
   state just before composing the squash body. `MERGED` prints the D4
   line and exits 0 without calling `gh pr merge`. A state that cannot
-  be read refuses (`could not re-read the state of PR #<N> — refusing to
-  merge`, exit 1): the merge is never attempted on an unread state.
+  be read, or a crash of the helper itself, refuses (`could not re-read
+  the state of PR #<N> — refusing to merge`, exit 1): the merge is never
+  attempted on an unread state. Steps 5, 6 and 7 all guard the helper
+  call (`|| state_verdict=""`), so a crash under `set -e` lands in the
+  step's named branch instead of exiting silently.
   `CLOSED` refuses by name (`PR #<N> was closed without merge`, exit 1)
   instead of leaving the refusal to `gh pr merge` (D8).
 - D6. **Unknown is printed as unknown.** For the gate's three
@@ -90,7 +93,10 @@ Measured 2026-12-08 at `74eb8a0` (`origin/develop`). Trigger: issue
   `review_complete` ← `review_integrity_known`, `unresolved_threads` ←
   `threads_read`). Reason for not blanking every `SKIP_*`: the CI
   outcomes (`SKIP_CI_RED`, …) come from an evaluated gate whose facts
-  are real.
+  are real. The set is `UNEVALUATED_OUTCOMES`, defined once in
+  `src/repoach/review/auto_merge.py` beside `_unknown_facts()` and
+  imported by the helper, so a new short-circuit joins it where it is
+  written.
 - D7. **Missing actor or commit.** A `MERGED` state without `mergedBy`
   or `mergeCommit` prints `unknown` in its place; the state alone
   decides.
@@ -162,15 +168,26 @@ app/repoach-merge at <sha7>` with `facts` all `unknown`, and exits 0.
 
 - Heads differ and the PR is open → "stale head detected", exit 1 (D4).
 - Heads differ and the re-read fails → the same refusal (D4).
-- The pre-merge re-read fails → refusal, exit 1 (D5).
+- Heads differ and the helper crashes → the same refusal (D4).
+- The pre-merge re-read fails, or the helper crashes → refusal, exit 1 (D5).
+- The gate refuses (exit 5) and stdin is closed → reasons printed, no
+  override, non-zero exit, no `gh pr merge` (D2).
 - The pre-merge re-read says `CLOSED` → `PR #N was closed without
   merge`, exit 1, no `gh pr merge` (D5, D8).
 
 ## Architecture Impact
 
 - New module `src/repoach/review/safe_merge_verdict.py`; it imports the
-  outcome constants of `src/repoach/review/auto_merge.py` (no governed
-  owner) so the words the gate prints and the words it reads are one.
+  outcome constants and `UNEVALUATED_OUTCOMES` of
+  `src/repoach/review/auto_merge.py` so the words the gate prints and
+  the words it reads are one. `auto_merge.py` gains `UNEVALUATED_OUTCOMES`
+  (D6). `auto_merge.py` has no governed owner (the spec registry's
+  `owner_of` answers none at `5e0ab5a`), so there is no spec to name in
+  `depends_on` for it; the dependency is recorded here, and AC13 pins it.
+- `depends_on` names the specs owning what AC13's test drives the real
+  gate with: the GitLab forge and its command runner
+  (SP-UNIVERSAL-FORGE), the ledger stamp (SP-LEDGER-FORMAT-IS-VERSIONED)
+  and the review schema (SP-REVIEW-PERSIST-RECORDED-AT).
 - Amends SP-VERDICT-FLIP (10a) (`docs/specs/2026-06-16_SP-VERDICT-FLIP-10A_report-from-ledger-and-safe-merge-rebranch.md`):
   step 5 no longer reads "exit 0 → merge-ready"; exit 0 is
   merge-ready only with `merge: true` (D2).
@@ -225,6 +242,23 @@ app/repoach-merge at <sha7>` with `facts` all `unknown`, and exits 0.
 - [x] AC12 (G5, D8): heads agree, the pre-merge re-read reads `CLOSED`
   → exit 1, `PR #<N> was closed without merge`, no `gh pr merge` —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_closed_without_merge_before_the_merge_refuses`.
+- [x] AC13 (D6): each outcome of `UNEVALUATED_OUTCOMES` is what
+  `evaluate_merge_gate` answers on a real short-circuit (merged MR,
+  deleted branch of an open MR, ledger format newer than the reader),
+  with facts equal to `_unknown_facts()`; the set holds exactly those
+  three —
+  `pytest -q tests/unit/test_safe_merge_verdict.py -k unevaluated_outcome`.
+- [x] AC14 (D4): heads differ and the re-read fails → exit 1, "stale
+  head detected", no `gh pr merge` —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_stale_head_with_unreadable_state_still_refuses`.
+- [x] AC15 (D4, D5): the `pr-state` helper crashes at step 6 (heads
+  differ) or step 7 (heads agree) → exit 1 with that step's named
+  refusal, no `gh pr merge`, the original branch checked out last —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py -k state_helper_crash`.
+- [x] AC16 (D2): the gate exits 5 and stdin is closed → non-zero exit,
+  "pure gate refused the merge" and each reason printed, no override,
+  no `gh pr merge` —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_refused_gate_lists_reasons_and_aborts_on_eof`.
 
 ## History
 
@@ -233,3 +267,6 @@ app/repoach-merge at <sha7>` with `facts` all `unknown`, and exits 0.
 - 0.2 (2026-12-08): owner-ordered verifier follow-ups — step 5 names the
   actor and commit (D3), a closed PR is refused by name (D8, AC11-AC12),
   `word` typed as the code types it.
+- 0.3 (2026-12-08): PR #418 review round — steps 6 and 7 guard the
+  helper call like step 5 (D4, D5), `UNEVALUATED_OUTCOMES` moves to
+  `auto_merge.py` (D6), AC13-AC16.

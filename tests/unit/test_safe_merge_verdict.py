@@ -9,9 +9,23 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
+from pathlib import Path
 
 import pytest
 
+from repoach.forge.gitlab import GitLabForge
+from repoach.forge.runner import CommandResult
+from repoach.review.auto_merge import (
+    OUTCOME_ALREADY_MERGED,
+    OUTCOME_SKIP_LEDGER_SKEW,
+    OUTCOME_SKIP_STALE_HEAD,
+    UNEVALUATED_OUTCOMES,
+    _unknown_facts,
+    evaluate_merge_gate,
+)
+from repoach.review.ledger_format import stamp
+from repoach.review.persistence import init_schema
 from repoach.review.safe_merge_verdict import facts_line, gate_verdict, main, pr_state_verdict
 
 _HEAD = "0123456789abcdef0123456789abcdef01234567"
@@ -256,3 +270,75 @@ def test_main_keeps_the_decode_warning_off_stdout(
     captured = capsys.readouterr()
     assert captured.out.splitlines() == ["unevaluable", "PR state unreadable"]
     assert "safe_merge_verdict.undecodable_output" in captured.err
+
+
+_GATE_SHA = "d" * 40
+
+
+def _gitlab_forge(tmp_path: Path, *, state: str) -> GitLabForge:
+    """A GitLab forge whose ``glab api`` and ``git ls-remote`` answers are scripted.
+
+    The merge request's source branch is gone (``ls-remote`` answers rc 0
+    with no output), as it is once the merge request is merged elsewhere.
+    """
+    mr = {
+        "iid": 283,
+        "state": state,
+        "sha": _GATE_SHA,
+        "source_branch": "feat/x",
+        "target_branch": "develop",
+        "head_pipeline": {"id": 1, "status": "success", "sha": _GATE_SHA},
+    }
+    glab = tmp_path / "glab"
+    glab.write_text("")
+    forge = GitLabForge(cwd=tmp_path, glab_path=str(glab), bot_username="bot")
+
+    def spawn(argv: list[str], *, input_data: str | None = None) -> CommandResult:
+        if Path(argv[0]).name == "git":
+            return CommandResult(0, "", "", argv)
+        return CommandResult(0, json.dumps(mr), "", argv)
+
+    forge._spawn = spawn
+    return forge
+
+
+def _skew_the_ledger(db: Path) -> None:
+    """Stamp ``db`` with a ledger format newer than this reader's."""
+    init_schema(db)
+    stamp(db, written_by="9.9.9")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE ledger_meta SET value = '17' WHERE key = 'format'")
+
+
+@pytest.mark.parametrize(
+    ("state", "skewed", "outcome"),
+    [
+        ("merged", False, OUTCOME_ALREADY_MERGED),
+        ("opened", False, OUTCOME_SKIP_STALE_HEAD),
+        ("opened", True, OUTCOME_SKIP_LEDGER_SKEW),
+    ],
+)
+def test_every_unevaluated_outcome_is_a_gate_short_circuit_with_unknown_facts(
+    tmp_path: Path, state: str, skewed: bool, outcome: str
+) -> None:
+    db = tmp_path / "gate.db"
+    if skewed:
+        _skew_the_ledger(db)
+    evaluation = evaluate_merge_gate(
+        283,
+        forge=_gitlab_forge(tmp_path, state=state),
+        db_path=db,
+        wait_seconds=0,
+        poll_interval=1,
+        sleep=lambda _s: None,
+        repo_root=tmp_path,
+    )
+
+    assert evaluation.ci_gate.outcome_tag == outcome
+    assert evaluation.facts == _unknown_facts()
+    assert outcome in UNEVALUATED_OUTCOMES
+
+
+def test_unevaluated_outcomes_hold_only_the_short_circuits() -> None:
+    short_circuits = {OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_STALE_HEAD, OUTCOME_SKIP_LEDGER_SKEW}
+    assert short_circuits == UNEVALUATED_OUTCOMES

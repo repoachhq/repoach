@@ -37,8 +37,9 @@
 #    commit named; otherwise the script aborts with both SHAs printed
 #    and NO emergency-override prompt — stale data is not overridable.
 # 7. The PR state is read once more (merged meanwhile → exit 0, no merge
-#    attempt; unreadable → refuse), then ``gh pr merge <N> --squash
-#    --delete-branch --body-file -``, the body composed by
+#    attempt; closed without merge → refuse; unreadable → refuse), then
+#    ``gh pr merge <N> --squash --delete-branch --body-file -``, the body
+#    composed by
 #    ``repoach.conventions.squash_body`` from the PR's commits with every
 #    AI attribution line removed (SP-CONVENTIONS-GATE G9).
 #
@@ -281,7 +282,7 @@ bold "[6/7] fresh-head guard (SP-AUTOMERGE-FRESH-HEAD)"
 api_head=$(gh pr view "$pr_number" --json headRefOid --jq .headRefOid)
 remote_head=$(git ls-remote origin "refs/heads/$head_ref" | awk '{print $1}')
 if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote_head" ]] ; then
-    state_verdict=$(pr_state_verdict)
+    state_verdict=$(pr_state_verdict) || state_verdict=""
     if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
         exit_already_merged "$(verdict_lines "$state_verdict")"
     fi
@@ -295,7 +296,7 @@ fi
 ok "head verified api=remote=$api_head"
 
 bold "[7/7] gh pr merge --squash"
-state_verdict=$(pr_state_verdict)
+state_verdict=$(pr_state_verdict) || state_verdict=""
 case "$(verdict_word "$state_verdict")" in
     already-merged)
         exit_already_merged "$(verdict_lines "$state_verdict")"

@@ -21,6 +21,8 @@ import stat
 import subprocess
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _REAL_SAFE_MERGE = _REPO_ROOT / "scripts" / "safe_merge.sh"
 
@@ -112,6 +114,15 @@ _FAKE_CI_LOCAL = """#!/usr/bin/env bash
 exit 0
 """
 
+_CRASHING_STATE_HELPER_PYTHON = """#!/usr/bin/env bash
+if [[ " $* " == *" pr-state "* ]] ; then
+    echo "Traceback (most recent call last): injected pr-state helper crash" >&2
+    exit 1
+fi
+exec "$FAKE_REAL_PYTHON" "$@"
+"""
+"""A ``python`` on PATH whose ``pr-state`` helper run crashes; every other run is the real one."""
+
 _UNKNOWN_FACTS = {
     "ci_green": False,
     "open_blocking_findings": 0,
@@ -171,6 +182,7 @@ def _run(
     gate_rc: int = 0,
     remote_sha: str = _HEAD_SHA,
     pr_state: dict[str, object] | None = None,
+    state_helper_crashes: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     fixture_scripts = tmp_path / "fixture_repo" / "scripts"
     fixture_scripts.mkdir(parents=True)
@@ -196,6 +208,11 @@ def _run(
     branch_file.write_text(f"{_ORIGINAL_BRANCH}\n", encoding="utf-8")
 
     env = dict(os.environ)
+    if state_helper_crashes:
+        real_python = shutil.which("python", path=env.get("PATH"))
+        assert real_python is not None
+        env["FAKE_REAL_PYTHON"] = real_python
+        _make_executable(fake_bin / "python", _CRASHING_STATE_HELPER_PYTHON)
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["FAKE_CALL_LOG"] = str(call_log)
     env["FAKE_GATE_JSON"] = str(gate_file)
@@ -292,6 +309,63 @@ def test_truly_stale_head_still_refuses(tmp_path: Path) -> None:
     assert f"remote_head={_OTHER_SHA}" in out
     assert "already merged" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_stale_head_with_unreadable_state_still_refuses(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, remote_sha=_OTHER_SHA, pr_state=None)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "stale head detected — refusing to merge" in out
+    assert f"remote_head={_OTHER_SHA}" in out
+    assert "already merged" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+@pytest.mark.parametrize(
+    ("remote_sha", "refusal"),
+    [
+        (_OTHER_SHA, "stale head detected — refusing to merge"),
+        (_HEAD_SHA, "could not re-read the state of PR #42 — refusing to merge"),
+    ],
+    ids=["step6", "step7"],
+)
+def test_state_helper_crash_lands_in_the_named_refusal(
+    tmp_path: Path, remote_sha: str, refusal: str
+) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        remote_sha=remote_sha,
+        pr_state=_OPEN_STATE,
+        state_helper_crashes=True,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "injected pr-state helper crash" in out
+    assert refusal in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_refused_gate_lists_reasons_and_aborts_on_eof(tmp_path: Path) -> None:
+    gate = {
+        **_SATISFIED_GATE,
+        "outcome": "SKIP_CI_RED",
+        "merge": False,
+        "reasons": ["ci not green", "1 unresolved review thread(s)"],
+    }
+    result, calls = _run(tmp_path, gate=gate, gate_rc=5, pr_state=_OPEN_STATE)
+
+    out = result.stdout + result.stderr
+    assert result.returncode != 0, out
+    assert "pure gate refused the merge" in out
+    assert "    - ci not green" in out
+    assert "    - 1 unresolved review thread(s)" in out
+    assert "Override accepted" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert calls.count("repoach review gate 42") == 1
 
 
 def test_satisfied_gate_merges(tmp_path: Path) -> None:
