@@ -135,10 +135,15 @@ opening review. The reviewed heads are the union of two sources:
 
 - the ledger: the heads of the pull request's completed review runs
   (`pr_review_runs`);
-- the bot's archive comment: its JSON's `round_budget.reviewed_heads`,
-  read only when the configured bot identity (`[review].bot_username`)
-  wrote it; a comment carrying the archive marker from anyone else is
-  ignored. Every run writes the union back, so the count survives from
+- the bot's archive comments: their JSON's `round_budget.reviewed_heads`,
+  read only when the bot identity wrote them; a comment carrying the
+  archive marker from anyone else is ignored. That identity is
+  `REPOACH_REVIEW_BOT_LOGIN` when the operator sets it, else
+  `[review].bot_username` in `repoach.toml` on the pull request's
+  **base** branch, else the forge's default (`github-actions[bot]` on
+  GitHub, none on GitLab); never the pull request's own `repoach.toml`,
+  so a pull request cannot rename the bot to hide its archive. Every
+  run writes the union back, so the count survives from
   one CI run to the next even though each CI job starts from an empty
   ledger. The list keeps the 101 most recent heads, one more than the
   largest budget, so a long pull request stays spent once spent. When the
@@ -148,6 +153,18 @@ opening review. The reviewed heads are the union of two sources:
 A forced re-review or a replay at the same head adds no round; a run
 whose ledger row is not stored (an errored run, a failed write) adds none.
 GitHub and GitLab count the same way.
+
+**GitLab: set `bot_username`.** GitLab has no default bot identity, so
+with nothing configured the archive is never read and the count is the
+job's ledger alone, which in CI starts empty on every run. Set
+`[review].bot_username` to the account that posts the reviews, in
+`repoach.toml` **on the base branch** (or `REPOACH_REVIEW_BOT_LOGIN` as a
+CI/CD variable). Until then every review says so: the stderr line
+`round budget: counted from the ledger alone: no bot identity to trust
+the archive with (set [review].bot_username in repoach.toml on the base
+branch)`, `"source": "ledger"` and an empty `bot_username` in the
+`round_budget` JSON, and the same line in the archive's `## Round budget`
+section.
 
 - `[review].max_rounds` in `repoach.toml` sets the budget: an integer
   from 1 to 100, default 4 (the opening review plus four fix rounds).
@@ -161,7 +178,8 @@ GitHub and GitLab count the same way.
 - Every `review pr` prints `round budget: <used> of <max> fix rounds
   used ([review].max_rounds)` on stderr and carries a `round_budget`
   object (`max_rounds`, `rounds_used`, `reviewed_heads`, `spent`,
-  `exhausted`, `error`) in its JSON and in the archive comment's JSON.
+  `exhausted`, `source`, `bot_username`, `error`) in its JSON and in the
+  archive comment's JSON.
 - The budget is exhausted when the rounds used reach `max_rounds` and
   the review still leaves blocking findings. The review then prints
   `round budget exhausted: <used> of <max> fix rounds used
@@ -170,10 +188,12 @@ GitHub and GitLab count the same way.
   comment and, when posting, fires one `round_budget_exhausted` dossier
   through the escalation routine (the same seam as the proposed-finding
   escalation; nothing fires without the routine settings). It fires
-  only after the run's ledger row is stored and the archive published,
-  so a retry at the same head never fires a second one; a dry run fires
-  nothing. A replay never fires; a later push that is still blocking
-  fires again.
+  only after the run's ledger row is stored and the forge accepted the
+  archive write, and only for a head the archive did not list yet: a run
+  whose archive write failed fires nothing and leaves it to the next run
+  at that head, and a run after a published archive at that head never
+  fires a second one; a dry run fires nothing. A replay never fires; a
+  later push that is still blocking fires again.
 - `review fix` reads the same count before it plans a fix. Once the
   budget is spent it plans and pushes nothing, changes no finding's
   state, prints `round_budget_exhausted: true` with the sentence above as

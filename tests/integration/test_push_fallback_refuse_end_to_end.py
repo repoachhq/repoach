@@ -72,10 +72,10 @@ class _ScriptedGh:
         del number
         return Diff(text="diff")
 
-    def find_marked_comment(self, number: int, marker: str) -> Comment | None:
-        """No archive comment on the PR yet (SP-REVIEW-ROUND-BUDGET reads it)."""
-        del number, marker
-        return None
+    def conversation_comments(self, number: int) -> list[Comment]:
+        """No archive comment on the PR yet (SP-REVIEW-ROUND-BUDGET reads them)."""
+        del number
+        return []
 
 
 class _FakeCoder:

@@ -11,19 +11,24 @@ durable sources (0.3 D1b): the ledger's completed review runs
 (``pr_review_runs``), and the ``round_budget.reviewed_heads`` the bot's
 archive comment carries. A CI job starts from an empty ledger, so the
 archive is what carries the count from one workflow run to the next; it
-is read only when the forge's configured bot identity wrote it, and every
-JSON fence of it is united, so text quoted into the comment can only add
-heads (spend the budget sooner), never refund one. The list written back
-is bounded at :data:`ARCHIVE_HEADS_MAX`, the most recent heads; since
+is read only when the trusted bot identity wrote it, and every JSON fence
+of it is united, so text quoted into the comment can only add heads
+(spend the budget sooner), never refund one. The list written back is
+bounded at :data:`ARCHIVE_HEADS_MAX`, the most recent heads; since
 ``max_rounds`` is at most :data:`~repoach.project.config.MAX_ROUNDS_CEILING`,
 a truncated list still counts at least ``max_rounds``: once spent, always
 spent.
 
-``max_rounds`` is read from ``repoach.toml`` at the pull request's base
-(0.3 D2b), never from its checkout: in CI the review runs from the PR's
-own tree, and a pull request must not raise its own budget. No base, no
-file there, or a file that does not parse is the default, never the PR's
-value.
+Both values the budget depends on come from the one trusted seam,
+:mod:`repoach.review.base_config` (0.4 D2b): ``max_rounds`` and the bot
+identity the archive is trusted with are read from ``repoach.toml`` at
+the pull request's base, never from its checkout, since in CI the review
+runs from the PR's own tree and a pull request must neither raise its
+budget nor rename the bot to hide the archive. For the same reason the
+archive is read from the conversation comments and filtered here, not
+through ``find_marked_comment``, whose filter is the identity the forge
+was built with from the checkout. An empty identity reads no archive and
+says so (0.4 D9).
 
 The budget is *spent* once the rounds used reach ``max_rounds`` or cannot
 be counted: the Coder then refuses to push. It is *exhausted* when it is
@@ -43,9 +48,10 @@ from sqlalchemy import create_engine, select
 
 from ..core.logging import get_logger
 from ..forge import ARCHIVE_MARKER, Forge
-from ..project.config import DEFAULT_MAX_ROUNDS, ConfigError, parse_project_config
+from ..forge.protocol import carries_marker, trusted
+from ..project.config import DEFAULT_MAX_ROUNDS
+from .base_config import trusted_base_config, trusted_bot_username
 from .findings import init_findings_schema, pr_review_runs
-from .generated_git import blob_at
 
 _log = get_logger(__name__)
 
@@ -72,8 +78,17 @@ DOSSIER_KIND = "round_budget_exhausted"
 ARCHIVE_HEADS_MAX = 101
 """How many reviewed heads the archive keeps, the most recent: one more than the ``max_rounds`` ceiling."""
 
-CONFIG_FILE = "repoach.toml"
-"""The project configuration, read at the base revision."""
+SOURCE_ARCHIVE = "archive+ledger"
+"""The count's source when the archive is trusted: the archive's heads united with the ledger's."""
+
+SOURCE_LEDGER = "ledger"
+"""The count's source when no bot identity is known: the ledger alone (0.4 D9)."""
+
+NO_IDENTITY_LINE = (
+    "round budget: counted from the ledger alone: no bot identity to trust the archive "
+    "with (set [review].bot_username in repoach.toml on the base branch)"
+)
+"""The line naming a count that could not read the archive for want of an identity."""
 
 _JSON_FENCE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 _SHA = re.compile(r"[0-9a-f]{7,64}")
@@ -95,6 +110,11 @@ class RoundBudget(BaseModel):
         archive_read: False when the archive comment could not be read:
             its heads are then missing here, so the caller must not
             rewrite it.
+        bot_username: The identity the archive was trusted with, read at
+            the base; empty when none is known and no archive was read.
+        head_archived: True when the trusted archive already listed the
+            head under review: a published run at that head escalated
+            already, if it was due.
         error: Why the count is unknown; empty when it is known.
     """
 
@@ -106,12 +126,32 @@ class RoundBudget(BaseModel):
     head_is_new: bool
     blocking: bool
     archive_read: bool = True
+    bot_username: str = ""
+    head_archived: bool = False
     error: str = ""
 
     @property
     def known(self) -> bool:
         """Whether the count was read."""
         return self.rounds_used is not None
+
+    @property
+    def source(self) -> str:
+        """Where the reviewed heads came from: :data:`SOURCE_ARCHIVE` or :data:`SOURCE_LEDGER`."""
+        return SOURCE_ARCHIVE if self.bot_username else SOURCE_LEDGER
+
+    @property
+    def escalation_due(self) -> bool:
+        """Whether this head has not escalated yet (0.4 D5).
+
+        With a known identity the key is the trusted archive: a head it
+        does not list yet was never published by a run, so a run whose
+        archive write failed leaves the fire to the next one. With none,
+        the archive is not read and the key is the ledger's ``head_is_new``.
+        """
+        if self.bot_username:
+            return not self.head_archived
+        return self.head_is_new
 
     @property
     def spent(self) -> bool:
@@ -146,17 +186,36 @@ class RoundBudget(BaseModel):
         """Return the operator lines: the count, then the exhaustion sentence when exhausted.
 
         Returns:
-            One or two lines; one ``round budget: unknown (...)`` line
-            when the count could not be read.
+            The count line (``round budget: unknown (...)`` when the count
+            could not be read), the exhaustion sentence when exhausted, and
+            :data:`NO_IDENTITY_LINE` when the archive was not read for want
+            of a bot identity.
         """
         if not self.known:
-            return [f"round budget: unknown ({self.error})"]
-        lines = [
-            f"round budget: {self.rounds_used} of {self.max_rounds} fix rounds used ({SETTING})"
-        ]
-        if self.exhausted:
-            lines.append(self.exhausted_line())
+            lines = [f"round budget: unknown ({self.error})"]
+        else:
+            lines = [
+                f"round budget: {self.rounds_used} of {self.max_rounds} fix rounds used ({SETTING})"
+            ]
+            if self.exhausted:
+                lines.append(self.exhausted_line())
+        if self.source == SOURCE_LEDGER:
+            lines.append(NO_IDENTITY_LINE)
         return lines
+
+    def section_lines(self) -> list[str]:
+        """Return the lines of the archive's ``## Round budget`` section; empty for none.
+
+        The section is written when the budget is exhausted, and whenever
+        the count comes from the ledger alone, so a budget that cannot
+        read its archive is never silent there.
+
+        Returns:
+            :meth:`lines`, or nothing.
+        """
+        if self.exhausted or self.source == SOURCE_LEDGER:
+            return self.lines()
+        return []
 
     def as_json(self) -> dict[str, object]:
         """Return the ``round_budget`` object of the review JSON and the archive.
@@ -165,7 +224,7 @@ class RoundBudget(BaseModel):
         archive (D1b), so it is written on every run.
 
         Returns:
-            The budget, its count, its state and its error.
+            The budget, its count, its state, its source and its error.
         """
         return {
             "max_rounds": self.max_rounds,
@@ -173,6 +232,8 @@ class RoundBudget(BaseModel):
             "reviewed_heads": list(self.reviewed_heads),
             "spent": self.spent,
             "exhausted": self.exhausted,
+            "source": self.source,
+            "bot_username": self.bot_username,
             "error": self.error,
         }
 
@@ -230,16 +291,23 @@ def heads_in_archive(body: str) -> list[str]:
     return list(dict.fromkeys(heads))
 
 
-def archive_heads(forge: Forge, pr_number: int) -> list[str]:
-    """Return the reviewed heads of the bot's archive comment on a pull request.
+def archive_heads(forge: Forge, pr_number: int, *, bot_username: str) -> list[str]:
+    """Return the reviewed heads of the bot's archive comments on a pull request.
 
-    The comment counts only when ``forge.is_trusted_author`` holds: the
-    configured bot identity wrote it. Any other author is ignored (and
-    logged), as is a missing comment.
+    The conversation comments are listed and filtered here, never through
+    ``find_marked_comment``: that one keeps the comments of the identity
+    the forge was built with, which in CI is the PR checkout's (0.4 D2b).
+    A comment counts when ``ARCHIVE_MARKER`` opens it and ``bot_username``
+    wrote it; any other author is ignored (and logged). Every such
+    comment is united, oldest first: a forge built with another identity
+    posts a new copy instead of editing the old one, and the oldest copy
+    alone would miss the newest heads.
 
     Args:
         forge: The forge hosting the pull request.
         pr_number: The pull request.
+        bot_username: The trusted identity, read at the base; empty trusts
+            nobody and lists nothing.
 
     Returns:
         The heads, oldest first; empty when there is no trusted archive.
@@ -247,26 +315,32 @@ def archive_heads(forge: Forge, pr_number: int) -> list[str]:
     Raises:
         ForgeError: The comments could not be listed.
     """
-    comment = forge.find_marked_comment(pr_number, ARCHIVE_MARKER)
-    if comment is None:
+    if not bot_username:
         return []
-    if not forge.is_trusted_author(comment):
-        _log.warning(
-            "round_budget.archive_untrusted_author",
-            pr_number=pr_number,
-            author=comment.author[:80],
-            consequence="its heads are ignored",
-        )
-        return []
-    return heads_in_archive(comment.body)
+    heads: list[str] = []
+    marked = [
+        c for c in forge.conversation_comments(pr_number) if carries_marker(c.body, ARCHIVE_MARKER)
+    ]
+    for comment in sorted(marked, key=lambda c: c.id):
+        if not trusted(bot_username, comment.author):
+            _log.warning(
+                "round_budget.archive_untrusted_author",
+                pr_number=pr_number,
+                author=comment.author[:80],
+                consequence="its heads are ignored",
+            )
+            continue
+        heads.extend(heads_in_archive(comment.body))
+    return list(dict.fromkeys(heads))
 
 
 def read_max_rounds(root: Path, base: str | None) -> int:
-    """Read ``[review].max_rounds`` from ``repoach.toml`` at the base revision; never raises.
+    """Read ``[review].max_rounds`` at the base revision, through the trusted seam; never raises.
 
     Never reads the checkout: the pull request's own file would let it
     raise its own budget. No base, no file at the base, or a file that
-    does not parse there is :data:`DEFAULT_MAX_ROUNDS`, logged with why.
+    does not parse there is :data:`DEFAULT_MAX_ROUNDS`, logged with why
+    (:func:`~repoach.review.base_config.trusted_base_config`).
 
     Args:
         root: Any checkout of the repository.
@@ -275,29 +349,17 @@ def read_max_rounds(root: Path, base: str | None) -> int:
     Returns:
         The budget.
     """
-    if not base:
-        _log.info("round_budget.max_rounds_default", reason="no base revision")
-        return DEFAULT_MAX_ROUNDS
-    blob = blob_at(root, base, CONFIG_FILE)
-    if blob is None:
-        _log.info("round_budget.max_rounds_default", base=base[:40], reason="no file at the base")
-        return DEFAULT_MAX_ROUNDS
-    try:
-        config = parse_project_config(blob.decode("utf-8"), Path(f"{base}:{CONFIG_FILE}"))
-    except (ConfigError, UnicodeDecodeError) as exc:
-        _log.warning(
-            "round_budget.max_rounds_default",
-            base=base[:40],
-            reason="the base file does not parse",
-            exc=type(exc).__name__,
-            message=str(exc)[:200],
-        )
-        return DEFAULT_MAX_ROUNDS
-    return config.review.max_rounds
+    return trusted_base_config(root, base).config.review.max_rounds
 
 
 def assess_round_budget(
-    reviewed_heads: list[str], *, head_sha: str, max_rounds: int, blocking: bool
+    reviewed_heads: list[str],
+    *,
+    head_sha: str,
+    max_rounds: int,
+    blocking: bool,
+    bot_username: str = "",
+    archived_heads: list[str] | None = None,
 ) -> RoundBudget:
     """Count the fix rounds at ``head_sha`` and judge them against ``max_rounds``.
 
@@ -306,6 +368,9 @@ def assess_round_budget(
         head_sha: The head under review; empty when it must not be counted.
         max_rounds: The configured budget.
         blocking: Whether the review leaves open blocking findings.
+        bot_username: The identity the archive was trusted with; empty
+            when no archive was read.
+        archived_heads: The heads the trusted archive listed.
 
     Returns:
         The :class:`RoundBudget` at the head; its ``reviewed_heads`` keep
@@ -321,6 +386,8 @@ def assess_round_budget(
         reviewed_heads=heads[-ARCHIVE_HEADS_MAX:],
         head_is_new=head_is_new,
         blocking=blocking,
+        bot_username=bot_username,
+        head_archived=bool(head_sha) and head_sha in (archived_heads or []),
     )
 
 
@@ -353,15 +420,29 @@ def read_round_budget(
         base: The pull request's base revision; None when unknown.
         blocking: Whether the review leaves open blocking findings.
 
+    The base is read once, through the trusted seam, for both values it
+    controls: ``max_rounds`` and the bot identity the archive is trusted
+    with (0.4 D2b). With no identity the archive is not read, and the
+    budget says so (0.4 D9).
+
     Returns:
         The :class:`RoundBudget` at the head.
     """
-    max_rounds = read_max_rounds(root, base)
+    base_config = trusted_base_config(root, base)
+    max_rounds = base_config.config.review.max_rounds
+    bot_username = trusted_bot_username(base_config, forge_name=forge.name, root=root)
+    if not bot_username:
+        _log.warning(
+            "round_budget.no_bot_identity",
+            pr_number=pr_number,
+            forge=forge.name,
+            consequence="the archive is not read; the count is the ledger alone",
+        )
     errors: list[str] = []
     archived: list[str] = []
     archive_read = True
     try:
-        archived = archive_heads(forge, pr_number)
+        archived = archive_heads(forge, pr_number, bot_username=bot_username)
     except Exception as exc:
         archive_read = False
         errors.append(f"archive: {type(exc).__name__}: {str(exc)[:120]}")
@@ -383,7 +464,12 @@ def read_round_budget(
             message=str(exc)[:200],
         )
     budget = assess_round_budget(
-        [*archived, *ledger], head_sha=head_sha, max_rounds=max_rounds, blocking=blocking
+        [*archived, *ledger],
+        head_sha=head_sha,
+        max_rounds=max_rounds,
+        blocking=blocking,
+        bot_username=bot_username,
+        archived_heads=archived,
     )
     if not errors:
         return budget

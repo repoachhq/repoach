@@ -1233,9 +1233,10 @@ class ReviewTeamOrchestrator:
 
         if self._post and errored_roles:
             team.posting_outcome = "SKIP_ERROR"
+        archive_published = False
         if publish and state_refused is None:
             try:
-                self._publish_all(
+                archive_published = self._publish_all(
                     pr_number=pr_number,
                     outcomes=outcomes,
                     head_sha=head_sha,
@@ -1257,11 +1258,12 @@ class ReviewTeamOrchestrator:
         if (
             publish
             and stored
+            and archive_published
             and state_refused is None
             and self._pinned_head
             and rounds is not None
             and rounds.exhausted
-            and rounds.head_is_new
+            and rounds.escalation_due
         ):
             self._escalate_round_budget(
                 rounds,
@@ -2065,7 +2067,7 @@ class ReviewTeamOrchestrator:
         head_sha: str | None,
         team: TeamOutcome,
         resolved_per_role: dict[BotRole, tuple[ResolvedDisagreement, ...]],
-    ) -> None:
+    ) -> bool:
         """Publish every reviewer, the auto-challenges, the nit digest and the archive, then notify.
 
         Only the comments that open a thread
@@ -2088,6 +2090,11 @@ class ReviewTeamOrchestrator:
         propagates out of every nested fallback, so a PR / MR that is no
         longer open stops the whole sequence at its first write — one
         state read, no COMMENT retry, no per-comment or verdict fallback.
+
+        Returns:
+            Whether the forge accepted the archive write
+            (:meth:`_upsert_archive_comment`): the round-budget dossier
+            fires only then (SP-REVIEW-ROUND-BUDGET 0.4 D5).
         """
         threads = RepostThreadCheck(self._forge, pr_number=pr_number)
         threaded = [
@@ -2123,9 +2130,10 @@ class ReviewTeamOrchestrator:
         )
         self._publish_nit_digest(team)
         self._refresh_open_threads(pr_number, team)
-        self._upsert_archive_comment(team)
+        archive_published = self._upsert_archive_comment(team)
         self._fire_routine(team)
         remember_verified_findings(self._db_path, pr_number=pr_number)
+        return archive_published
 
     def _join_head_guard(
         self,
@@ -2718,11 +2726,13 @@ class ReviewTeamOrchestrator:
     ) -> None:
         """Fire the ``round_budget_exhausted`` dossier (SP-REVIEW-ROUND-BUDGET D5).
 
-        Called by :meth:`review_pr` only when posting, at a head neither
-        the ledger nor the archive had recorded, with the budget
-        exhausted, and only once this run's row is stored and the archive
-        published (0.3): a run whose row is missing fires nothing, so a
-        retry at the same head fires once, not twice. The
+        Called by :meth:`review_pr` only when posting, with the budget
+        exhausted, and only once this run's row is stored and the forge
+        accepted its archive write (0.3, 0.4): a run whose row is missing
+        or whose archive write failed fires nothing. The head must not be
+        in the trusted archive yet (``RoundBudget.escalation_due``; the
+        ledger's ``head_is_new`` when no bot identity is known), so the
+        retry of a failed run at that head fires once, not twice. The
         warning line is logged whether or not the routine is configured;
         a fire failure is logged and never fails the review.
 
@@ -2891,7 +2901,7 @@ class ReviewTeamOrchestrator:
                     similarity=round(match.similarity, 3),
                 )
 
-    def _upsert_archive_comment(self, team: TeamOutcome) -> None:
+    def _upsert_archive_comment(self, team: TeamOutcome) -> bool:
         """Push a sticky comment carrying the full TeamOutcome JSON.
 
         The comment is identified by :data:`~repoach.forge.ARCHIVE_MARKER`
@@ -2904,6 +2914,15 @@ class ReviewTeamOrchestrator:
         from (SP-REVIEW-ROUND-BUDGET 0.3 D1b); when this run could not
         read the archive, the heads it held are missing from the team, so
         the archive is left as it is rather than rewritten without them.
+
+        Returns:
+            True when the forge accepted the write; False when it was
+            skipped or refused, logged with the forge's error (0.4 D5:
+            the round-budget dossier then waits for a run whose archive
+            is published).
+
+        Raises:
+            ForgeStateRefusedError: The pull request is no longer open.
         """
         if team.round_budget is not None and not team.round_budget.archive_read:
             _log.warning(
@@ -2911,7 +2930,7 @@ class ReviewTeamOrchestrator:
                 pr_number=team.pr_number,
                 reason="the archive could not be read; rewriting it would erase its reviewed heads",
             )
-            return
+            return False
         payload = team_outcome_to_dict(team)
         body_json = archive_json(payload)
         archive_appendix = (
@@ -2938,7 +2957,10 @@ class ReviewTeamOrchestrator:
                 "review_team.archive_upsert_failed",
                 pr_number=team.pr_number,
                 stderr=exc.message[:200],
+                consequence="no round-budget dossier fires on this run",
             )
+            return False
+        return True
 
     def _render_report_body(self, team: TeamOutcome, *, archive_appendix: str) -> str:
         """Render the sticky archive as a ledger report (SP-VERDICT-FLIP 10a).
@@ -2981,9 +3003,7 @@ class ReviewTeamOrchestrator:
             owner_lines=team.owner_settlement_lines,
             thread_lines=team.thread_lines,
             round_budget_lines=(
-                team.round_budget.lines()
-                if team.round_budget is not None and team.round_budget.exhausted
-                else None
+                team.round_budget.section_lines() if team.round_budget is not None else None
             ),
         )
 
