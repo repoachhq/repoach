@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-ROUND-BUDGET
 title: A pull request gets a bounded number of fix rounds, counted from the ledger, and the review escalates when they run out
-version: 0.5
+version: 0.6
 status: approved
 author: agent
 created: 2026-12-08
@@ -73,6 +73,7 @@ Measured on `develop` `48c262d`.
 | F14 (0.4) | The environment layer of `bot_username` (`REPOACH_REVIEW_BOT_LOGIN`, `REVIEW_BOT_LOGIN`) is not a PR vector: the project env file is refused when git tracks it and does not allow that key | `src/repoach/core/config.py:84-118`, `:120-185`, `:187-221`; `src/repoach/project/resolve.py:48` |
 | F15 (0.4) | An archive write failure is logged and swallowed, yet the 0.3 dossier fires after `_publish_all` whatever the write did | `orchestrator.py:2932-2941`, `:1256-1271` (at `4af97d9`) |
 | F16 (0.4) | On GitLab the default bot identity is empty (trust no marker), so with no `bot_username` configured no archive is ever trusted and the count is the job's ledger alone, with no line saying so | `src/repoach/project/resolve.py:186-195`; `src/repoach/forge/protocol.py:1052-1062` |
+| F17 (0.5) | Measured at `4d3eca1`. The archive write edits, and deletes the extra copies of, the marked comments the *forge's* identity trusts, while the count read only those the base's identity trusts; and with no base (the forge's `pull_request` failed) the base configuration was the defaults, so the default identity could miss the real archive and the write replaced it with fewer heads | `src/repoach/forge/github.py:1692-1730`; `src/repoach/forge/gitlab.py:981-1004`; at `4d3eca1`: `src/repoach/review/round_budget.py:325`, `:431-445`, `src/repoach/review/base_config.py:76-90`, `src/repoach/review/orchestrator.py:799-842` |
 
 ## Decisions
 
@@ -242,6 +243,13 @@ Measured on `develop` `48c262d`.
   the configuration is no longer a failure source (D2b: the base's value
   or the default), so `max_rounds` is always known. 0.5: an unknown base
   (D2b 0.5) is a failure source again: the count is unknown.
+  0.6 (what the reason may say): the reason is published (review JSON,
+  archive JSON, `## Round budget` section), so for a ledger or archive
+  failure it carries the exception's type and a fixed sentence
+  (`ledger: <Type>: the ledger could not be read`, `archive: <Type>: the
+  archive comment could not be counted`), never the exception's message,
+  which can hold a runner path or SQL; the full message goes to the log
+  only.
 - D8 (0.3, interplay with `MAX_CODER_ROUNDS`): with the defaults the
   Coder's own cap (3 of its own pushes, F5) fires before a budget of 4 on
   a pull request only the Coder pushes to; the budget is what stops a
@@ -477,6 +485,7 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - [ ] AC11 (0.4, D5): `pytest -q tests/unit/test_review_round_budget.py -k "failed_archive_publish_defers_the_dossier"` → green: no dossier on the failed write, one on the retry at the same head, none after.
 - [ ] AC12 (0.4, D9): `pytest -q tests/unit/test_review_round_budget.py -k "unknown_bot_identity_is_reported"` → green; `docs/merge_gate.md` tells GitLab operators to set `bot_username` on the base branch.
 - [ ] AC13 (0.5, D1b, D2b): `pytest -q tests/unit/test_review_round_budget.py -k "unknown_base_is_an_unknown_count or foreign_archive_blocks_the_rewrite or base_bot_identity_counts_end_to_end"` → green: a review whose `pull_request` fails leaves the base's bot archive untouched and reports `round budget: unknown (base: ...)`; a marked comment only the forge trusts blocks the write; a base `bot_username` ≠ the forge default counts its archive on GitHub and GitLab. AC7's `archive_by_another_author_is_ignored` now covers the third-party case only.
+- [ ] AC14 (0.6, D7): `pytest -q tests/unit/test_review_round_budget.py -k "publishes_the_type_never_the_message"` → green: an `OperationalError` naming a path and SQL reaches the log in full and the review JSON and archive comment by type only.
 
 ## Open Questions
 

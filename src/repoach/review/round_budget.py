@@ -92,6 +92,13 @@ NO_IDENTITY_LINE = (
 """The line naming a count that could not read the archive for want of an identity."""
 
 
+ARCHIVE_UNCOUNTED = "the archive comment could not be counted"
+"""The published reason of an archive failure, in place of the exception's message."""
+
+LEDGER_UNREAD = "the ledger could not be read"
+"""The published reason of a ledger failure, in place of the exception's message."""
+
+
 class ForeignArchiveError(Exception):
     """A marked comment the forge would rewrite, written by an identity the base does not trust (0.5 D1b).
 
@@ -127,7 +134,10 @@ class RoundBudget(BaseModel):
         head_archived: True when the trusted archive already listed the
             head under review: a published run at that head escalated
             already, if it was due.
-        error: Why the count is unknown; empty when it is known.
+        error: Why the count is unknown; empty when it is known. It is
+            published (review JSON, archive comment), so a read failure
+            puts the exception's type and a fixed reason here, never its
+            message, which may carry a path or SQL; the log has that.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -425,22 +435,14 @@ def read_round_budget(
 ) -> RoundBudget:
     """Read the budget at the base and the reviewed heads from the archive and the ledger; never raises.
 
-    A ledger or archive read failure is logged with its exception and
+    A ledger or archive read failure is logged with its exception's full
+    message (the budget's ``error`` names only its type) and
     returns an unknown count, which is spent (the Coder refuses) but not
     exhausted (the review fires nothing): an unknown count is never a
     free round. The heads that could be read are kept, so a run that
     rewrites the archive never erases the ones it holds; when the archive
     itself could not be read, ``archive_read`` is False and the caller
     does not rewrite it.
-
-    Args:
-        db_path: The findings ledger database.
-        pr_number: The pull request.
-        head_sha: The head under review; empty when it must not be counted.
-        forge: The forge hosting the pull request (its archive comment).
-        root: Any checkout of the repository, to read the base from.
-        base: The pull request's base revision; None when unknown.
-        blocking: Whether the review leaves open blocking findings.
 
     The base is read once, through the trusted seam, for both values it
     controls: ``max_rounds`` and the bot identity the archive is trusted
@@ -450,6 +452,15 @@ def read_round_budget(
     unknown and the archive neither read nor rewritten (0.5 D2b), since
     the default identity could miss the base's real archive and the
     write would then replace it with fewer heads.
+
+    Args:
+        db_path: The findings ledger database.
+        pr_number: The pull request.
+        head_sha: The head under review; empty when it must not be counted.
+        forge: The forge hosting the pull request (its archive comment).
+        root: Any checkout of the repository, to read the base from.
+        base: The pull request's base revision; None when unknown.
+        blocking: Whether the review leaves open blocking findings.
 
     Returns:
         The :class:`RoundBudget` at the head.
@@ -481,23 +492,23 @@ def read_round_budget(
             archived = archive_heads(forge, pr_number, bot_username=bot_username)
         except Exception as exc:
             archive_read = False
-            errors.append(f"archive: {type(exc).__name__}: {str(exc)[:120]}")
+            errors.append(f"archive: {type(exc).__name__}: {ARCHIVE_UNCOUNTED}")
             _log.warning(
                 "round_budget.archive_unreadable",
                 pr_number=pr_number,
                 exc=type(exc).__name__,
-                message=str(exc)[:200],
+                message=str(exc),
             )
     ledger: list[str] = []
     try:
         ledger = fetch_reviewed_heads(db_path, pr_number)
     except Exception as exc:
-        errors.append(f"ledger: {type(exc).__name__}: {str(exc)[:120]}")
+        errors.append(f"ledger: {type(exc).__name__}: {LEDGER_UNREAD}")
         _log.warning(
             "round_budget.ledger_unreadable",
             pr_number=pr_number,
             exc=type(exc).__name__,
-            message=str(exc)[:200],
+            message=str(exc),
         )
     budget = assess_round_budget(
         [*archived, *ledger],

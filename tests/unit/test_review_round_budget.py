@@ -20,6 +20,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import typer
+from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 
 from repoach.cli import review_cmds
 from repoach.forge import ARCHIVE_MARKER, Comment, Diff, PullRequest
@@ -41,7 +43,7 @@ from repoach.review.findings import (
     record_review_run,
 )
 from repoach.review.notifier import RoutineFireResult
-from repoach.review.orchestrator import ReviewTeamOrchestrator
+from repoach.review.orchestrator import ReviewTeamOrchestrator, team_outcome_to_dict
 from repoach.review.refuter import JudgingReport
 from repoach.review.report import archive_json
 from repoach.review.reviewer import BotRole, ReviewVerdict
@@ -515,6 +517,54 @@ def test_review_within_budget_fires_nothing(
     assert team.round_budget is not None
     assert team.round_budget.rounds_used == 1
     assert team.round_budget.max_rounds == DEFAULT_MAX_ROUNDS
+
+
+def test_read_failure_publishes_the_type_never_the_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _open_blocker(db, _sha(2))
+    secret = f"unable to open database file {tmp_path}/runner/ledger.db"
+
+    def _locked(*_args: object) -> list[str]:
+        raise OperationalError("SELECT head_sha", {}, sqlite3.OperationalError(secret))
+
+    monkeypatch.setattr("repoach.review.round_budget.fetch_reviewed_heads", _locked)
+    forge = _BudgetForge()
+    forge.name = "gitlab"
+
+    with capture_logs() as logs:
+        team = _orchestrator(db, _sha(2), _repo(tmp_path, 2), forge=forge).review_pr(pr_number=_PR)
+
+    assert team.round_budget is not None
+    assert team.round_budget.error == "ledger: OperationalError: the ledger could not be read"
+    published = json.dumps(team_outcome_to_dict(team)["round_budget"])
+    assert "OperationalError" in published
+    bodies = [call["body"] for call in forge.archive_calls]
+    assert bodies
+    for text in [published, *bodies, *team.round_budget.lines()]:
+        assert "unable to open database file" not in text
+        assert "runner/ledger.db" not in text
+        assert "SELECT head_sha" not in text
+    assert all("## Round budget" in body and "OperationalError" in body for body in bodies)
+    logged = [entry for entry in logs if entry["event"] == "round_budget.ledger_unreadable"]
+    assert logged
+    assert all(secret in e["message"] and "SELECT head_sha" in e["message"] for e in logged)
+
+
+def test_archive_failure_publishes_the_type_never_the_message(tmp_path: Path) -> None:
+    budget = read_round_budget(
+        tmp_path / "f.db",
+        _PR,
+        head_sha=_sha(1),
+        forge=_BudgetForge(listing_fails=True),
+        root=_repo(tmp_path, 2),
+        base="develop",
+        blocking=True,
+    )
+
+    assert budget.error == "archive: ForgeError: the archive comment could not be counted"
 
 
 def test_archive_names_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
