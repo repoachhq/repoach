@@ -1,11 +1,11 @@
 ---
 id: SP-RECORDER-REDACTS-BY-CLASS
 title: The forge recorder replaces every login by its class word, drops names and avatars, makes user ids synthetic at record time, and refuses a fixture it cannot classify
-version: 0.34
+version: 0.35
 status: approved
 author: agent
 created: 2026-11-18
-updated: 2026-11-30
+updated: 2026-12-08
 
 owns:
   code: [scripts/record_forge_fixture.py, scripts/redact_forge_fixtures.py, tests/unit/test_forge_recording_redaction.py, tests/unit/test_forge_recording_acceptance_corpus.py, tests/unit/test_forge_recording_redaction_urls.py, tests/unit/test_forge_recording_redaction_known_values.py, tests/unit/test_forge_recording_redaction_edges.py, tests/forge_recording_support.py, tests/forge_corpus_model.py, tests/forge_corpus_rows_1.py, tests/forge_corpus_rows_2.py, tests/forge_corpus_rows_3.py, tests/forge_corpus_rows_4.py, tests/forge_corpus_rows_5.py, tests/unit/test_forge_closure.py, tests/unit/test_forge_recorder_sweep.py, tests/unit/test_forge_recording_review_fit.py]
@@ -27,6 +27,17 @@ Amendment log. Amendments 0.2 to 0.32 are kept verbatim in
 rules in force, and each amendment that a section cites by number (`0.17`, `0.28 (g)`) is in
 one of those two files. The measurements of AC3, AC4, AC5 and AC8 are kept verbatim in
 `docs/specs/_measurements_recorder-redacts-by-class.md` (0.34).
+
+Amendment (0.35, 2026-12-08): issue #406. Amends C15 (0.20 (n)): linearity of the closure host
+readers (`_led`, `_version_context`, `hosts`, `public_addresses` and `judge` over them) is a
+growth property, not a wall-clock budget. The 0.20 test asserted `time.perf_counter() - started
+< 8.0`, which measured host load under `pytest -n auto` and failed pre-merge CI in #389 and
+#425. C15 now requires the character-read operation count (slicing, indexing, scanning and
+iterating the input string) to grow linearly from `n` to `4n` — strictly under `8x` for a `4x`
+input (linear is `~4x`, a prefix-copying quadratic reader is `~16x`) — while keeping the
+5 000-URL and 1 MB diff correctness assertions and every lead-shape assertion. A permanent
+deterministic test pins that a monkeypatched prefix-copying variant of `_led` or
+`_version_context` exceeds the `8x` bound (AC10).
 
 Amendment (0.34, 2026-11-30): review round 16 of PR #319 at `f945d4e`. No rule changes. (a) `ci.yml`'s
 `Pytest — fixture deny-list` step runs on a `push` alone: a `pull_request` step ran the head's own
@@ -859,6 +870,7 @@ The tests live in:
 - [x] AC7: `docs/security_posture.md` states D7, D8, D9 and the deletion in its own `docs(security)` commit; the spec is bumped once, in one `docs(specs)` commit.
 - [x] AC8 (0.20): the class sweep `tests/unit/test_forge_recorder_sweep.py` — every lead, token kind, follow, encoding and position of every rule of D7, D8, D1b and D2, 46 realistic carriers in seven host classes, 40 ordinary lines in four positions, each cell's expectation computed from the rule set — gives no crash, no leak, no over-refusal, no corruption and no offline parity break; a deterministic fifth of it (at least 500 cells, by a stable hash of the id) runs in the unit suite, and the whole-sweep figures and the audit are in `docs/specs/_measurements_recorder-redacts-by-class.md`.
 - [x] AC9 (0.34): the files of the change stay inside the review's cap of one file's diff, 140 000 characters (`reviewer._DIFF_HARD_CAP_CHARS`): `tests/unit/test_forge_recording_review_fit.py::test_the_three_files_refused_at_e087615_fit_the_diff_scoper_as_added_files` runs this spec, `tests/unit/test_forge_recording_redaction.py` and `tests/unit/test_forge_recording_acceptance_corpus.py` through `scope_diff` and finds none oversized, omitted or cut, and `tests/unit/test_forge_recording_review_fit.py::test_every_file_the_recorder_spec_owns_stays_under_the_file_budget` holds each file the spec owns under 130 000 characters.
+- [x] AC10 (0.35, C15): `tests/unit/test_forge_closure.py::test_the_readers_are_linear_in_the_text` proves linearity of `_led`, `_version_context`, `hosts`, `public_addresses` and `judge` via the `n` to `4n` character-operation growth ratio (`< 8.0` for `4x` input, no wall-clock bound) while keeping the 5 000-URL, 1 MB diff and lead-shape assertions; `tests/unit/test_forge_closure.py::test_a_quadratic_prefix_copying_reader_fails_the_linearity_bound` proves deterministically that a prefix-copying quadratic `_led` or `_version_context` exceeds the `8.0` bound.
 
 ## Architecture Impact
 
