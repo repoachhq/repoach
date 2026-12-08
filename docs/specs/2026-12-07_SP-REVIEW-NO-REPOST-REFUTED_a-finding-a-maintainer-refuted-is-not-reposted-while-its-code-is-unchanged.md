@@ -1,11 +1,11 @@
 ---
 id: SP-REVIEW-NO-REPOST-REFUTED
 title: A later run at the same head does not repost a finding whose thread is open or was resolved by the bot or a maintainer
-version: 0.5
+version: 0.6
 status: approved
 author: agent
 created: 2026-12-07
-updated: 2026-12-07
+updated: 2026-12-08
 
 owns:
   code: [tests/integration/test_no_repost_at_same_head.py]
@@ -57,6 +57,7 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
 | F6 | A digest row (`provenance = digest`) opens no thread: `FindingPost.is_root` is false for it | `src/repoach/review/finding_posts.py:134-148` |
 | F7 | `forge.Comment` carries no commit sha, so the forge's own comments cannot say at which head a thread was opened; the ledger can (F3) | `src/repoach/forge/protocol.py:512-539` |
 | F8 | `detect_closed_threads` counts a resolved thread only when its resolver is the bot or a maintainer (`_resolver_counts`); a resolution by anyone else is reported and not recorded, and an unreadable permission records nothing | `src/repoach/review/finding_post_threads.py:262-342` (at `3d68e04`) |
+| F9 (0.6) | F3 does not hold on GitHub for a batched review. `GitHubForge.post_review` read the created comments from `GET pulls/<N>/reviews/<id>/comments`, which omits the `line` key (measured 2026-12-08 on PR #408, review `6229854271`, comment `4832228022`: `position` 130, no `line` nor `original_line` key); `pair_posted` matches on path and line, so it paired nothing and `record_posted_comments` wrote no row. In the local ledger, every `provenance = posted` row (14, PRs #286-#331) has `review_id` null (the per-comment path); PR #408's findings 309, 311 and 312 have no row, and the merge gate's replays at `d5cb918` posted the same three threads four times (21:22Z, 21:38Z, 22:09Z, 22:13Z) with `"finding_posts": 0` | `src/repoach/forge/github.py:1060-1094`, `:1615` (at `f95b626`); `src/repoach/review/finding_post_record.py:96-104` |
 
 ## Decisions (0.3, 2026-12-07)
 
@@ -101,6 +102,17 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   let an old released thread hide a newer open or maintainer-resolved
   one, and every later run at `H` would post the finding again.
 
+## Decisions (0.6, 2026-12-08)
+
+- D8. **A batched review records its root posts.** GitHub's created
+  comments are read back from `GET pulls/<N>/comments` (paged), keeping
+  those whose `pull_request_review_id` is the review's id: that listing
+  carries `line`, so `pair_posted` pairs each with its draft and
+  `record_posted_comments` writes its row (F9). A fresh run and a
+  replay post through the same `_publish_all`, so both record alike.
+  The test forge omits `line` on the per-review listing, as GitHub does,
+  so a fake can no longer hide F9.
+
 ## Goals
 
 - G1: a replay at `H` posts no thread for a finding whose root post at `H` holds (D1, D3, D6).
@@ -136,7 +148,8 @@ Measured 2026-12-07 on `48ee56c` (base of this branch, `origin/develop`
   ledger, SP-CI-LEDGER-PERSISTS). A thread recorded only in another
   ledger is not seen and the comment is posted (Open Questions Q1).
 - A2: SP-FINDING-THREAD-IDS records the row in the posting step (F3),
-  so a thread posted by this code is always recorded.
+  so a thread posted by this code is always recorded. Until 0.6 this
+  was false for GitHub's batched review (F9); D8 makes it true.
 
 ## Known limitations
 
@@ -242,6 +255,8 @@ unresolved threads for it.
 - Adds dependency: -> SP-OPEN-THREADS-BLOCK-THE-MERGE (the test reads `review_threads.unresolved`).
 - Adds dependency: -> SP-UNIVERSAL-FORGE (the test drives `GitHubForge`; `Forge.review_threads`, `Forge.is_maintainer`).
 - Adds dependency: -> SP-RETRY-BACKOFF-DEDUP (owner of `review/reviewer.py`; the test builds `ReviewerOutcome` / `ReviewComment`).
+- Amends SP-UNIVERSAL-FORGE (0.6, D8): `GitHubForge._list_review_id_comments` reads `pulls/<N>/comments` and filters on `pull_request_review_id`; the synthetic recording `tests/fixtures/forge/github/post_review.json` follows. No protocol change.
+- Amends SP-RECORDER-REDACTS-BY-CLASS (0.6, D8): `pull_request_review_id` joins `RECORDED_FIELDS` (`src/repoach/forge/fixture_reading.py`), the keys a forge reads, so a recording keeps it.
 - No new table, column or enum value: `LEDGER_FORMAT` unchanged.
 - Amends nothing in SP-REVIEW-SETTLED-STAYS-SETTLED (0.1's NG1 narrowing is withdrawn with 0.1 D1-D8).
 
@@ -303,6 +318,23 @@ flowchart TD
   third run at `H` posts nothing, `repost_skipped` names the second
   thread and unresolved stays 0 —
   `pytest -q tests/integration/test_no_repost_at_same_head.py::test_a_third_run_after_a_release_does_not_repost_while_the_new_thread_holds`.
+- [x] AC12 (G1, D8): a replayed review records its root posts like a
+  fresh review. A dry run stores the run at `H` and posts nothing; the
+  posting replay at `H` opens the thread and records it
+  (`finding_posts == 1`, the row names its comment and `H`); a
+  maintainer resolves it; a second replay at `H` posts nothing
+  (`finding_posts == 0`, `repost_skipped` names the thread, unresolved
+  0). The test forge omits `line` on the per-review listing, as
+  GitHub does; AC1-AC3 and AC6-AC11 run on the same forge —
+  `pytest -q tests/integration/test_no_repost_at_same_head.py::test_a_replay_that_posted_the_threads_records_them_and_the_next_replay_posts_nothing`.
+- [x] AC13 (D8): `GitHubForge.post_review` returns the created comments
+  of its own review only, with their lines, from the paged
+  `pulls/<N>/comments` listing, whichever page lists them; a listing
+  that fails or does not decode leaves the review posted with no
+  comments and a logged warning —
+  `pytest -q "tests/unit/test_forge_conformance.py::test_post_review[github]"`,
+  `pytest -q tests/unit/test_forge_conformance.py::test_post_review_pairs_comments_listed_on_a_later_page`,
+  `pytest -q tests/unit/test_forge_conformance.py::test_post_review_returns_no_comments_and_logs_when_the_listing_fails`.
 
 ## Open Questions
 
@@ -342,3 +374,11 @@ flowchart TD
   `H`; with 0.4 the old released thread hid a newer holding one and
   each later run posted the finding again. AC10 also covers the bot's
   own resolution, an unreported resolver login and an unlisted thread.
+- 0.6 (2026-12-08): approved (owner pre-approved the fix 2026-12-07
+  23:59). The merge gate's replays of PR #408 at `d5cb918` reposted the
+  same three threads on every run: no batched GitHub review had ever
+  recorded its root posts (F9), so D1 found no root and posted by
+  fail-safe. The cause is the forge read-back, not the replay path: a
+  fresh run lost its rows the same way. D8 reads the created comments
+  from the listing that carries their line (AC12, AC13); the test forge
+  now answers as GitHub does.
