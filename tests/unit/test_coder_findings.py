@@ -236,6 +236,7 @@ def _gh_mock(*, base: str = "develop", head: str = "feat/x") -> MagicMock:
         number=1, base_ref=base, head_ref=head, state="open", head_sha="head123"
     )
     forge.diff.return_value = Diff(text="diff")
+    forge.find_marked_comment.return_value = None
     return forge
 
 

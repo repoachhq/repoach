@@ -129,16 +129,35 @@ SP-REVIEW-SETTLED-STAYS-SETTLED, which delivers it.
 
 SP-REVIEW-ROUND-BUDGET. A fix round is a push that a review then
 reviewed, whoever pushed it (the Coder, a person, another agent) and
-whatever finding it answered. The count comes from the ledger, never
-from memory: the distinct heads of the pull request's completed review
-runs (`pr_review_runs`), plus the head under review, minus the opening
-review. A forced re-review or a replay at the same head adds no round;
-an errored run adds none. GitHub and GitLab count the same way.
+whatever finding it answered. The count is never kept in memory: it is
+the distinct reviewed heads, plus the head under review, minus the
+opening review. The reviewed heads are the union of two sources:
 
-- `[review].max_rounds` in `repoach.toml` sets the budget: an integer of
-  at least 1, default 4 (the opening review plus four fix rounds). `0`,
-  a negative number, a boolean, a float or a string is refused when the
-  file is parsed, naming `review.max_rounds`.
+- the ledger: the heads of the pull request's completed review runs
+  (`pr_review_runs`);
+- the bot's archive comment: its JSON's `round_budget.reviewed_heads`,
+  read only when the configured bot identity (`[review].bot_username`)
+  wrote it; a comment carrying the archive marker from anyone else is
+  ignored. Every run writes the union back, so the count survives from
+  one CI run to the next even though each CI job starts from an empty
+  ledger. The list keeps the 101 most recent heads, one more than the
+  largest budget, so a long pull request stays spent once spent. When the
+  archive cannot be read the count is unknown and that run leaves the
+  archive as it is, so a read failure never erases the history.
+
+A forced re-review or a replay at the same head adds no round; a run
+whose ledger row is not stored (an errored run, a failed write) adds none.
+GitHub and GitLab count the same way.
+
+- `[review].max_rounds` in `repoach.toml` sets the budget: an integer
+  from 1 to 100, default 4 (the opening review plus four fix rounds).
+  `0`, a negative number, a number above 100, a boolean, a float or a
+  string is refused when the file is parsed, naming `review.max_rounds`.
+- The value is read from `repoach.toml` on the pull request's **base**
+  branch (its resolved tip), by the review and by `review fix` alike,
+  never from the pull request's own checkout: a pull request cannot
+  raise its own budget. No base, no `repoach.toml` there, or one that
+  does not parse means the default, 4.
 - Every `review pr` prints `round budget: <used> of <max> fix rounds
   used ([review].max_rounds)` on stderr and carries a `round_budget`
   object (`max_rounds`, `rounds_used`, `reviewed_heads`, `spent`,
@@ -150,8 +169,11 @@ an errored run adds none. GitHub and GitLab count the same way.
   decides the next step`, adds a `## Round budget` section to the archive
   comment and, when posting, fires one `round_budget_exhausted` dossier
   through the escalation routine (the same seam as the proposed-finding
-  escalation; nothing fires without the routine settings). A replay
-  never fires; a later push that is still blocking fires again.
+  escalation; nothing fires without the routine settings). It fires
+  only after the run's ledger row is stored and the archive published,
+  so a retry at the same head never fires a second one; a dry run fires
+  nothing. A replay never fires; a later push that is still blocking
+  fires again.
 - `review fix` reads the same count before it plans a fix. Once the
   budget is spent it plans and pushes nothing, changes no finding's
   state, prints `round_budget_exhausted: true` with the sentence above as
@@ -160,8 +182,12 @@ an errored run adds none. GitHub and GitLab count the same way.
   unknown count for a free round.
 - The review keeps running on every push: the budget stops the Coder,
   not the review, and does not change the merge gate. The Coder's own
-  cap (`MAX_CODER_ROUNDS`, its pushes only) still applies; the first to
-  fire stops it.
+  cap (`MAX_CODER_ROUNDS = 3`, its own pushes only) still applies; the
+  first to fire stops it. With the defaults the Coder's cap fires first
+  on a pull request only the Coder pushes to; the budget is what stops a
+  pull request where people or other agents push too, and a
+  `max_rounds` below 3 makes it fire first. Folding the two caps into one
+  is a separate spec.
 
 ## What starts a review and what re-arms a merge
 

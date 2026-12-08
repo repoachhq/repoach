@@ -1,10 +1,12 @@
 """SP-REVIEW-ROUND-BUDGET: a pull request gets a bounded number of fix rounds.
 
 A fix round is a push a review then reviewed: the count is the distinct
-heads of the pull request's completed review runs in the ledger, minus
-the opening review. ``[review].max_rounds`` (default 4) bounds it; once
-spent the Coder pushes nothing, and the review that first finds it spent
-with blocking findings left fires one named dossier.
+reviewed heads, minus the opening review. The heads come from the ledger
+united with the bot's archive comment (0.3 D1b), since a CI job starts
+from an empty ledger. ``[review].max_rounds`` (default 4) is read at the
+pull request's base (0.3 D2b), never from its checkout; once spent the
+Coder pushes nothing, and the review that first finds it spent with
+blocking findings left fires one named dossier, after its run is stored.
 """
 
 from __future__ import annotations
@@ -20,7 +22,8 @@ import pytest
 import typer
 
 from repoach.cli import review_cmds
-from repoach.forge import Diff, PullRequest
+from repoach.forge import ARCHIVE_MARKER, Comment, Diff, PullRequest
+from repoach.forge.github import GhResult
 from repoach.project.config import ConfigError, ProjectConfig, parse_project_config
 from repoach.review import coder_findings, coder_loop
 from repoach.review.coder_findings import CoderFindingsResult, run_coder_fix_from_findings
@@ -39,14 +42,18 @@ from repoach.review.findings import (
 from repoach.review.notifier import RoutineFireResult
 from repoach.review.orchestrator import ReviewTeamOrchestrator
 from repoach.review.refuter import JudgingReport
+from repoach.review.report import archive_json
 from repoach.review.reviewer import BotRole, ReviewVerdict
 from repoach.review.round_budget import (
+    ARCHIVE_HEADS_MAX,
     DEFAULT_MAX_ROUNDS,
+    archive_heads,
     assess_round_budget,
     fetch_reviewed_heads,
+    read_max_rounds,
     read_round_budget,
 )
-from tests.unit.test_review_team import _outcome, _StubGitHubForge, _StubReviewer
+from tests.unit.test_review_team import _BOT, _outcome, _StubGitHubForge, _StubReviewer
 
 _PR = 8
 
@@ -69,16 +76,98 @@ def _store_run(db: Path, head: str, *, run_id: str = "") -> None:
     )
 
 
-def _project(root: Path, body: str) -> Path:
-    """A git repository of its own with ``repoach.toml``, so it is its project root."""
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _based_repo(root: Path, *, base: str | None, head: str) -> Path:
+    """A repository whose ``develop`` holds ``base`` and whose checked-out PR branch holds ``head``.
+
+    ``base`` None means the base has no ``repoach.toml`` at all.
+    """
     root.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
-    (root / "repoach.toml").write_text(body, encoding="utf-8")
+    _git(root, "init", "-q", "-b", "develop")
+    (root / "README").write_text("base\n", encoding="utf-8")
+    if base is not None:
+        (root / "repoach.toml").write_text(base, encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "base")
+    _git(root, "checkout", "-q", "-b", "feat/x")
+    (root / "repoach.toml").write_text(head, encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "head")
     return root
 
 
-def _config_root(tmp_path: Path, body: str) -> Path:
-    return _project(tmp_path / "cfg", body)
+def _archive_comment(heads: list[str], *, author: str = _BOT, cid: int = 1) -> dict:
+    """The bot's archive comment; id 1 is the id the stubbed forge's archive writes return."""
+    payload = {"pr_number": _PR, "round_budget": {"reviewed_heads": heads}}
+    body = (
+        f"{ARCHIVE_MARKER}\n# Review\n\n### Repoach review archive\n\n"
+        f"<details>\n<summary>Full TeamOutcome (JSON)</summary>\n\n"
+        f"```json\n{archive_json(payload)}\n```\n\n</details>\n"
+    )
+    return {"id": cid, "body": body, "user": {"login": author}}
+
+
+class _BudgetForge(_StubGitHubForge):
+    """The stubbed GitHub forge on a PR against ``develop``, with conversation comments.
+
+    ``comments`` are the PR's issue comments as the API lists them;
+    ``listing_fails`` makes that listing answer HTTP 502.
+    """
+
+    def __init__(self, *, comments: list[dict] | None = None, listing_fails: bool = False) -> None:
+        super().__init__()
+        self.issue_comments = comments or []
+        self.listing_fails = listing_fails
+
+    def _run(self, args: list[str], *, input_data: str | None = None) -> GhResult:
+        if args[:2] == ["pr", "view"]:
+            payload = {"headRefName": "feat/x", "baseRefName": "develop", "state": "OPEN"}
+            return GhResult(0, json.dumps(payload), "", argv=args)
+        if args[:3] == ["api", "--paginate", "--slurp"] and args[3].endswith(
+            f"/issues/{_PR}/comments"
+        ):
+            if self.listing_fails:
+                return GhResult(1, "", "HTTP 502: Bad Gateway", argv=args)
+            return GhResult(0, json.dumps([self.issue_comments]), "", argv=args)
+        return super()._run(args, input_data=input_data)
+
+
+class _WideMarkerTrustForge:
+    """A forge whose marker lookup admits a login beside the bot (a role widened for the marker).
+
+    The real forges trust only the bot for ``ARCHIVE_MARKER`` today; this
+    one returns the marked comment whoever wrote it, so the budget's own
+    author check is what keeps it out.
+    """
+
+    def __init__(self, comment: Comment) -> None:
+        self._comment = comment
+
+    def find_marked_comment(self, number: int, marker: str) -> Comment | None:
+        return self._comment if marker == ARCHIVE_MARKER else None
+
+    def is_trusted_author(self, comment: Comment) -> bool:
+        return comment.author == _BOT
 
 
 def test_counts_distinct_heads(tmp_path: Path) -> None:
@@ -141,11 +230,11 @@ def test_opening_review_is_not_a_round() -> None:
 def test_max_rounds_default(tmp_path: Path) -> None:
     assert DEFAULT_MAX_ROUNDS == 4
     assert ProjectConfig().review.max_rounds == 4
-    parsed = parse_project_config("[review]\nmax_rounds = 7\n", tmp_path / "repoach.toml")
-    assert parsed.review.max_rounds == 7
+    parsed = parse_project_config("[review]\nmax_rounds = 100\n", tmp_path / "repoach.toml")
+    assert parsed.review.max_rounds == 100
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "true", '"4"', "2.5"])
+@pytest.mark.parametrize("value", ["0", "-1", "101", "true", '"4"', "2.5"])
 def test_max_rounds_refuses(tmp_path: Path, value: str) -> None:
     with pytest.raises(ConfigError) as exc:
         parse_project_config(f"[review]\nmax_rounds = {value}\n", tmp_path / "repoach.toml")
@@ -162,18 +251,80 @@ def test_approved_head_is_not_exhausted() -> None:
     assert budget.lines() == ["round budget: 5 of 4 fix rounds used ([review].max_rounds)"]
 
 
+def test_archive_heads_are_bounded() -> None:
+    heads = [_sha(n) for n in range(1, 151)]
+
+    budget = assess_round_budget(heads, head_sha=_sha(151), max_rounds=100, blocking=True)
+    again = assess_round_budget(
+        budget.reviewed_heads, head_sha=_sha(152), max_rounds=100, blocking=True
+    )
+
+    assert ARCHIVE_HEADS_MAX == 101
+    assert budget.rounds_used == 150
+    assert len(budget.reviewed_heads) == ARCHIVE_HEADS_MAX
+    assert budget.reviewed_heads[-1] == _sha(151)
+    assert budget.reviewed_heads[0] == _sha(51)
+    assert again.rounds_used == 101
+    assert again.spent is True
+
+
 def test_unreadable_ledger_is_an_unknown_budget(tmp_path: Path) -> None:
     db = tmp_path / "f.db"
     db.mkdir()
 
     budget = read_round_budget(
-        db, _PR, head_sha=_sha(1), config_root=_config_root(tmp_path, ""), blocking=True
+        db,
+        _PR,
+        head_sha=_sha(1),
+        forge=_BudgetForge(),
+        root=tmp_path,
+        base=None,
+        blocking=True,
     )
 
     assert budget.rounds_used is None
+    assert budget.max_rounds == DEFAULT_MAX_ROUNDS
     assert budget.spent is True
     assert budget.exhausted is False
     assert budget.lines()[0].startswith("round budget: unknown (")
+
+
+def test_max_rounds_is_read_at_the_base(tmp_path: Path) -> None:
+    repo = _based_repo(
+        tmp_path / "repo", base="[review]\nmax_rounds = 2\n", head="[review]\nmax_rounds = 99\n"
+    )
+
+    budget = read_round_budget(
+        tmp_path / "f.db",
+        _PR,
+        head_sha=_sha(1),
+        forge=_BudgetForge(),
+        root=repo,
+        base="develop",
+        blocking=True,
+    )
+
+    assert read_max_rounds(repo, "develop") == 2
+    assert read_max_rounds(repo, "HEAD") == 99
+    assert budget.max_rounds == 2
+
+
+@pytest.mark.parametrize(
+    ("base_body", "base"),
+    [
+        (None, "develop"),
+        ("[review]\nmax_rounds = 0\n", "develop"),
+        ("not = [valid", "develop"),
+        ("[review]\nmax_rounds = 2\n", None),
+        ("[review]\nmax_rounds = 2\n", "no-such-branch"),
+    ],
+)
+def test_base_without_config_is_the_default(
+    tmp_path: Path, base_body: str | None, base: str | None
+) -> None:
+    repo = _based_repo(tmp_path / "repo", base=base_body, head="[review]\nmax_rounds = 99\n")
+
+    assert read_max_rounds(repo, base) == DEFAULT_MAX_ROUNDS
 
 
 def _review_team(
@@ -230,13 +381,27 @@ def _budget_dossiers(fired: list[dict]) -> list[dict]:
     return [p for p in fired if p.get("kind") == "round_budget_exhausted"]
 
 
-def _orchestrator(db: Path, head: str, config_root: Path) -> ReviewTeamOrchestrator:
+def _repo(tmp_path: Path, max_rounds: int | None) -> Path:
+    """The PR's checkout: its own ``repoach.toml`` says 99, the base says ``max_rounds``."""
+    base = None if max_rounds is None else f"[review]\nmax_rounds = {max_rounds}\n"
+    return _based_repo(tmp_path / "repo", base=base, head="[review]\nmax_rounds = 99\n")
+
+
+def _orchestrator(
+    db: Path,
+    head: str,
+    repo: Path,
+    *,
+    forge: _BudgetForge | None = None,
+    post: bool = True,
+) -> ReviewTeamOrchestrator:
     return ReviewTeamOrchestrator(
-        forge=_StubGitHubForge(),
+        forge=forge or _BudgetForge(),
         db_path=db,
-        post_to_github=True,
+        post_to_github=post,
         head_sha=head,
-        config_root=config_root,
+        repo_root=repo,
+        config_root=repo,
     )
 
 
@@ -246,9 +411,8 @@ def test_review_fires_once_when_exhausted(tmp_path: Path, monkeypatch: pytest.Mo
     _store_run(db, _sha(1))
     _store_run(db, _sha(2))
     _open_blocker(db, _sha(3))
-    config_root = _config_root(tmp_path, "[review]\nmax_rounds = 2\n")
 
-    team = _orchestrator(db, _sha(3), config_root).review_pr(pr_number=_PR)
+    team = _orchestrator(db, _sha(3), _repo(tmp_path, 2)).review_pr(pr_number=_PR)
 
     dossiers = _budget_dossiers(fired)
     assert len(dossiers) == 1
@@ -268,15 +432,16 @@ def test_replay_never_fires(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     _store_run(db, _sha(1))
     _store_run(db, _sha(2))
     _open_blocker(db, _sha(3))
-    config_root = _config_root(tmp_path, "[review]\nmax_rounds = 2\n")
-    _orchestrator(db, _sha(3), config_root).review_pr(pr_number=_PR)
+    repo = _repo(tmp_path, 2)
+    _orchestrator(db, _sha(3), repo).review_pr(pr_number=_PR)
 
-    replayed = _orchestrator(db, _sha(3), config_root).review_pr(pr_number=_PR)
+    replayed = _orchestrator(db, _sha(3), repo).review_pr(pr_number=_PR)
 
     assert replayed.cached is True
     assert len(_budget_dossiers(fired)) == 1
     assert replayed.round_budget is not None
     assert replayed.round_budget.rounds_used == 2
+    assert replayed.round_budget.max_rounds == 2
     assert replayed.round_budget.exhausted is True
 
 
@@ -288,7 +453,7 @@ def test_review_within_budget_fires_nothing(
     _store_run(db, _sha(1))
     _open_blocker(db, _sha(2))
 
-    team = _orchestrator(db, _sha(2), _config_root(tmp_path, "")).review_pr(pr_number=_PR)
+    team = _orchestrator(db, _sha(2), _repo(tmp_path, None)).review_pr(pr_number=_PR)
 
     assert _budget_dossiers(fired) == []
     assert team.round_budget is not None
@@ -302,16 +467,9 @@ def test_archive_names_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     _store_run(db, _sha(1))
     _store_run(db, _sha(2))
     _open_blocker(db, _sha(3))
-    forge = _StubGitHubForge()
-    orch = ReviewTeamOrchestrator(
-        forge=forge,
-        db_path=db,
-        post_to_github=True,
-        head_sha=_sha(3),
-        config_root=_config_root(tmp_path, "[review]\nmax_rounds = 2\n"),
-    )
+    forge = _BudgetForge()
 
-    orch.review_pr(pr_number=_PR)
+    _orchestrator(db, _sha(3), _repo(tmp_path, 2), forge=forge).review_pr(pr_number=_PR)
 
     bodies = [call["body"] for call in forge.archive_calls]
     assert any("## Round budget" in body for body in bodies)
@@ -320,6 +478,150 @@ def test_archive_names_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         for body in bodies
     )
     assert any('"round_budget"' in body for body in bodies)
+
+
+def test_archive_heads_count_with_an_empty_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _open_blocker(db, _sha(3))
+    forge = _BudgetForge(comments=[_archive_comment([_sha(1), _sha(2)])])
+
+    team = _orchestrator(db, _sha(3), _repo(tmp_path, 2), forge=forge).review_pr(pr_number=_PR)
+
+    assert team.round_budget is not None
+    assert team.round_budget.rounds_used == 2
+    assert team.round_budget.exhausted is True
+    assert [d["head_sha"] for d in _budget_dossiers(fired)] == [_sha(3)]
+    written = [call["body"] for call in forge.archive_calls]
+    assert written
+    assert all(_sha(1) in body and _sha(2) in body and _sha(3) in body for body in written)
+
+
+def test_archive_by_another_author_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _open_blocker(db, _sha(3))
+    forged = _archive_comment([_sha(1), _sha(2)], author="mallory", cid=400)
+    forge = _BudgetForge(comments=[forged])
+
+    team = _orchestrator(db, _sha(3), _repo(tmp_path, 2), forge=forge).review_pr(pr_number=_PR)
+    budget = read_round_budget(
+        tmp_path / "empty.db",
+        _PR,
+        head_sha=_sha(3),
+        forge=forge,
+        root=tmp_path,
+        base=None,
+        blocking=True,
+    )
+
+    wider = _WideMarkerTrustForge(
+        Comment(id=1, author="merge-identity", body=_archive_comment([_sha(1)])["body"])
+    )
+    own = _WideMarkerTrustForge(
+        Comment(id=1, author=_BOT, body=_archive_comment([_sha(1)])["body"])
+    )
+
+    assert team.round_budget is not None
+    assert team.round_budget.rounds_used == 0
+    assert _budget_dossiers(fired) == []
+    assert budget.rounds_used == 0
+    assert budget.archive_read is True
+    assert archive_heads(wider, _PR) == []
+    assert archive_heads(own, _PR) == [_sha(1)]
+
+
+def test_unread_archive_is_not_rewritten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _store_run(db, _sha(1))
+    _open_blocker(db, _sha(2))
+    forge = _BudgetForge(listing_fails=True)
+
+    budget = read_round_budget(
+        db, _PR, head_sha=_sha(2), forge=forge, root=tmp_path, base=None, blocking=True
+    )
+    orch = _orchestrator(db, _sha(2), _repo(tmp_path, 2), forge=forge)
+    team = orch.review_pr(pr_number=_PR)
+    assert team.round_budget is not None
+    unread = team.round_budget
+    forge.listing_fails = False
+    orch._upsert_archive_comment(team)
+    skipped = list(forge.archive_calls)
+    team.round_budget = unread.model_copy(update={"archive_read": True})
+    orch._upsert_archive_comment(team)
+
+    assert budget.archive_read is False
+    assert budget.rounds_used is None
+    assert budget.spent is True
+    assert unread.archive_read is False
+    assert skipped == []
+    assert len(forge.archive_calls) == 1
+
+
+def test_unstored_run_fires_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _store_run(db, _sha(1))
+    _store_run(db, _sha(2))
+    _open_blocker(db, _sha(3))
+    repo = _repo(tmp_path, 2)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TRIGGER refuse_runs BEFORE INSERT ON pr_review_runs "
+            "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        )
+
+    unstored = _orchestrator(db, _sha(3), repo).review_pr(pr_number=_PR)
+    assert _budget_dossiers(fired) == []
+    assert unstored.round_budget is not None
+    assert unstored.round_budget.rounds_used == 1
+    assert _sha(3) not in unstored.round_budget.reviewed_heads
+
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TRIGGER refuse_runs")
+    _orchestrator(db, _sha(3), repo).review_pr(pr_number=_PR)
+    _orchestrator(db, _sha(3), repo).review_pr(pr_number=_PR)
+
+    assert [d["head_sha"] for d in _budget_dossiers(fired)] == [_sha(3)]
+
+
+def test_new_blocking_head_fires_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _store_run(db, _sha(1))
+    _open_blocker(db, _sha(2))
+    repo = _repo(tmp_path, 1)
+
+    _orchestrator(db, _sha(2), repo).review_pr(pr_number=_PR)
+    _open_blocker(db, _sha(3))
+    _orchestrator(db, _sha(3), repo).review_pr(pr_number=_PR)
+
+    dossiers = _budget_dossiers(fired)
+    assert [d["head_sha"] for d in dossiers] == [_sha(2), _sha(3)]
+    assert [d["rounds_used"] for d in dossiers] == [1, 2]
+
+
+def test_dry_run_fires_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _store_run(db, _sha(1))
+    _store_run(db, _sha(2))
+    _open_blocker(db, _sha(3))
+    forge = _BudgetForge()
+
+    team = _orchestrator(db, _sha(3), _repo(tmp_path, 2), forge=forge, post=False).review_pr(
+        pr_number=_PR
+    )
+
+    assert team.round_budget is not None
+    assert team.round_budget.exhausted is True
+    assert fired == []
+    assert forge.archive_calls == []
 
 
 def _settings(db: Path) -> SimpleNamespace:
@@ -338,23 +640,32 @@ def _forge_at(head: str) -> MagicMock:
         number=_PR, base_ref="develop", head_ref="feat/x", state="open", head_sha=head
     )
     forge.diff.return_value = Diff(text="diff")
+    forge.find_marked_comment.return_value = None
     return forge
 
 
-@pytest.mark.usefixtures("base_resolves")
+def _coder_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, db: Path, repo: Path, head: str
+) -> tuple[CoderFindingsResult, MagicMock]:
+    monkeypatch.setattr(coder_loop, "fetch_ci_status", lambda *a, **k: (coder_loop.CI_GREEN, []))
+    monkeypatch.setattr(coder_findings, "get_settings", lambda: _settings(db))
+    coder = MagicMock()
+    res = run_coder_fix_from_findings(
+        _PR, forge=_forge_at(head), repo_root=repo, coder=coder, db_path=db
+    )
+    return res, coder
+
+
 def test_coder_refuses_when_spent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db = tmp_path / "f.db"
     for n in range(1, 5):
         _store_run(db, _sha(n))
     _open_blocker(db, _sha(4))
-    repo = _project(tmp_path / "repo", "[review]\nmax_rounds = 3\n")
-    monkeypatch.setattr(coder_loop, "fetch_ci_status", lambda *a, **k: (coder_loop.CI_GREEN, []))
-    monkeypatch.setattr(coder_findings, "get_settings", lambda: _settings(db))
-    coder = MagicMock()
-
-    res = run_coder_fix_from_findings(
-        _PR, forge=_forge_at(_sha(4)), repo_root=repo, coder=coder, db_path=db
+    repo = _based_repo(
+        tmp_path / "repo", base="[review]\nmax_rounds = 3\n", head="[review]\nmax_rounds = 3\n"
     )
+
+    res, coder = _coder_run(tmp_path, monkeypatch, db=db, repo=repo, head=_sha(4))
 
     coder.respond_to_findings.assert_not_called()
     assert res.pushed is False
@@ -367,20 +678,35 @@ def test_coder_refuses_when_spent(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert len(fetch_findings(db, _PR, status=FindingStatus.OPEN)) == 1
 
 
+def test_coder_reads_max_rounds_at_the_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "f.db"
+    for n in range(1, 5):
+        _store_run(db, _sha(n))
+    _open_blocker(db, _sha(4))
+    repo = _based_repo(
+        tmp_path / "repo", base="[review]\nmax_rounds = 3\n", head="[review]\nmax_rounds = 99\n"
+    )
+
+    res, coder = _coder_run(tmp_path, monkeypatch, db=db, repo=repo, head=_sha(4))
+
+    coder.respond_to_findings.assert_not_called()
+    assert res.round_budget_exhausted is True
+    assert res.no_op_reason is not None
+    assert "3 of 3 fix rounds used ([review].max_rounds = 3)" in res.no_op_reason
+
+
 @pytest.mark.usefixtures("base_resolves")
 def test_coder_refuses_when_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db = tmp_path / "f.db"
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE pr_review_runs (id INTEGER PRIMARY KEY, pr_number INTEGER)")
     _open_blocker(db, _sha(1))
-    repo = _project(tmp_path / "repo", "")
-    monkeypatch.setattr(coder_loop, "fetch_ci_status", lambda *a, **k: (coder_loop.CI_GREEN, []))
-    monkeypatch.setattr(coder_findings, "get_settings", lambda: _settings(db))
-    coder = MagicMock()
+    repo = tmp_path / "repo"
+    repo.mkdir()
 
-    res = run_coder_fix_from_findings(
-        _PR, forge=_forge_at(_sha(1)), repo_root=repo, coder=coder, db_path=db
-    )
+    res, coder = _coder_run(tmp_path, monkeypatch, db=db, repo=repo, head=_sha(1))
 
     coder.respond_to_findings.assert_not_called()
     assert res.round_budget_exhausted is True

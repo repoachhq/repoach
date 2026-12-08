@@ -96,6 +96,7 @@ from .base_ref import (
     origin_fetcher,
     reader_of,
     require_forge_pr_base,
+    require_pr_base,
 )
 from .diff_scoper import scope_diff
 from .finding_post_record import pair_posted, record_posted_comments, split_already_threaded
@@ -1207,24 +1208,18 @@ class ReviewTeamOrchestrator:
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha or "")
-        team.round_budget = read_round_budget(
-            self._db_path,
-            pr_number,
-            head_sha=self._pinned_head or head_sha or "",
-            config_root=self._config_root,
-            blocking=bool(ledger_facts.open_blocking_ids),
-        )
-        if publish and team.round_budget.exhausted and team.round_budget.head_is_new:
-            self._escalate_round_budget(
-                team.round_budget,
-                pr_number=pr_number,
-                head_sha=self._pinned_head or head_sha or "",
-                open_blocking_ids=list(ledger_facts.open_blocking_ids),
-            )
-
+        blocking = bool(ledger_facts.open_blocking_ids)
+        stored = False
         if not errored_roles and recorded is not None and self._pinned_head:
-            self._store_completed_run(
+            team.round_budget = self._read_round_budget(
+                pr_number, head_sha=self._pinned_head, base=base_tip, blocking=blocking
+            )
+            stored = self._store_completed_run(
                 run_id=recorded.run_id, outcomes=outcomes, team=team, head_sha=self._pinned_head
+            )
+        if not stored:
+            team.round_budget = self._read_round_budget(
+                pr_number, head_sha="", base=base_tip, blocking=blocking
             )
 
         for outcome in outcomes:
@@ -1257,6 +1252,22 @@ class ReviewTeamOrchestrator:
                 state=state_refused.state,
                 posted_reviews=team.posted_reviews,
                 posted_comments=team.posted_comments,
+            )
+        rounds = team.round_budget
+        if (
+            publish
+            and stored
+            and state_refused is None
+            and self._pinned_head
+            and rounds is not None
+            and rounds.exhausted
+            and rounds.head_is_new
+        ):
+            self._escalate_round_budget(
+                rounds,
+                pr_number=pr_number,
+                head_sha=self._pinned_head,
+                open_blocking_ids=list(ledger_facts.open_blocking_ids),
             )
         self._refresh_open_threads(pr_number, team)
 
@@ -1299,11 +1310,16 @@ class ReviewTeamOrchestrator:
         outcomes: list[ReviewerOutcome],
         team: TeamOutcome,
         head_sha: str,
-    ) -> None:
+    ) -> bool:
         """Store the run just completed so a later run at ``head_sha`` replays it.
 
         A write failure is logged; the next run at that head then
         reviews afresh.
+
+        Returns:
+            True when the row was stored: the round-budget dossier fires
+            only then (SP-REVIEW-ROUND-BUDGET 0.3 D5), so a run whose row
+            is missing leaves the fire to the run that replaces it.
         """
         try:
             record_review_run(
@@ -1331,6 +1347,73 @@ class ReviewTeamOrchestrator:
                 message=str(exc)[:200],
                 consequence="the next review at this head runs the reviewers again",
             )
+            return False
+        return True
+
+    def _read_round_budget(
+        self, pr_number: int, *, head_sha: str, base: str | None, blocking: bool
+    ) -> RoundBudget:
+        """Read the round budget at ``head_sha`` (SP-REVIEW-ROUND-BUDGET 0.3).
+
+        ``[review].max_rounds`` comes from ``base`` (the resolved base
+        tip), never from :attr:`_config_root`, which is the pull request's
+        own checkout in CI; the reviewed heads come from this forge's
+        archive comment and the ledger.
+
+        Args:
+            pr_number: The pull request.
+            head_sha: The head to count; empty when this run's row is not stored.
+            base: The base tip; None when the base is unknown (the default applies).
+            blocking: Whether the review leaves open blocking findings.
+
+        Returns:
+            The :class:`RoundBudget`.
+        """
+        return read_round_budget(
+            self._db_path,
+            pr_number,
+            head_sha=head_sha,
+            forge=self._forge,
+            root=self._repo_root,
+            base=base,
+            blocking=blocking,
+        )
+
+    def _replayed_base_tip(self, pr_number: int) -> str | None:
+        """Resolve the base tip of a replayed run from the clone's refs, for the round budget only.
+
+        A replay fetches nothing (the fresh run at this head already
+        resolved the base, fetching it when absent), so the base is read
+        from the refs the clone holds, ``origin/<base>`` first. A forge or
+        resolution failure is logged and leaves the budget at its default
+        (never the pull request's own value).
+
+        Returns:
+            The base tip, or None.
+        """
+        try:
+            base_ref = self._forge.pull_request(pr_number).base_ref
+        except ForgeError as exc:
+            _log.warning(
+                "review_team.replay_base_unread",
+                pr_number=pr_number,
+                stderr=exc.message[:200],
+                consequence="the round budget takes its default",
+            )
+            return None
+        if not base_ref:
+            return None
+        try:
+            return require_pr_base(self._repo_root, base_ref, "HEAD").tip
+        except BaseRefUnresolvableError as exc:
+            _log.warning(
+                "review_team.replay_base_unresolved",
+                pr_number=pr_number,
+                base_ref=base_ref,
+                error=str(exc)[:200],
+                consequence="the round budget takes its default",
+            )
+            return None
 
     def _replay(self, pr_number: int, run: ReviewRun) -> TeamOutcome:
         """Return the outcome of ``run`` at its head without calling any reviewer.
@@ -1431,11 +1514,10 @@ class ReviewTeamOrchestrator:
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha)
-        team.round_budget = read_round_budget(
-            self._db_path,
+        team.round_budget = self._read_round_budget(
             pr_number,
             head_sha=head_sha,
-            config_root=self._config_root,
+            base=self._replayed_base_tip(pr_number),
             blocking=bool(facts.open_blocking_ids),
         )
         if self._post:
@@ -2636,8 +2718,11 @@ class ReviewTeamOrchestrator:
     ) -> None:
         """Fire the ``round_budget_exhausted`` dossier (SP-REVIEW-ROUND-BUDGET D5).
 
-        Called by :meth:`review_pr` only when posting, at a head no
-        completed run was stored at, with the budget exhausted. The
+        Called by :meth:`review_pr` only when posting, at a head neither
+        the ledger nor the archive had recorded, with the budget
+        exhausted, and only once this run's row is stored and the archive
+        published (0.3): a run whose row is missing fires nothing, so a
+        retry at the same head fires once, not twice. The
         warning line is logged whether or not the routine is configured;
         a fire failure is logged and never fails the review.
 
@@ -2814,7 +2899,19 @@ class ReviewTeamOrchestrator:
         machine-readable archive that survives the workflow runner —
         retrievable via ``repoach review report`` from any machine with
         PR-read access.
+
+        Its ``round_budget.reviewed_heads`` is what the next run counts
+        from (SP-REVIEW-ROUND-BUDGET 0.3 D1b); when this run could not
+        read the archive, the heads it held are missing from the team, so
+        the archive is left as it is rather than rewritten without them.
         """
+        if team.round_budget is not None and not team.round_budget.archive_read:
+            _log.warning(
+                "review_team.archive_upsert_skipped",
+                pr_number=team.pr_number,
+                reason="the archive could not be read; rewriting it would erase its reviewed heads",
+            )
+            return
         payload = team_outcome_to_dict(team)
         body_json = archive_json(payload)
         archive_appendix = (

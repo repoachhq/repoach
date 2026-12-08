@@ -459,7 +459,9 @@ def run_coder_fix_from_findings(
     hit the open blocking findings are driven to ``stuck``, a routine
     dossier fires, and no fix is attempted (the push/CI loop stops). Each
     successful push records one round. Before that, the pull request's
-    round budget (SP-REVIEW-ROUND-BUDGET) is read from the ledger: once
+    round budget (SP-REVIEW-ROUND-BUDGET) is read, ``[review].max_rounds``
+    at the resolved base tip and the reviewed heads from the bot's archive
+    comment and the ledger: once
     ``[review].max_rounds`` fix rounds were reviewed, or the count cannot
     be read, no fix is planned or pushed and ``round_budget_exhausted``
     names it; the review that found the budget exhausted already
@@ -522,7 +524,7 @@ def run_coder_fix_from_findings(
             no_op_reason=f"base={base!r}, refusing (only {integration_branch} is allowed)",
         )
 
-    require_forge_pr_base(repo, base, "HEAD", forge=forge)
+    resolved_base = require_forge_pr_base(repo, base, "HEAD", forge=forge)
     head_sha = pr.head_sha if pr is not None else ""
     required, _ = resolve_required_checks(forge, None, repo, read_forge=False)
     ci_state, failed_rows = fetch_ci_status(
@@ -547,7 +549,15 @@ def run_coder_fix_from_findings(
             reason_code=ReasonCode.NO_FIXES,
         )
 
-    budget = read_round_budget(db, pr_number, head_sha=head_sha, config_root=repo, blocking=True)
+    budget = read_round_budget(
+        db,
+        pr_number,
+        head_sha=head_sha,
+        forge=forge,
+        root=repo,
+        base=resolved_base.tip,
+        blocking=True,
+    )
     if budget.spent:
         _log.warning(
             "coder_findings.round_budget_spent",

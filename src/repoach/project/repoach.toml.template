@@ -104,9 +104,10 @@ schema = 1
 # check ["scripts/build_embeddings.py", "--check"], sources ["docs/**"].
 # generated = []
 # Fix rounds a pull request gets: pushes a review then reviewed, counted from
-# the ledger whoever pushed. Once spent with blocking findings left, the
-# Coder pushes nothing more and the review escalates by name. An integer of
-# at least 1.
+# the ledger and the bot's archive comment whoever pushed. Once spent with
+# blocking findings left, the Coder pushes nothing more and the review
+# escalates by name. An integer from 1 to 100, read from this file on the
+# pull request's base branch, never from the pull request itself.
 # max_rounds = 4
 
 [gates]
