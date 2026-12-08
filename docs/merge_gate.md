@@ -195,11 +195,16 @@ section.
   through the escalation routine (the same seam as the proposed-finding
   escalation; nothing fires without the routine settings). It fires
   only after the run's ledger row is stored and the forge accepted the
-  archive write, and only for a head the archive did not list yet: a run
-  whose archive write failed fires nothing and leaves it to the next run
-  at that head, and a run after a published archive at that head never
-  fires a second one; a dry run fires nothing. A replay never fires; a
-  later push that is still blocking fires again.
+  archive write; a dry run fires nothing. When a bot identity is known,
+  the once-per-head key is the trusted archive itself (the head is not
+  yet listed in the archive's `reviewed_heads`): a run whose archive
+  write failed fires nothing and leaves the fire to the next run at that
+  head (a CI retry, or a forced re-review on a persistent ledger), and a
+  run after a published archive at that head never fires a second one.
+  With no bot identity, the archive is not read and the key stays the
+  ledger's `head_is_new` (so on a persistent ledger a re-run at a stored
+  head does not fire even if the earlier run's archive write failed). A
+  replay never fires; a later push that is still blocking fires again.
 - `review fix` reads the same count before it plans a fix. Once the
   budget is spent it plans and pushes nothing, changes no finding's
   state, prints `round_budget_exhausted: true` with the sentence above as
