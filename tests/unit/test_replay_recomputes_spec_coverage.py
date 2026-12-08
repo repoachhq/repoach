@@ -133,6 +133,8 @@ def _repo(tmp_path: Path, status: str, *, plan: bool = False) -> tuple[Path, str
 class _Forge:
     """Serves the PR's base ref and diff paths; counts reads, refuses fetches."""
 
+    name = "github"
+
     def __init__(self) -> None:
         self.barrier = ForgeWriteBarrier()
         self.reads = 0
