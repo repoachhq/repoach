@@ -329,8 +329,12 @@ flowchart TD
   `pytest -q tests/integration/test_no_repost_at_same_head.py::test_a_replay_that_posted_the_threads_records_them_and_the_next_replay_posts_nothing`.
 - [x] AC13 (D8): `GitHubForge.post_review` returns the created comments
   of its own review only, with their lines, from the paged
-  `pulls/<N>/comments` listing —
-  `pytest -q "tests/unit/test_forge_conformance.py::test_post_review[github]"`.
+  `pulls/<N>/comments` listing, whichever page lists them; a listing
+  that fails or does not decode leaves the review posted with no
+  comments and a logged warning —
+  `pytest -q "tests/unit/test_forge_conformance.py::test_post_review[github]"`,
+  `pytest -q tests/unit/test_forge_conformance.py::test_post_review_pairs_comments_listed_on_a_later_page`,
+  `pytest -q tests/unit/test_forge_conformance.py::test_post_review_returns_no_comments_and_logs_when_the_listing_fails`.
 
 ## Open Questions
 
