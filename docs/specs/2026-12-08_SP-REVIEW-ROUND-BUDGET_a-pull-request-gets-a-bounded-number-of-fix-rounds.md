@@ -1,7 +1,7 @@
 ---
 id: SP-REVIEW-ROUND-BUDGET
 title: A pull request gets a bounded number of fix rounds, counted from the ledger, and the review escalates when they run out
-version: 0.4
+version: 0.5
 status: approved
 author: agent
 created: 2026-12-08
@@ -105,6 +105,16 @@ Measured on `develop` `48c262d`.
   always spent). A forge failure reading the archive makes the count
   unknown (D7), and that run does not rewrite the archive, so a read
   failure never erases the history.
+  **0.5 (F17, never overwrite an archive the base does not trust):** the
+  archive write (`upsert_marked_comment`) edits, and deletes the extra
+  copies of, the marked comments the *forge's* identity trusts. When a
+  marked comment that the base's identity does not trust is one the
+  forge trusts, the write would replace a comment whose heads the count
+  never read: `archive_heads` raises `ForeignArchiveError`, the count is
+  unknown (D7) and the run does not rewrite the archive. A marked comment
+  neither identity trusts (any third party on a public pull request) is
+  still ignored and logged: the write never touches it, and blocking on
+  it would let anyone freeze the review report.
 - D2 (`[review].max_rounds`): an integer from 1 to 100
   (`MAX_ROUNDS_CEILING`, 0.3), default 4; a boolean, 0, a negative
   number, a number above 100 or a non-integer is refused when
@@ -144,7 +154,28 @@ Measured on `develop` `48c262d`.
   and the Coder alike. What it does not cover (FU1): every other consumer
   of `[review].bot_username` and of the PR checkout's configuration still
   reads the PR's file, including the forge's own marker trust for every
-  other bot-signed comment and the archive write itself.
+  other bot-signed comment and the archive write itself. Nor does it
+  cover the code that runs: in repoach's own CI the `auto_fix` job checks
+  out and installs the pull request's head
+  (`.github/workflows/auto-review.yml:844-886`), so a pull request that
+  edits `src/` can neutralise the Coder-side budget; that is outside D2b
+  (which covers `repoach.toml`) and belongs to FU1/FU3 (a trusted tool
+  install).
+  **0.5 (F17, an unknown base is an unknown count):** a base that is
+  unknown is no longer the defaults for the budget. When the base
+  revision is None (the forge's `pull_request` failed, or a replay could
+  not resolve it), does not resolve in the clone, or holds a
+  `repoach.toml` that does not parse, neither `max_rounds` nor the
+  trusted bot identity is known: `BaseConfig.known` is False, the count
+  is unknown exactly like an unreadable archive (D7: `round budget:
+  unknown (base: <reason>)` on stderr and in the JSON `error`, the Coder
+  refuses to push, no dossier), the archive is not read, and the run
+  does not rewrite it (`archive_read` False). Otherwise the forge's
+  default identity would fail to recognise the real archive of a base
+  that names its own bot, and the write would replace it with the
+  ledger's heads: consumed rounds refunded. A base that resolves but has
+  no `repoach.toml` stays the defaults (that is the base's own
+  configuration).
 - D3 (exhausted): the budget is exhausted when `rounds_used ≥
   max_rounds` **and** the review at the head leaves open blocking
   findings (`ledger_facts.open_blocking_ids` non-empty). A head that the
@@ -209,7 +240,8 @@ Measured on `develop` `48c262d`.
   (<reason>)`; the Coder then refuses to push (an unknown count is not a
   free round, no silent fallback) and the review fires no dossier. 0.3:
   the configuration is no longer a failure source (D2b: the base's value
-  or the default), so `max_rounds` is always known.
+  or the default), so `max_rounds` is always known. 0.5: an unknown base
+  (D2b 0.5) is a failure source again: the count is unknown.
 - D8 (0.3, interplay with `MAX_CODER_ROUNDS`): with the defaults the
   Coder's own cap (3 of its own pushes, F5) fires before a budget of 4 on
   a pull request only the Coder pushes to; the budget is what stops a
@@ -337,6 +369,18 @@ Measured on `develop` `48c262d`.
 - `read_round_budget(...)` keeps its 0.3 signature; it reads the base
   once through `trusted_base_config` for both values.
 
+0.5 changes:
+
+- `BaseConfig.known: bool` — False when the base is None, does not
+  resolve, or its `repoach.toml` does not parse (D2b 0.5); True when the
+  file was parsed or the resolved base has none.
+- `round_budget.ForeignArchiveError(Exception)` — raised by
+  `archive_heads(forge, pr_number, *, bot_username)` when a marked
+  comment the base's identity does not trust is one
+  `forge.is_trusted_author` trusts (D1b 0.5).
+- `read_round_budget(...)`: an unknown base makes the count unknown
+  (`error` starts with `base: `), `archive_read` False, archive not read.
+
 `ReviewTeamOrchestrator._upsert_archive_comment(team) -> bool` and
 `_publish_all(...) -> bool`: whether the archive write was accepted
 (D5 0.4).
@@ -379,11 +423,19 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
   a published archive fires nothing.
 - (0.4) no bot identity (GitLab, nothing configured) → the ledger alone,
   reported on stderr, in the JSON (`source: "ledger"`) and in the archive.
+- (0.5) the base names its own bot (`bot_username` ≠ the forge default)
+  and that bot's archive lists N heads → the N heads count, on GitHub
+  and on GitLab.
+- (0.5) a marked comment the forge's identity trusts but the base's does
+  not → count unknown, the archive is not rewritten (D1b 0.5); a marked
+  comment neither trusts → ignored (0.3 line above).
 
 ### Failure scenarios
 - ledger or archive unreadable → D7; an unread archive is not rewritten.
-- base unresolvable, no `repoach.toml` at the base, or a base file that
-  does not parse → `max_rounds` = 4, logged (D2b).
+- no `repoach.toml` at a resolved base → `max_rounds` = 4, logged (D2b).
+- (0.5) base unknown (forge `pull_request` failed), unresolvable, or a
+  base file that does not parse → count unknown, archive neither read
+  nor rewritten, the Coder refuses (D2b 0.5).
 - routine settings absent → the dossier is a logged no-op, as F4.
 
 ## Architecture Impact
@@ -424,6 +476,7 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 - [ ] AC10 (0.4, D2b): `pytest -q tests/unit/test_review_round_budget.py -k "pr_config_cannot_disarm_the_review_budget or pr_config_cannot_disarm_the_coder_budget or bot_identity_is_read_at_the_base"` → green; the PR's `bot_username = "x"` and `max_rounds = 99` change nothing.
 - [ ] AC11 (0.4, D5): `pytest -q tests/unit/test_review_round_budget.py -k "failed_archive_publish_defers_the_dossier"` → green: no dossier on the failed write, one on the retry at the same head, none after.
 - [ ] AC12 (0.4, D9): `pytest -q tests/unit/test_review_round_budget.py -k "unknown_bot_identity_is_reported"` → green; `docs/merge_gate.md` tells GitLab operators to set `bot_username` on the base branch.
+- [ ] AC13 (0.5, D1b, D2b): `pytest -q tests/unit/test_review_round_budget.py -k "unknown_base_is_an_unknown_count or foreign_archive_blocks_the_rewrite or base_bot_identity_counts_end_to_end"` → green: a review whose `pull_request` fails leaves the base's bot archive untouched and reports `round budget: unknown (base: ...)`; a marked comment only the forge trusts blocks the write; a base `bot_username` ≠ the forge default counts its archive on GitHub and GitLab. AC7's `archive_by_another_author_is_ignored` now covers the third-party case only.
 
 ## Open Questions
 
@@ -451,6 +504,10 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
   `spec_sources` and `[gates]`, onto the same seam,
   `review/base_config.trusted_base_config` (and
   `trusted_bot_username`), never a second reader.
+  0.5: FU1/FU3 also owe the installed code: `auto_fix` installs the pull
+  request's head (`auto-review.yml:844-886`), so a pull request editing
+  `src/` can neutralise the Coder-side budget until the tool is installed
+  from a trusted revision.
 - FU2: fold `MAX_CODER_ROUNDS` into `[review].max_rounds` (D8), its own
   spec.
 - FU3: SP-CI-LEDGER-PERSISTS stays unimplemented; D1b no longer depends
