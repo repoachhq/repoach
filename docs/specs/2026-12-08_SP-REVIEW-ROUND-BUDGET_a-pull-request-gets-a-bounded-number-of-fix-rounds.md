@@ -1,17 +1,17 @@
 ---
 id: SP-REVIEW-ROUND-BUDGET
 title: A pull request gets a bounded number of fix rounds, counted from the ledger, and the review escalates when they run out
-version: 0.1
+version: 0.2
 status: approved
 author: agent
 created: 2026-12-08
 updated: 2026-12-08
 
 owns:
-  code: [src/repoach/review/round_budget.py, tests/unit/test_review_round_budget.py]
+  code: [src/repoach/review/round_budget.py]
   resources: []
 
-depends_on: [SP-FINDINGS-INIT-RACE]
+depends_on: [SP-FINDINGS-INIT-RACE, SP-UNIVERSAL-PROJECT-CONFIG]
 provides_to: []
 
 constraints:
@@ -147,19 +147,27 @@ Measured on `develop` `48c262d`.
 
 `src/repoach/review/round_budget.py`:
 
-- `DEFAULT_MAX_ROUNDS: int = 4`
+- `DEFAULT_MAX_ROUNDS: int = 4` (defined beside `ReviewSection` in
+  `project/config.py`, re-exported; `round_budget.py` imports the config,
+  never the reverse)
 - `fetch_reviewed_heads(db_path: Path, pr_number: int) -> list[str]` —
   distinct heads of the pull request's completed runs, oldest first.
-- `RoundBudget` (Pydantic, frozen): `max_rounds: int`, `rounds_used: int
-  | None`, `reviewed_heads: list[str]`, `blocking: bool`, `error: str`;
+- `RoundBudget` (Pydantic, frozen): `max_rounds: int | None` (None when
+  `repoach.toml` could not be read), `rounds_used: int | None`,
+  `reviewed_heads: list[str]`, `head_is_new: bool` (no completed run was
+  stored at the head before: the D5 fire condition), `blocking: bool`,
+  `error: str`;
   properties `spent` (`rounds_used is None or rounds_used ≥ max_rounds`:
   what the Coder refuses on) and `exhausted` (`rounds_used` known, `≥
   max_rounds`, and `blocking`: what the review escalates on); methods
-  `as_json()`, `lines()`.
+  `as_json()`, `lines()`, `exhausted_line()` (the sentence of D6, or the
+  unknown one of D7).
 - `assess_round_budget(reviewed_heads: list[str], *, head_sha: str,
   max_rounds: int, blocking: bool) -> RoundBudget` — pure.
-- `read_round_budget(db_path, pr_number, *, head_sha, max_rounds,
-  blocking) -> RoundBudget` — reads, never raises (D7).
+- `read_round_budget(db_path, pr_number, *, head_sha, config_root,
+  blocking) -> RoundBudget` — reads `[review].max_rounds` from
+  `config_root` and the heads from the ledger; never raises (D7: a
+  configuration or ledger failure is an unknown budget).
 - `round_budget_dossier(budget, *, pr_number, head_sha,
   open_blocking_ids) -> dict[str, object]`.
 
@@ -191,6 +199,11 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
 ## Architecture Impact
 - Adds dependency: SP-REVIEW-ROUND-BUDGET -> SP-FINDINGS-INIT-RACE
   (`round_budget.py` reads `pr_review_runs` through `findings.py`).
+- Adds dependency (0.2): SP-REVIEW-ROUND-BUDGET -> SP-UNIVERSAL-PROJECT-CONFIG
+  (`round_budget.py` reads `[review].max_rounds` through `load_project_config`).
+- 0.2: the test file `tests/unit/test_review_round_budget.py` is not owned:
+  it drives the orchestrator and the Coder end to end, and owning it would
+  declare every module it imports as an edge of this component.
 - The orchestrator, the Coder, the report and the project config call
   `round_budget.py`; those files belong to older specs and gain one call
   site each. No table, no cycle.
