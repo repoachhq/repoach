@@ -1,0 +1,248 @@
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC1, AC2 — the verdicts safe_merge dispatches on.
+
+The payloads are the shapes ``repoach review gate`` prints
+(``src/repoach/cli/review_cmds.py``) and ``gh pr view --json
+state,mergedAt,mergeCommit,mergedBy`` returns.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+
+import pytest
+
+from repoach.review.safe_merge_verdict import facts_line, gate_verdict, main, pr_state_verdict
+
+_HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+_EVALUATED_FACTS: dict[str, object] = {
+    "ci_green": True,
+    "open_blocking_findings": 0,
+    "spec_coverage": "not_applicable",
+    "spec_covered": True,
+    "spec_coverage_known": True,
+    "review_complete": True,
+    "review_integrity_known": True,
+    "unresolved_threads": 0,
+    "threads_read": True,
+}
+
+_UNKNOWN_FACTS: dict[str, object] = {
+    "ci_green": False,
+    "open_blocking_findings": 0,
+    "spec_coverage": "not_applicable",
+    "spec_covered": False,
+    "spec_coverage_known": False,
+    "review_complete": False,
+    "review_integrity_known": False,
+    "unresolved_threads": 0,
+    "threads_read": False,
+}
+
+
+def _payload(outcome: str, *, merge: bool, reasons: list[str], facts: dict[str, object]) -> str:
+    return json.dumps(
+        {
+            "pr_number": 396,
+            "outcome": outcome,
+            "head_sha": _HEAD,
+            "merge": merge,
+            "reasons": reasons,
+            "facts": facts,
+        }
+    )
+
+
+def _shown_facts(line: str) -> dict[str, object]:
+    return json.loads(line.split("facts=", 1)[1])
+
+
+def test_satisfied_payload_is_merge_ready_with_its_facts() -> None:
+    verdict = gate_verdict(
+        _payload("APPROVE", merge=True, reasons=[], facts=_EVALUATED_FACTS), 0, pr_number=396
+    )
+
+    assert verdict.word == "merge-ready"
+    assert verdict.lines[0].startswith(f"  head={_HEAD[:12]}")
+    shown = _shown_facts(verdict.lines[0])
+    assert shown == {
+        "ci_green": True,
+        "open_blocking_findings": 0,
+        "spec_coverage": "not_applicable",
+        "spec_covered": True,
+        "review_complete": True,
+        "unresolved_threads": 0,
+    }
+
+
+def test_already_merged_payload_names_the_reason_and_prints_facts_unknown() -> None:
+    reason = "ALREADY_MERGED: #396 is already merged into 'develop'"
+    verdict = gate_verdict(
+        _payload("ALREADY_MERGED", merge=False, reasons=[reason], facts=_UNKNOWN_FACTS),
+        0,
+        pr_number=396,
+    )
+
+    assert verdict.word == "already-merged"
+    assert verdict.lines[0] == f"PR #396 already merged ({reason})"
+    shown = _shown_facts(verdict.lines[1])
+    assert set(shown.values()) == {"unknown"}
+    assert "false" not in verdict.lines[1]
+
+
+def test_refused_payload_lists_its_reasons() -> None:
+    verdict = gate_verdict(
+        _payload(
+            "SKIP_CI_RED",
+            merge=False,
+            reasons=["ci not green", "1 unresolved review thread(s)"],
+            facts={**_EVALUATED_FACTS, "ci_green": False, "unresolved_threads": 1},
+        ),
+        5,
+        pr_number=396,
+    )
+
+    assert verdict.word == "refused"
+    assert verdict.lines[:2] == ["    - ci not green", "    - 1 unresolved review thread(s)"]
+    shown = _shown_facts(verdict.lines[2])
+    assert shown["ci_green"] is False
+    assert shown["unresolved_threads"] == 1
+
+
+def test_stale_head_payload_is_refused_with_every_fact_unknown() -> None:
+    verdict = gate_verdict(
+        _payload(
+            "SKIP_STALE_HEAD",
+            merge=False,
+            reasons=["stale head: api=aaa remote=bbb"],
+            facts=_UNKNOWN_FACTS,
+        ),
+        5,
+        pr_number=396,
+    )
+
+    assert verdict.word == "refused"
+    assert verdict.lines[0] == "    - stale head: api=aaa remote=bbb"
+    assert set(_shown_facts(verdict.lines[1]).values()) == {"unknown"}
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_garbage_json_is_unevaluable(rc: int) -> None:
+    assert gate_verdict("not json {", rc, pr_number=396).word == "unevaluable"
+
+
+def test_garbage_json_with_exit_5_is_refused_with_the_raw_output() -> None:
+    verdict = gate_verdict("Traceback: boom", 5, pr_number=396)
+
+    assert verdict.word == "refused"
+    assert verdict.lines == ["Traceback: boom"]
+
+
+def test_exit_zero_without_merge_true_is_unevaluable() -> None:
+    verdict = gate_verdict(
+        _payload("SKIP_CI_RED", merge=False, reasons=["ci not green"], facts=_EVALUATED_FACTS),
+        0,
+        pr_number=396,
+    )
+
+    assert verdict.word == "unevaluable"
+    assert verdict.lines == ["gate exited 0 with merge=False outcome=SKIP_CI_RED"]
+
+
+def test_merge_true_with_a_failing_exit_code_is_unevaluable() -> None:
+    verdict = gate_verdict(
+        _payload("APPROVE", merge=True, reasons=[], facts=_EVALUATED_FACTS), 1, pr_number=396
+    )
+
+    assert verdict.word == "unevaluable"
+
+
+def test_unread_facts_of_an_evaluated_gate_are_unknown() -> None:
+    line = facts_line(
+        {
+            "outcome": "APPROVE",
+            "head_sha": _HEAD,
+            "facts": {
+                **_EVALUATED_FACTS,
+                "spec_covered": False,
+                "spec_coverage_known": False,
+                "unresolved_threads": 0,
+                "threads_read": False,
+            },
+        }
+    )
+
+    shown = _shown_facts(line)
+    assert shown["spec_covered"] == "unknown"
+    assert shown["unresolved_threads"] == "unknown"
+    assert shown["ci_green"] is True
+    assert shown["review_complete"] is True
+
+
+def test_pr_state_merged_names_actor_and_commit() -> None:
+    verdict = pr_state_verdict(
+        json.dumps(
+            {
+                "state": "MERGED",
+                "mergedAt": "2026-12-08T06:00:00Z",
+                "mergeCommit": {"oid": "abcdef1234567890"},
+                "mergedBy": {"login": "app/repoach-merge"},
+            }
+        ),
+        pr_number=396,
+    )
+
+    assert verdict.word == "already-merged"
+    assert verdict.lines == ["PR #396 already merged by app/repoach-merge at abcdef1"]
+
+
+def test_pr_state_merged_without_actor_or_commit_prints_unknown() -> None:
+    verdict = pr_state_verdict(
+        json.dumps({"state": "MERGED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}),
+        pr_number=396,
+    )
+
+    assert verdict.word == "already-merged"
+    assert verdict.lines == ["PR #396 already merged by unknown at unknown"]
+
+
+def test_pr_state_open_is_not_merged() -> None:
+    verdict = pr_state_verdict(
+        json.dumps({"state": "OPEN", "mergedAt": None, "mergeCommit": None, "mergedBy": None}),
+        pr_number=396,
+    )
+
+    assert verdict.word == "not-merged"
+
+
+@pytest.mark.parametrize("stdout", ["", "OPEN", "[]", '{"mergedAt": null}'])
+def test_pr_state_garbage_is_unevaluable(stdout: str) -> None:
+    assert pr_state_verdict(stdout, pr_number=396).word == "unevaluable"
+
+
+def test_main_prints_the_word_on_the_first_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(_payload("APPROVE", merge=True, reasons=[], facts=_EVALUATED_FACTS)),
+    )
+
+    assert main(["gate", "--pr", "396", "--rc", "0"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "merge-ready"
+    assert lines[1].startswith("  head=")
+
+
+def test_main_keeps_the_decode_warning_off_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("gh: HTTP 502"))
+
+    assert main(["pr-state", "--pr", "396"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["unevaluable", "PR state unreadable"]
+    assert "safe_merge_verdict.undecodable_output" in captured.err

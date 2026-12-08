@@ -1,0 +1,282 @@
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9 — safe_merge on a PR merged by someone else.
+
+Issue #396: ``repoach review gate`` exits 0 for an already-merged PR,
+``safe_merge.sh`` printed "pure gate satisfied — merge-ready" with facts
+the gate never read, then refused on the deleted branch as a stale head.
+
+These tests drive the real script as a subprocess, like
+``test_safe_merge_skip_review_warns.py``: only the external boundaries
+(``gh``, ``git``, ``repoach``, ``sleep``, ``scripts/ci_local.sh``) are
+fakes, scripted per test through environment variables. The verdict
+helper the script calls (``python -m repoach.review.safe_merge_verdict``)
+is the real one.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REAL_SAFE_MERGE = _REPO_ROOT / "scripts" / "safe_merge.sh"
+
+_HEAD_BRANCH = "fix/some-branch"
+_HEAD_SHA = "cafefeed0000cafefeed0000cafefeed0000cafe"
+_OTHER_SHA = "deadbeef0000deadbeef0000deadbeef0000beef"
+_MERGE_SHA = "abcdef1234567890abcdef1234567890abcdef12"
+
+_FAKE_GH = f"""#!/usr/bin/env bash
+set -euo pipefail
+printf 'gh %s\\n' "$*" >> "$FAKE_CALL_LOG"
+case "$*" in
+    "pr merge"*)
+        printf 'MERGE_FAKE_INVOKED\\n' >> "$FAKE_CALL_LOG"
+        exit 0
+        ;;
+    "pr view"*"--json state,mergedAt"*)
+        if [[ ! -f "$FAKE_PR_STATE_JSON" ]] ; then
+            echo "gh: HTTP 502" >&2
+            exit 1
+        fi
+        cat "$FAKE_PR_STATE_JSON"
+        ;;
+    "pr view"*"--json baseRefName"*)
+        echo "develop"
+        ;;
+    "pr view"*"--json state"*)
+        echo "OPEN"
+        ;;
+    "pr view"*"--json headRefName"*)
+        echo "{_HEAD_BRANCH}"
+        ;;
+    "pr view"*"--json headRefOid"*)
+        echo "{_HEAD_SHA}"
+        ;;
+    "pr view"*"--json commits"*)
+        echo '{{"commits": []}}'
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+"""
+
+_FAKE_GIT = f"""#!/usr/bin/env bash
+set -euo pipefail
+printf 'git %s\\n' "$*" >> "$FAKE_CALL_LOG"
+case "$1" in
+    symbolic-ref)
+        echo "{_HEAD_BRANCH}"
+        ;;
+    ls-remote)
+        if [[ -n "$FAKE_REMOTE_SHA" ]] ; then
+            printf '%s\\trefs/heads/{_HEAD_BRANCH}\\n' "$FAKE_REMOTE_SHA"
+        fi
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+"""
+
+_FAKE_REPOACH = """#!/usr/bin/env bash
+set -euo pipefail
+printf 'repoach %s\\n' "$*" >> "$FAKE_CALL_LOG"
+case "$*" in
+    "review gate"*)
+        cat "$FAKE_GATE_JSON"
+        exit "$FAKE_GATE_RC"
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+"""
+
+_FAKE_SLEEP = """#!/usr/bin/env bash
+printf 'sleep %s\\n' "$*" >> "$FAKE_CALL_LOG"
+"""
+
+_FAKE_CI_LOCAL = """#!/usr/bin/env bash
+exit 0
+"""
+
+_UNKNOWN_FACTS = {
+    "ci_green": False,
+    "open_blocking_findings": 0,
+    "spec_coverage": "not_applicable",
+    "spec_covered": False,
+    "spec_coverage_known": False,
+    "review_complete": False,
+    "review_integrity_known": False,
+    "unresolved_threads": 0,
+    "threads_read": False,
+}
+
+_SATISFIED_GATE = {
+    "pr_number": 42,
+    "outcome": "APPROVE",
+    "head_sha": _HEAD_SHA,
+    "merge": True,
+    "reasons": [],
+    "facts": {
+        **_UNKNOWN_FACTS,
+        "ci_green": True,
+        "spec_covered": True,
+        "spec_coverage_known": True,
+        "review_complete": True,
+        "review_integrity_known": True,
+        "threads_read": True,
+    },
+}
+
+_ALREADY_MERGED_GATE = {
+    "pr_number": 42,
+    "outcome": "ALREADY_MERGED",
+    "head_sha": _HEAD_SHA,
+    "merge": False,
+    "reasons": ["ALREADY_MERGED: #42 is already merged into 'develop'"],
+    "facts": _UNKNOWN_FACTS,
+}
+
+_OPEN_STATE = {"state": "OPEN", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
+_MERGED_STATE = {
+    "state": "MERGED",
+    "mergedAt": "2026-12-08T06:00:00Z",
+    "mergeCommit": {"oid": _MERGE_SHA},
+    "mergedBy": {"login": "app/repoach-merge"},
+}
+
+
+def _make_executable(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _run(
+    tmp_path: Path,
+    *,
+    gate: dict[str, object],
+    gate_rc: int = 0,
+    remote_sha: str = _HEAD_SHA,
+    pr_state: dict[str, object] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    fixture_scripts = tmp_path / "fixture_repo" / "scripts"
+    fixture_scripts.mkdir(parents=True)
+    shutil.copyfile(_REAL_SAFE_MERGE, fixture_scripts / "safe_merge.sh")
+    (fixture_scripts / "safe_merge.sh").chmod(0o755)
+    _make_executable(fixture_scripts / "ci_local.sh", _FAKE_CI_LOCAL)
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    _make_executable(fake_bin / "gh", _FAKE_GH)
+    _make_executable(fake_bin / "git", _FAKE_GIT)
+    _make_executable(fake_bin / "repoach", _FAKE_REPOACH)
+    _make_executable(fake_bin / "sleep", _FAKE_SLEEP)
+
+    gate_file = tmp_path / "gate.json"
+    gate_file.write_text(json.dumps(gate), encoding="utf-8")
+    state_file = tmp_path / "pr_state.json"
+    if pr_state is not None:
+        state_file.write_text(json.dumps(pr_state), encoding="utf-8")
+    call_log = tmp_path / "calls.log"
+    call_log.write_text("", encoding="utf-8")
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["FAKE_CALL_LOG"] = str(call_log)
+    env["FAKE_GATE_JSON"] = str(gate_file)
+    env["FAKE_GATE_RC"] = str(gate_rc)
+    env["FAKE_REMOTE_SHA"] = remote_sha
+    env["FAKE_PR_STATE_JSON"] = str(state_file)
+    result = subprocess.run(
+        [str(fixture_scripts / "safe_merge.sh"), "42"],
+        input="",
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=fixture_scripts.parent,
+        timeout=60,
+    )
+    return result, call_log.read_text(encoding="utf-8")
+
+
+def test_gate_already_merged_exits_zero_without_merging(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_ALREADY_MERGED_GATE, remote_sha="")
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "PR #42 already merged (ALREADY_MERGED: #42 is already merged into 'develop')" in out
+    assert "merge-ready" not in out
+    assert "stale head" not in out
+    assert '"ci_green": "unknown"' in out
+    assert '"ci_green": false' not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_merged_during_run_exits_zero_without_merging(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, remote_sha="", pr_state=_MERGED_STATE)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
+    assert "stale head" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_merged_just_before_the_merge_exits_zero_without_merging(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=_MERGED_STATE)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "head verified" in out
+    assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_truly_stale_head_still_refuses(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path, gate=_SATISFIED_GATE, remote_sha=_OTHER_SHA, pr_state=_OPEN_STATE
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "stale head detected — refusing to merge" in out
+    assert f"remote_head={_OTHER_SHA}" in out
+    assert "already merged" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_satisfied_gate_merges(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=_OPEN_STATE)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "pure gate satisfied — merge-ready" in out
+    assert '"ci_green": true' in out
+    assert "MERGE_FAKE_INVOKED" in calls
+
+
+def test_exit_zero_without_merge_true_fails_closed(tmp_path: Path) -> None:
+    gate = {**_SATISFIED_GATE, "outcome": "SKIP_CI_RED", "merge": False, "reasons": ["ci red"]}
+    result, calls = _run(tmp_path, gate=gate, pr_state=_OPEN_STATE)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "merge-ready" not in out
+    assert "could not evaluate the pure gate after 5 attempts (rc=0)" in out
+    assert calls.count("repoach review gate 42") == 5
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_unreadable_state_before_the_merge_refuses(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=None)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "could not re-read the state of PR #42 — refusing to merge" in out
+    assert "MERGE_FAKE_INVOKED" not in calls

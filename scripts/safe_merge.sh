@@ -20,20 +20,27 @@
 #    ``repoach review gate <N>`` re-verifies the ledger at head and
 #    decides on facts (CI green, zero blocking findings surviving
 #    re-verification, complete review, spec coverage), NOT the forgeable
-#    archive 4/4-APPROVE verdict the prior version parsed. Exit 0 →
-#    merge-ready; exit 5 → refused (reasons printed, emergency override
-#    prompt); exit 1 → could-not-evaluate, retried with exponential
-#    backoff (rate limits / network) before failing loudly. The local
-#    checkout is at the PR head (step 2), so the gate's on-disk
-#    re-verification is correct here.
+#    archive 4/4-APPROVE verdict the prior version parsed. The gate's
+#    JSON and exit code are read by ``repoach.review.safe_merge_verdict``
+#    (SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR), which names one verdict:
+#    merge-ready (exit 0 with ``merge`` true); already-merged (exit 0,
+#    outcome ALREADY_MERGED — the PR was merged by someone else, the
+#    script says so and exits 0 without merging); refused (exit 5 —
+#    reasons printed, emergency override prompt); unevaluable (anything
+#    else) — retried with exponential backoff (rate limits / network)
+#    before failing loudly. The local checkout is at the PR head (step
+#    2), so the gate's on-disk re-verification is correct here.
 # 6. Fresh-head guard (SP-AUTOMERGE-FRESH-HEAD): cross-check the API
 #    ``headRefOid`` against ``git ls-remote origin refs/heads/<head>``
-#    immediately before the merge. A mismatch aborts with both SHAs
-#    printed and NO emergency-override prompt — stale data is not
-#    overridable.
-# 7. ``gh pr merge <N> --squash --delete-branch --body-file -``, the body
-#    composed by ``repoach.conventions.squash_body`` from the PR's commits
-#    with every AI attribution line removed (SP-CONVENTIONS-GATE G9).
+#    immediately before the merge. On a mismatch the PR state is read
+#    again: a PR merged meanwhile exits 0 with the merging actor and
+#    commit named; otherwise the script aborts with both SHAs printed
+#    and NO emergency-override prompt — stale data is not overridable.
+# 7. The PR state is read once more (merged meanwhile → exit 0, no merge
+#    attempt; unreadable → refuse), then ``gh pr merge <N> --squash
+#    --delete-branch --body-file -``, the body composed by
+#    ``repoach.conventions.squash_body`` from the PR's commits with every
+#    AI attribution line removed (SP-CONVENTIONS-GATE G9).
 #
 # On any exit path (success or gate failure), the script restores the
 # original branch — your working tree returns to whatever you were on
@@ -58,7 +65,7 @@
 # (no tty, no opt-in flag) reads EOF and aborts (fails closed).
 #
 # Exit codes :
-#   0 — merged successfully.
+#   0 — merged successfully, or the PR was already merged by someone else.
 #   1 — a gate failed and the user did not authorise the override.
 #   2 — usage error.
 
@@ -137,6 +144,21 @@ cleanup_on_exit() {
 }
 trap cleanup_on_exit EXIT
 
+verdict_word() { head -n 1 <<<"$1" ; }
+verdict_lines() { tail -n +2 <<<"$1" ; }
+
+exit_already_merged() {
+    ok "$1"
+    restore_branch "$original_branch"
+    exit 0
+}
+
+pr_state_verdict() {
+    local state_json
+    state_json=$(gh pr view "$pr_number" --json state,mergedAt,mergeCommit,mergedBy) || state_json=""
+    printf '%s' "$state_json" | python -m repoach.review.safe_merge_verdict pr-state --pr "$pr_number"
+}
+
 bold "[1/7] PR base must be develop"
 base_ref=$(gh pr view "$pr_number" --json baseRefName --jq .baseRefName)
 state=$(gh pr view "$pr_number" --json state --jq .state)
@@ -199,20 +221,29 @@ else
         gate_rc=$?
         set -e
 
-        if [[ "$gate_rc" -eq 0 ]] ; then
+        if ! gate_verdict=$(printf '%s' "$gate_json" \
+                | python -m repoach.review.safe_merge_verdict gate --pr "$pr_number" --rc "$gate_rc") ; then
+            fail "could not read the pure gate verdict — refusing to merge"
+            exit 1
+        fi
+        gate_word=$(verdict_word "$gate_verdict")
+
+        if [[ "$gate_word" == "merge-ready" ]] ; then
             ok "pure gate satisfied — merge-ready"
-            printf '%s' "$gate_json" | python -c 'import json,sys
-d = json.loads(sys.stdin.read())
-print("  head="+(d.get("head_sha") or "?")[:12]+"  facts="+json.dumps(d.get("facts", {})))' 2>/dev/null || true
+            verdict_lines "$gate_verdict"
             break
         fi
 
-        if [[ "$gate_rc" -eq 5 ]] ; then
+        if [[ "$gate_word" == "already-merged" ]] ; then
+            ok "$(sed -n '2p' <<<"$gate_verdict")"
+            tail -n +3 <<<"$gate_verdict"
+            restore_branch "$original_branch"
+            exit 0
+        fi
+
+        if [[ "$gate_word" == "refused" ]] ; then
             fail "pure gate refused the merge"
-            printf '%s' "$gate_json" | python -c 'import json,sys
-d = json.loads(sys.stdin.read())
-for r in d.get("reasons", []):
-    print("    - "+r)' 2>/dev/null || printf '%s\n' "$gate_json"
+            verdict_lines "$gate_verdict"
             echo
             echo "The evidence-first gate blocks this merge. Resolve the reasons above and re-run."
             echo "Override (emergency only) ? Type 'merge' to proceed, anything else to abort."
@@ -232,7 +263,7 @@ for r in d.get("reasons", []):
             sed 's/^/    /' "$gate_err" 2>/dev/null || true
             exit 1
         fi
-        echo "  gate evaluation failed (rc=$gate_rc)" \
+        echo "  gate evaluation failed ($(verdict_lines "$gate_verdict"))" \
              "— retry $gate_attempt/$((gate_max_attempts - 1)) in ${gate_delay_s}s"
         echo "  raw capture saved to $raw_dump"
         sleep "$gate_delay_s"
@@ -245,6 +276,10 @@ bold "[6/7] fresh-head guard (SP-AUTOMERGE-FRESH-HEAD)"
 api_head=$(gh pr view "$pr_number" --json headRefOid --jq .headRefOid)
 remote_head=$(git ls-remote origin "refs/heads/$head_ref" | awk '{print $1}')
 if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote_head" ]] ; then
+    state_verdict=$(pr_state_verdict)
+    if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
+        exit_already_merged "$(verdict_lines "$state_verdict")"
+    fi
     fail "stale head detected — refusing to merge"
     echo "    api_head=$api_head"
     echo "    remote_head=$remote_head"
@@ -255,6 +290,19 @@ fi
 ok "head verified api=remote=$api_head"
 
 bold "[7/7] gh pr merge --squash"
+state_verdict=$(pr_state_verdict)
+case "$(verdict_word "$state_verdict")" in
+    already-merged)
+        exit_already_merged "$(verdict_lines "$state_verdict")"
+        ;;
+    not-merged)
+        ;;
+    *)
+        fail "could not re-read the state of PR #$pr_number — refusing to merge"
+        verdict_lines "$state_verdict"
+        exit 1
+        ;;
+esac
 if ! squash_body=$(gh pr view "$pr_number" --json commits | python -m repoach.conventions.squash_body) ; then
     fail "could not compose the squash body — refusing to merge"
     exit 1

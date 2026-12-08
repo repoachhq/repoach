@@ -1,0 +1,229 @@
+"""Verdicts ``scripts/safe_merge.sh`` dispatches on (SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR).
+
+``repoach review gate`` exits 0 both when the gate is satisfied and when
+the pull request is already merged, and a merged pull request's branch
+may be gone by the time the script checks its head. The script used to
+read every exit 0 as merge-ready and every missing branch as a stale
+head. This module reads the gate's output, or the pull request's state,
+and names one verdict word the script switches on, so every rule that
+decides lives here, under unit tests, and the shell only dispatches.
+
+Run as ``python -m repoach.review.safe_merge_verdict gate --pr <N> --rc
+<rc>`` (gate stdout on stdin) or ``... pr-state --pr <N>`` (the stdout
+of ``gh pr view --json state,mergedAt,mergeCommit,mergedBy`` on stdin).
+The first stdout line is the verdict word, the next ones are the lines
+the script prints. The exit code is 0 whatever the verdict.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from typing import Literal
+
+from pydantic import BaseModel
+
+from ..core.logging import get_logger, route_default_logs_to_stderr
+from .auto_merge import OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_LEDGER_SKEW, OUTCOME_SKIP_STALE_HEAD
+
+_log = get_logger(__name__)
+
+VerdictWord = Literal["merge-ready", "already-merged", "refused", "unevaluable"]
+StateWord = Literal["already-merged", "not-merged", "unevaluable"]
+
+GATE_REFUSED_RC = 5
+"""Exit code of ``repoach review gate`` when the gate refuses the merge."""
+
+UNKNOWN = "unknown"
+"""What a fact the gate did not read is printed as."""
+
+UNEVALUATED_OUTCOMES: frozenset[str] = frozenset(
+    {OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_STALE_HEAD, OUTCOME_SKIP_LEDGER_SKEW}
+)
+"""Gate outcomes that return before any fact is read (``_unknown_facts``).
+
+The CI outcomes (``SKIP_CI_RED`` and the like) are not in this set: they
+come from an evaluated gate whose facts are real.
+"""
+
+_FACT_KNOWN_FLAGS: dict[str, str] = {
+    "spec_covered": "spec_coverage_known",
+    "review_complete": "review_integrity_known",
+    "unresolved_threads": "threads_read",
+}
+"""A fact mapped to the flag that says whether the gate read it."""
+
+_FLAG_KEYS: frozenset[str] = frozenset(_FACT_KNOWN_FLAGS.values())
+"""The flags themselves, left out of the printed facts."""
+
+
+class SafeMergeVerdict(BaseModel):
+    """One verdict word and the lines the script prints with it.
+
+    Attributes:
+        word: The word the script dispatches on.
+        lines: Human lines, printed as they are.
+    """
+
+    word: VerdictWord | StateWord
+    lines: list[str] = []
+
+    def render(self) -> str:
+        """Return the word on the first line, then the lines."""
+        return "\n".join([self.word, *self.lines])
+
+
+def _decode_object(stdout: str) -> dict[str, object] | None:
+    """Return the JSON object in ``stdout``, or ``None`` when there is none."""
+    try:
+        decoded = json.loads(stdout)
+    except ValueError as exc:
+        _log.warning("safe_merge_verdict.undecodable_output", error=str(exc), length=len(stdout))
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def facts_line(payload: Mapping[str, object]) -> str:
+    """Return the ``head=… facts=…`` line, unread facts shown as ``unknown``.
+
+    Args:
+        payload: The decoded ``repoach review gate`` JSON.
+
+    Returns:
+        The line, with every fact ``unknown`` for an outcome that read
+        none, and a fact whose known-flag is false ``unknown`` otherwise.
+    """
+    raw_facts = payload.get("facts")
+    facts: Mapping[str, object] = raw_facts if isinstance(raw_facts, dict) else {}
+    unevaluated = payload.get("outcome") in UNEVALUATED_OUTCOMES
+    shown: dict[str, object] = {}
+    for key, value in facts.items():
+        if key in _FLAG_KEYS:
+            continue
+        flag = _FACT_KNOWN_FLAGS.get(key)
+        read = not unevaluated and (flag is None or facts.get(flag) is True)
+        shown[key] = value if read else UNKNOWN
+    head = payload.get("head_sha")
+    head_text = head[:12] if isinstance(head, str) and head else "?"
+    return f"  head={head_text}  facts={json.dumps(shown)}"
+
+
+def _first_reason(payload: Mapping[str, object]) -> str:
+    """Return the gate's first reason, or the outcome when it gave none."""
+    reasons = payload.get("reasons")
+    if isinstance(reasons, list) and reasons and isinstance(reasons[0], str):
+        return reasons[0]
+    return str(payload.get("outcome"))
+
+
+def gate_verdict(stdout: str, rc: int, *, pr_number: int) -> SafeMergeVerdict:
+    """Name what one ``repoach review gate`` run means for the merge.
+
+    Args:
+        stdout: The gate's stdout.
+        rc: The gate's exit code.
+        pr_number: The pull request, for the printed lines.
+
+    Returns:
+        ``merge-ready`` for exit 0 with ``merge`` true; ``already-merged``
+        for exit 0 with outcome ``ALREADY_MERGED``; ``refused`` for exit
+        5; ``unevaluable`` for anything else, which the script retries and
+        then fails on.
+    """
+    payload = _decode_object(stdout)
+    if rc == GATE_REFUSED_RC:
+        if payload is None:
+            return SafeMergeVerdict(word="refused", lines=[stdout])
+        reasons = payload.get("reasons")
+        listed = reasons if isinstance(reasons, list) else []
+        return SafeMergeVerdict(
+            word="refused",
+            lines=[*(f"    - {reason}" for reason in listed), facts_line(payload)],
+        )
+    if rc != 0 or payload is None:
+        return SafeMergeVerdict(word="unevaluable", lines=[f"gate rc={rc}, output not a merge"])
+    if payload.get("merge") is True:
+        return SafeMergeVerdict(word="merge-ready", lines=[facts_line(payload)])
+    if payload.get("outcome") == OUTCOME_ALREADY_MERGED:
+        return SafeMergeVerdict(
+            word="already-merged",
+            lines=[
+                f"PR #{pr_number} already merged ({_first_reason(payload)})",
+                facts_line(payload),
+            ],
+        )
+    return SafeMergeVerdict(
+        word="unevaluable",
+        lines=[f"gate exited 0 with merge={payload.get('merge')} outcome={payload.get('outcome')}"],
+    )
+
+
+def _nested_text(payload: Mapping[str, object], key: str, field: str) -> str | None:
+    """Return ``payload[key][field]`` when it is a non-empty string."""
+    nested = payload.get(key)
+    if not isinstance(nested, dict):
+        return None
+    value = nested.get(field)
+    return value if isinstance(value, str) and value else None
+
+
+def pr_state_verdict(stdout: str, *, pr_number: int) -> SafeMergeVerdict:
+    """Name whether the pull request is already merged.
+
+    Args:
+        stdout: The output of ``gh pr view --json
+            state,mergedAt,mergeCommit,mergedBy``.
+        pr_number: The pull request, for the printed line.
+
+    Returns:
+        ``already-merged`` with ``PR #<N> already merged by <login> at
+        <sha7>`` (``unknown`` for a missing actor or commit) when the
+        state is ``MERGED``; ``not-merged`` for any other state;
+        ``unevaluable`` when the output carries no state.
+    """
+    payload = _decode_object(stdout)
+    state = payload.get("state") if payload is not None else None
+    if payload is None or not isinstance(state, str):
+        return SafeMergeVerdict(word="unevaluable", lines=["PR state unreadable"])
+    if state != "MERGED":
+        return SafeMergeVerdict(word="not-merged", lines=[f"PR #{pr_number} state is {state}"])
+    actor = _nested_text(payload, "mergedBy", "login") or UNKNOWN
+    commit = _nested_text(payload, "mergeCommit", "oid")
+    sha7 = commit[:7] if commit else UNKNOWN
+    return SafeMergeVerdict(
+        word="already-merged", lines=[f"PR #{pr_number} already merged by {actor} at {sha7}"]
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Read stdin, print the verdict word and its lines.
+
+    Args:
+        argv: ``gate --pr <N> --rc <rc>`` or ``pr-state --pr <N>``.
+
+    Returns:
+        0; the verdict is the first stdout line. Logs go to stderr, so
+        stdout carries the verdict alone.
+    """
+    route_default_logs_to_stderr()
+    parser = argparse.ArgumentParser(prog="python -m repoach.review.safe_merge_verdict")
+    sub = parser.add_subparsers(dest="command", required=True)
+    gate = sub.add_parser("gate")
+    gate.add_argument("--pr", type=int, required=True)
+    gate.add_argument("--rc", type=int, required=True)
+    state = sub.add_parser("pr-state")
+    state.add_argument("--pr", type=int, required=True)
+    args = parser.parse_args(argv)
+    stdin = sys.stdin.read()
+    if args.command == "gate":
+        verdict = gate_verdict(stdin, args.rc, pr_number=args.pr)
+    else:
+        verdict = pr_state_verdict(stdin, pr_number=args.pr)
+    print(verdict.render())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
