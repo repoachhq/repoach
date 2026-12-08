@@ -1,7 +1,7 @@
 ---
 id: SP-OWNERSHIP-DRAFT-IS-PLANNED
 title: An undeclared PR resolved by ownership against a draft spec keeps absent-file selectors planned
-version: 0.2
+version: 0.3
 status: approved
 author: agent
 created: 2026-12-08
@@ -65,8 +65,10 @@ yet, so the merge gate refused PR #427.
     `reviewed`, etc.) still withholds the exemption;
   - a diff touching an `owns.code` path under `docs/` still withholds
     the exemption;
-  - an unreadable (or missing when `declared=False`) base ref still
-    refuses (fail closed, no silent fallback);
+  - an unreadable (or missing whenever a draft scope allows planned
+    selectors, declared or undeclared) base ref still refuses (fail
+    closed, no silent fallback), even when all selectors are present at
+    head;
   - a declared PR (`declared=True`, default) keeps the current
     "touches code outside `docs`" refusal;
   - a non-pre-implementation (`approved`) spec never has `planned`
@@ -77,6 +79,15 @@ yet, so the merge gate refused PR #427.
 - G4: `SP-APPROVED-SPEC-WITHOUT-PLAN-GRADES-ITS-ACS` G7 is amended
   (0.7) to restrict the "touches code outside `docs`" refusal to
   declared PRs, and `docs/merge_gate.md` records the rule in one line.
+- G5: For an undeclared PR (`declared=False`), when no action plan
+  exists at base and the PR introduces a plan at head
+  (`fell_back_to_head`), the graded acceptance contract is the union of
+  the base spec's Acceptance Criteria and the head plan's selectors
+  (`base spec ACs ∪ head plan selectors`, preserving base AC origins on
+  overlap). Every selector in the union obeys the same base-file rule:
+  a selector whose file existed at base and is deleted or renamed at
+  head stays `missing`, and a head plan selector introduced by the PR
+  may be `planned` only when its file is absent at both base and head.
 
 ## Non-Goals
 
@@ -114,10 +125,20 @@ yet, so the merge gate refused PR #427.
 
 Base-file check: reads the base commit tree via `git rev-parse --verify`
 (`ref_resolves`) and `git ls-tree --name-only <ref> -- :(literal)<path>`
-without touching the working tree. When `base_ref` is unreadable (or
-missing on an undeclared scope), fails closed with
-`base_ref_unavailable_reason` and never falls back to treating a
-selector as `planned`.
+without touching the working tree. Whenever `draft.allows_planned` is
+`True` (whether `declared=True` or `declared=False`), a readable
+`base_ref` (argument or `draft.base_ref`) is required; when missing or
+unreadable, `coverage_of_selectors` fails closed with
+`base_ref_unavailable_reason` before grading selectors (so even a head
+where all selectors are present is not covered) and never falls back to
+treating a selector as `planned`.
+
+Head-plan union for undeclared PRs: in `_grade`, when `declared=False`,
+`resolution.plan is not None`, and `resolution.fell_back_to_head` is
+`True`, the contract is `_criteria_at_ref(spec_id, resolution.ref,
+repo_root)` unioned with `plan_acceptance_contract(resolution.plan)`
+(base AC origins first), graded via `coverage_of_selectors(...,
+draft=draft, base_ref=resolution.ref)` with `contract="plan"`.
 
 `src/repoach/review/spec_grading.py`:
 
@@ -161,6 +182,17 @@ is absent at base as well, `missing` is empty, and `covered` is `True`.
   absent at head, so the selector is `missing` (not `planned`),
   `covered=False`, merge refused.
 - Undeclared PR on a `draft` spec that deletes a delivered test file
+  present at base AND adds `docs/plans/<id>.md` at head promising only
+  a new absent test file -> `fell_back_to_head` unions base spec ACs
+  with head plan selectors; the deleted base AC file exists at base so
+  it stays `missing`, the brand-new head plan selector is `planned`,
+  `covered=False`, merge refused.
+- Undeclared PR on a `draft` spec that renames a delivered test file
+  present at base AND adds `docs/plans/<id>.md` at head -> base spec
+  ACs stay in the union; the original base test file exists at base and
+  is absent at head so it stays `missing`, `covered=False`, merge
+  refused.
+- Undeclared PR on a `draft` spec that deletes a delivered test file
   present at base AND edits the spec's `owns` -> ownership is still
   resolved at base, original file exists at base, selector is
   `missing`, `covered=False`, merge refused.
@@ -189,10 +221,10 @@ is absent at base as well, `missing` is empty, and `covered` is `True`.
 - Base ref unreadable inside `draft_scope_at_head(..., declared=False)`
   -> appends the unreadable-base refusal, `allows_planned=False`,
   unchanged.
-- Base ref unreadable (or missing when `declared=False`) inside
-  `coverage_of_selectors` while checking whether an absent-at-head
-  selector file existed at base -> appends
-  `base_ref_unavailable_reason`, sets `allows_planned` off, records
+- Base ref unreadable or missing inside `coverage_of_selectors`
+  whenever `draft.allows_planned` is `True` (declared or undeclared),
+  including when all selectors are present at head -> appends
+  `base_ref_unavailable_reason`, sets `allows_planned` off, records any
   absent selectors in `missing`, `covered=False` (fail closed, no
   silent fallback).
 
@@ -245,9 +277,27 @@ flowchart TD
   `pytest -q tests/unit/test_spec_resolved_by_ownership.py::test_undeclared_pr_on_draft_spec_refuses_renaming_base_test_file`,
   `pytest -q tests/unit/test_spec_resolved_by_ownership.py::test_undeclared_pr_on_draft_spec_refuses_deleting_base_test_file_with_owns_edit`,
   and `pytest -q tests/unit/test_spec_gate_draft.py::test_coverage_of_selectors_fails_closed_when_base_unreadable_for_planned`.
+- [ ] AC7 (G5): an undeclared PR touching code owned by a `draft` spec
+  cannot mask the deletion or rename of a delivered base test file by
+  introducing a head plan (`docs/plans/<id>.md`), while brand-new head
+  plan selectors absent at both base and head may be `planned` —
+  `pytest -q tests/unit/test_spec_resolved_by_ownership.py::test_undeclared_pr_on_draft_spec_refuses_deleting_base_test_when_adding_head_plan`
+  and `pytest -q tests/unit/test_spec_resolved_by_ownership.py::test_undeclared_pr_on_draft_spec_refuses_renaming_base_test_when_adding_head_plan`.
+- [ ] AC8 (G2): `coverage_of_selectors` fails closed when `base_ref` is
+  unreadable even while all selectors are present at head, and when a
+  declared `DraftScope` allowing planned selectors is called without a
+  `base_ref` —
+  `pytest -q tests/unit/test_spec_gate_draft.py::test_coverage_of_selectors_fails_closed_when_base_unreadable_and_all_selectors_present`
+  and `pytest -q tests/unit/test_spec_gate_draft.py::test_coverage_of_selectors_fails_closed_for_declared_draft_without_base_ref`.
 
 ## Amendments
 
+- **0.3 (2026-12-08):** Added G5, AC7, and AC8: when an undeclared PR
+  introduces a head plan (`fell_back_to_head`), grade `base spec ACs ∪
+  head plan selectors` so adding a plan cannot hide a deleted or renamed
+  base test; made the base-ref requirement explicit for any
+  `allows_planned` draft scope (declared or undeclared) and fail closed
+  even when all selectors are present at head.
 - **0.2 (2026-12-08):** Tightened G1/G2 and added AC6: on an undeclared
   PR against a draft spec, a selector is `planned` only when its test
   file is absent at BOTH base and head (checked via git at `base_ref`,
