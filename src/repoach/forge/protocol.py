@@ -611,7 +611,8 @@ def stale_change_requests(reviews: Sequence[Review], *, author: str, head_sha: s
 
     Args:
         reviews: The pull request's reviews, every page.
-        author: The bot's own login (:attr:`Forge.bot_username`).
+        author: The login the forge reported for the review the bot
+            posted in this run (D10), never a configured value.
         head_sha: The head the non-blocking verdict was posted on.
 
     Returns:

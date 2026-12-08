@@ -43,7 +43,7 @@
       "returncode": 0,
       "stderr": "",
       "stdin": "{\"commit_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"event\": \"REQUEST_CHANGES\", \"body\": \"verdict body\", \"comments\": [{\"path\": \"a.py\", \"line\": 3, \"side\": \"RIGHT\", \"body\": \"c1\"}]}",
-      "stdout": "{\"id\": 77}"
+      "stdout": "{\"id\": 77, \"user\": {\"login\": \"repoach-bot\"}}"
     },
     {
       "args": [

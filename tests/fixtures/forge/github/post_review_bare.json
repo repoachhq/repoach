@@ -44,7 +44,7 @@
   "method": "post_review",
   "raises": null,
   "result": {
-    "author": "repoach-bot",
+    "author": "",
     "body": "lgtm",
     "comments": [],
     "commit_sha": "",

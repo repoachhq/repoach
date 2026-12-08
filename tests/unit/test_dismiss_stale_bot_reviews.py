@@ -116,12 +116,15 @@ class ScriptedGh(GitHubForge):
         self.calls: list[tuple[list[str], str | None]] = []
         self.review_pages: list[list[dict[str, object]]] = [[]]
         self.dismissal = GhResult(0, "{}", "", argv=[])
+        self.created_review: dict[str, object] = {"id": 77, "user": {"login": BOT}}
 
     def _run(self, args: list[str], *, input_data: str | None = None) -> GhResult:
         self.calls.append((list(args), input_data))
         if args[:2] == ["pr", "view"]:
             payload = {"headRefName": "feat/x", "baseRefName": "develop", "state": "OPEN"}
             return GhResult(0, json.dumps(payload), "", argv=args)
+        if args[:4] == ["api", "--method", "POST", f"repos/:owner/:repo/pulls/{PR}/reviews"]:
+            return GhResult(0, json.dumps(self.created_review), "", argv=args)
         if args[:3] == ["api", "--paginate", "--slurp"] and args[3].endswith(
             f"/pulls/{PR}/reviews"
         ):
@@ -196,6 +199,26 @@ def test_github_dismissal_is_refused_read_only_before_any_call(tmp_path: Path) -
     assert forge.refused_writes == [f"dismiss_review #{PR}"]
 
 
+def test_github_posted_review_identity_is_the_responses_user_login(tmp_path: Path) -> None:
+    """D10: the batched review's author is the ``user.login`` GitHub answers, not ``bot_login``."""
+    forge = ScriptedGh(tmp_path)
+    forge._bot_login = HUMAN
+
+    posted = forge.post_review(PR, ReviewDraft(verdict="APPROVE", body="ok", commit_sha=HEAD_B))
+
+    assert (posted.id, posted.author) == (77, BOT)
+
+
+def test_github_posted_review_without_user_has_no_posted_author(tmp_path: Path) -> None:
+    """D10: a response with no ``user`` yields an empty author, never the configured login."""
+    forge = ScriptedGh(tmp_path)
+    forge.created_review = {"id": 77}
+
+    posted = forge.post_review(PR, ReviewDraft(verdict="APPROVE", body="ok", commit_sha=HEAD_B))
+
+    assert (posted.id, posted.author) == (77, "")
+
+
 class ReviewsForge:
     """An in-memory forge holding the pull request's reviews.
 
@@ -206,13 +229,20 @@ class ReviewsForge:
         refuse_listing: When set, :meth:`reviews` raises.
         refuse_verdicts: Verdicts a batched review is rejected for, as
             GitHub rejects a ``GITHUB_TOKEN`` change request.
+        bot_username: The configured bot login, which a PR-authored
+            ``repoach.toml`` can set.
+        posted_authors: The author the forge reports for each posted
+            review, in turn; the last one repeats.
+        listings: How many times :meth:`reviews` was called.
     """
 
     name = "github"
-    bot_username = BOT
 
     def __init__(self, listed: list[Review]) -> None:
         self.barrier = ForgeWriteBarrier()
+        self.bot_username = BOT
+        self.posted_authors = [BOT]
+        self.listings = 0
         self.listed = listed
         self.dismissed: list[tuple[int, str]] = []
         self.refuse_dismissal: set[int] = set()
@@ -229,9 +259,11 @@ class ReviewsForge:
         if review.verdict in self.refuse_verdicts:
             raise ForgeError("HTTP 422: GitHub Actions is not permitted to approve pull requests")
         self.posted.append(review)
-        return Review(id=next(self._ids), author=BOT, state=review.verdict, body=review.body)
+        author = self.posted_authors[min(len(self.posted), len(self.posted_authors)) - 1]
+        return Review(id=next(self._ids), author=author, state=review.verdict, body=review.body)
 
     def reviews(self, number: int) -> list[Review]:
+        self.listings += 1
         if self.refuse_listing:
             raise ForgeError("HTTP 502: Bad Gateway")
         return list(self.listed)
@@ -403,3 +435,55 @@ def test_orchestrator_listing_that_fails_is_logged_and_the_run_goes_on(tmp_path:
     assert failed["log_level"] == "error"
     assert "HTTP 502" in failed["error"]
     assert team.posted_reviews == 1
+
+
+def test_orchestrator_identity_is_the_posted_reviews_author_not_the_configured_login(
+    tmp_path: Path,
+) -> None:
+    """D10, Security: ``bot_username = "maintainer"`` keeps the maintainer's RC, dismisses the bot's."""
+    forge = ReviewsForge([_review(11, author=HUMAN), _review(12)])
+    forge.bot_username = HUMAN
+    forge.posted_authors = [BOT]
+
+    _publish(forge, tmp_path, HEAD_B, [_outcome(BotRole.ARCHITECT, ReviewVerdict.APPROVE)])
+
+    assert [review_id for review_id, _ in forge.dismissed] == [12]
+
+
+def test_orchestrator_without_a_posted_author_dismisses_nothing_and_logs_an_error(
+    tmp_path: Path,
+) -> None:
+    """D10: a posted review whose response lacks ``user`` lists and dismisses nothing; error logged."""
+    forge = ReviewsForge([_review(11), _review(12, author=HUMAN)])
+    forge.bot_username = HUMAN
+    forge.posted_authors = [""]
+
+    with capture_logs() as logs:
+        team, _run_id = _publish(
+            forge, tmp_path, HEAD_B, [_outcome(BotRole.ARCHITECT, ReviewVerdict.APPROVE)]
+        )
+
+    assert forge.dismissed == []
+    assert forge.listings == 0
+    [gap] = [e for e in logs if e["event"] == "review_team.stale_reviews_no_posted_author"]
+    assert gap["log_level"] == "error"
+    assert gap["authors"] == [""]
+    assert team.posted_reviews == 1
+
+
+def test_orchestrator_with_two_posted_authors_dismisses_nothing(tmp_path: Path) -> None:
+    """D10: two clearing reviews reporting different authors leave the identity ambiguous."""
+    forge = ReviewsForge([_review(11), _review(12, author=OTHER_BOT)])
+    forge.posted_authors = [BOT, OTHER_BOT]
+    outcomes = [
+        _outcome(BotRole.ARCHITECT, ReviewVerdict.APPROVE),
+        _outcome(BotRole.SCRIBE, ReviewVerdict.COMMENT),
+    ]
+
+    with capture_logs() as logs:
+        _publish(forge, tmp_path, HEAD_B, outcomes)
+
+    assert forge.dismissed == []
+    assert forge.listings == 0
+    [gap] = [e for e in logs if e["event"] == "review_team.stale_reviews_no_posted_author"]
+    assert gap["authors"] == [OTHER_BOT, BOT]

@@ -42,8 +42,10 @@ STATES = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "COMMEN
 class GitHub(Forge):
     """The harness forge, playing GitHub's ``pulls/<N>/reviews`` and their dismissal in memory.
 
-    ``reviews`` holds the listing as GitHub returns it, two reviews per
-    page so the listing the run reads spans several pages.
+    ``reviews_listed`` holds the listing as GitHub returns it, two
+    reviews per page so the listing the run reads spans several pages. A
+    review ``POST`` answers with the created review, ``user.login``
+    included, as GitHub does.
     """
 
     def __init__(self, repo: Repo, head: str) -> None:
@@ -76,7 +78,7 @@ class GitHub(Forge):
         if args[:3] == ["api", "--method", "POST"] and endpoint.endswith(f"/pulls/{PR}/reviews"):
             payload = json.loads(input_data or "{}")
             review = self.add_review(BOT, STATES[payload["event"]], payload["commit_id"])
-            return GhResult(0, json.dumps({"id": review["id"]}), "", argv=args)
+            return GhResult(0, json.dumps(review), "", argv=args)
         if args[:3] == ["api", "--paginate", "--slurp"] and endpoint.endswith(
             f"/pulls/{PR}/reviews"
         ):

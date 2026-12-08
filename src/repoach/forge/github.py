@@ -348,6 +348,26 @@ def _json_id(stdout: str) -> int | None:
         return None
 
 
+def _json_author(stdout: str) -> str:
+    """Extract the top-level ``user.login`` of a ``gh api`` JSON response.
+
+    The login is the account the forge attributes the created object
+    to, which the credential determines (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS
+    D10). Tolerant of empty / non-JSON output like :func:`_json_id`.
+
+    Returns:
+        The login, ``""`` when the response carries none.
+    """
+    if not stdout:
+        return ""
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        _log.debug("forge.github.author_json_decode_failed", error=str(exc)[:120])
+        return ""
+    return comment_author_login(data) or ""
+
+
 def _int_or_none(value: object) -> int | None:
     """Return ``value`` as an int when it is one (bools excluded), else ``None``."""
     if isinstance(value, int) and not isinstance(value, bool):
@@ -1578,6 +1598,13 @@ class GitHubForge:
         no ``commit_sha`` the verdict alone is submitted through
         ``gh pr review``.
 
+        The returned ``author`` is the ``user.login`` GitHub reports for
+        the created review, never the configured bot login: the
+        dismissal of stale change requests selects by it
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D10). It is ``""`` when the
+        response carries none, and on the bare path, which returns no
+        review.
+
         Raises:
             ValueError: Inline comments were given without ``commit_sha``.
             ForgeError: The forge rejected the submission.
@@ -1588,7 +1615,7 @@ class GitHubForge:
             res = self._pr_review_submit(number, verdict=review.verdict, summary=review.body)
             if not res.ok:
                 raise_for_gh(res, number=number)
-            return Review(author=self._bot_login, state=review.verdict.upper(), body=review.body)
+            return Review(state=review.verdict.upper(), body=review.body)
         payload = [{"file": c.path, "line": c.line, "body": c.body} for c in review.comments]
         res = self._pr_review_submit_batch(
             number,
@@ -1609,7 +1636,7 @@ class GitHubForge:
                     posted.append(comment_from_github(entry))
         return Review(
             id=review_id or 0,
-            author=self._bot_login,
+            author=_json_author(res.stdout),
             state=review.verdict.upper(),
             body=review.body,
             comments=posted,
