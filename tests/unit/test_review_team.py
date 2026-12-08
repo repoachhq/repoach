@@ -341,7 +341,14 @@ class _StubGitHubForge(GitHubForge):
     ``upsert_marked_comment``...) runs unchanged on top of the stubbed
     transport, so the orchestrator's posting sequence is exercised
     through the same code it uses in production.
+
+    ``base_ref_name`` is the base ``gh pr view`` reports; empty reports
+    none, and the round budget then knows no base and leaves the archive
+    unwritten (SP-REVIEW-ROUND-BUDGET 0.5 D2b), so a test that asserts
+    the archive write sets it and resolves the base (``base_resolves``).
     """
+
+    base_ref_name = ""
 
     def __init__(
         self,
@@ -360,9 +367,10 @@ class _StubGitHubForge(GitHubForge):
 
     def _run(self, args: list[str], *, input_data: str | None = None) -> GhResult:
         if args[:2] == ["pr", "view"]:
-            return GhResult(
-                0, json.dumps({"headRefName": "feat/stub-head", "state": "OPEN"}), "", argv=args
-            )
+            view = {"headRefName": "feat/stub-head", "state": "OPEN"}
+            if self.base_ref_name:
+                view["baseRefName"] = self.base_ref_name
+            return GhResult(0, json.dumps(view), "", argv=args)
         if args[:3] == ["api", "--paginate", "--slurp"]:
             return GhResult(0, "[[]]", "", argv=args)
         if args[:2] == ["api", "graphql"]:
@@ -681,6 +689,7 @@ def test_review_pr_returns_safe_outcome_on_diff_fetch_failure(tmp_path, monkeypa
     assert team.reviews == []
 
 
+@pytest.mark.usefixtures("base_resolves")
 def test_review_pr_writes_archive_comment_when_posting(tmp_path, monkeypatch):
     """When publishing is enabled, a single archive comment is upserted.
 
@@ -711,6 +720,7 @@ def test_review_pr_writes_archive_comment_when_posting(tmp_path, monkeypatch):
     )
 
     gh = _StubGitHubForge()
+    gh.base_ref_name = "develop"
     orch = ReviewTeamOrchestrator(forge=gh, db_path=tmp_path / "review.db", post_to_github=True)
     orch.review_pr(pr_number=42)
 

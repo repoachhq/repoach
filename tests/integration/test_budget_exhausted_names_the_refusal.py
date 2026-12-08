@@ -203,11 +203,13 @@ def _spend_rows(state_db: Path) -> int:
         return int(conn.execute(select(func.count()).select_from(anthropic_spend)).scalar() or 0)
 
 
+@pytest.mark.usefixtures("base_resolves")
 def test_review_pr_completes_on_the_subscription_and_names_it_in_json_and_comment(
     tmp_path: Path, gateway: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("REPOACH_BUDGET_USD", BUDGET)
     forge = _StubGitHubForge()
+    forge.base_ref_name = "develop"
     with patch("repoach.cli.review_cmds.run_review", _review(tmp_path, forge, gateway)):
         result = CliRunner().invoke(review_app, ["pr", "288"])
 

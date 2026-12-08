@@ -520,6 +520,8 @@ def test_release_gate_reads_the_release_pr_threads_only_when_a_pr_is_given(
 class _ThreadReadsForge(_StubGitHubForge):
     """The review suite's posting forge whose thread reads answer ``answers`` in turn."""
 
+    base_ref_name = "develop"
+
     def __init__(self, answers: list[GhResult]) -> None:
         super().__init__()
         self.answers = answers

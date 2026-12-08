@@ -167,9 +167,22 @@ def base_resolves(monkeypatch: pytest.MonkeyPatch) -> None:
     this conftest loads in every pytest process, including the subprocess
     runs of ``test_slow_settings_isolation_end_to_end.py`` under a 60 s
     timeout, and must not pull the review package into each of them.
+
+    The trusted base configuration (``review/base_config.py``) checks that
+    the base tip resolves in the clone before it reads ``repoach.toml``
+    there (SP-REVIEW-ROUND-BUDGET 0.5 D2b); the fake clone knows
+    :data:`FAKE_SHA` as that commit, with no ``repoach.toml``, so the
+    round budget reads the defaults as a known base.
     """
+    from repoach.review import base_config
     from repoach.review.base_ref import ResolvedBase
 
     resolved = ResolvedBase(ref="develop", tip=FAKE_SHA, merge_base=FAKE_SHA)
     for target in BASE_RESOLVERS:
         monkeypatch.setattr(target, lambda *_a, **_k: resolved)
+    real_resolve_commit = base_config.resolve_commit
+
+    def _resolve_commit(root: Path, ref: str) -> str | None:
+        return FAKE_SHA if ref == FAKE_SHA else real_resolve_commit(root, ref)
+
+    monkeypatch.setattr(base_config, "resolve_commit", _resolve_commit)

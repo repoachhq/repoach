@@ -48,6 +48,7 @@ from repoach.review.reviewer import BotRole, ReviewVerdict
 from repoach.review.round_budget import (
     ARCHIVE_HEADS_MAX,
     DEFAULT_MAX_ROUNDS,
+    ForeignArchiveError,
     archive_heads,
     assess_round_budget,
     fetch_reviewed_heads,
@@ -137,7 +138,8 @@ class _BudgetForge(_StubGitHubForge):
     ``[review].bot_username``). ``archive_fails`` makes every archive
     write answer HTTP 502; with ``persist``, an accepted write lands in
     ``comments`` as the token's account (``github-actions[bot]``) posts
-    it, whatever ``bot_login`` says.
+    it, whatever ``bot_login`` says. ``pr_view_fails`` makes reading the
+    pull request answer HTTP 502, so the review never learns its base.
     """
 
     def __init__(
@@ -148,6 +150,7 @@ class _BudgetForge(_StubGitHubForge):
         bot_login: str = _BOT,
         archive_fails: bool = False,
         persist: bool = False,
+        pr_view_fails: bool = False,
     ) -> None:
         super().__init__()
         self._bot_login = bot_login
@@ -155,6 +158,7 @@ class _BudgetForge(_StubGitHubForge):
         self.listing_fails = listing_fails
         self.archive_fails = archive_fails
         self.persist = persist
+        self.pr_view_fails = pr_view_fails
 
     def _post_or_patch(self, pr_number: int, body: str, existing: int | None) -> GhResult:
         if self.archive_fails:
@@ -168,6 +172,8 @@ class _BudgetForge(_StubGitHubForge):
 
     def _run(self, args: list[str], *, input_data: str | None = None) -> GhResult:
         if args[:2] == ["pr", "view"]:
+            if self.pr_view_fails:
+                return GhResult(1, "", "HTTP 502: Bad Gateway", argv=args)
             payload = {"headRefName": "feat/x", "baseRefName": "develop", "state": "OPEN"}
             return GhResult(0, json.dumps(payload), "", argv=args)
         if args[:3] == ["api", "--paginate", "--slurp"] and args[3].endswith(
@@ -558,20 +564,22 @@ def test_archive_by_another_author_is_ignored(
     forged = _archive_comment([_sha(1), _sha(2)], author="mallory", cid=400)
     forge = _BudgetForge(comments=[forged])
 
-    team = _orchestrator(db, _sha(3), _repo(tmp_path, 2), forge=forge).review_pr(pr_number=_PR)
+    repo = _repo(tmp_path, 2)
+
+    team = _orchestrator(db, _sha(3), repo, forge=forge).review_pr(pr_number=_PR)
     budget = read_round_budget(
         tmp_path / "empty.db",
         _PR,
         head_sha=_sha(3),
         forge=forge,
-        root=tmp_path,
-        base=None,
+        root=repo,
+        base="develop",
         blocking=True,
     )
 
-    other = _CommentsForge(
-        [Comment(id=1, author="merge-identity", body=_archive_comment([_sha(1)])["body"])],
-        bot_username="merge-identity",
+    third_party = _CommentsForge(
+        [Comment(id=1, author="mallory", body=_archive_comment([_sha(1)])["body"])],
+        bot_username="x",
     )
     own = _CommentsForge([Comment(id=1, author=_BOT, body=_archive_comment([_sha(1)])["body"])])
 
@@ -580,7 +588,7 @@ def test_archive_by_another_author_is_ignored(
     assert _budget_dossiers(fired) == []
     assert budget.rounds_used == 0
     assert budget.archive_read is True
-    assert archive_heads(other, _PR, bot_username=_BOT) == []
+    assert archive_heads(third_party, _PR, bot_username=_BOT) == []
     assert archive_heads(own, _PR, bot_username=_BOT) == [_sha(1)]
     assert archive_heads(own, _PR, bot_username="") == []
 
@@ -782,6 +790,104 @@ def test_unknown_bot_identity_is_reported(tmp_path: Path, monkeypatch: pytest.Mo
     bodies = [call["body"] for call in forge.archive_calls]
     assert bodies
     assert all("## Round budget" in body and notice in body for body in bodies)
+
+
+_BASE_NAMES_ITS_BOT = '[review]\nmax_rounds = 2\nbot_username = "repoach-bot"\n'
+"""A base that names its own bot, as D9 tells GitLab projects to."""
+
+
+def test_unknown_base_is_an_unknown_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _open_blocker(db, _sha(3))
+    repo = _based_repo(tmp_path / "repo", base=_BASE_NAMES_ITS_BOT, head=_PR_DISARMS)
+    forge = _BudgetForge(
+        comments=[_archive_comment([_sha(1), _sha(2)], author="repoach-bot")],
+        bot_login="repoach-bot",
+        pr_view_fails=True,
+    )
+
+    team = _orchestrator(db, _sha(3), repo, forge=forge).review_pr(pr_number=_PR)
+    coder_side = read_round_budget(
+        db, _PR, head_sha=_sha(3), forge=forge, root=repo, base="no-such-branch", blocking=True
+    )
+    unparsable = _based_repo(tmp_path / "bad", base="not = [valid", head=_PR_DISARMS)
+    bare = _based_repo(tmp_path / "bare", base=None, head=_PR_DISARMS)
+
+    assert team.round_budget is not None
+    budget = team.round_budget
+    assert budget.rounds_used is None
+    assert budget.archive_read is False
+    assert budget.spent is True
+    assert budget.exhausted is False
+    assert budget.lines()[0].startswith("round budget: unknown (base: ")
+    assert str(budget.as_json()["error"]).startswith("base: ")
+    assert forge.archive_calls == []
+    assert _budget_dossiers(fired) == []
+    assert coder_side.rounds_used is None
+    assert coder_side.spent is True
+    assert coder_side.archive_read is False
+    assert trusted_base_config(repo, None).known is False
+    assert trusted_base_config(repo, "no-such-branch").known is False
+    assert trusted_base_config(unparsable, "develop").known is False
+    assert trusted_base_config(bare, "develop").known is True
+    assert trusted_base_config(repo, "develop").known is True
+
+
+def test_foreign_archive_blocks_the_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _open_blocker(db, _sha(3))
+    repo = _based_repo(tmp_path / "repo", base=_base_with_bot(2), head=_PR_DISARMS)
+    forge = _BudgetForge(
+        comments=[_archive_comment([_sha(1), _sha(2)], author="other-bot")],
+        bot_login="other-bot",
+    )
+    forge_trusts_it = _CommentsForge(
+        [Comment(id=1, author="merge-identity", body=_archive_comment([_sha(1)])["body"])],
+        bot_username="merge-identity",
+    )
+
+    team = _orchestrator(db, _sha(3), repo, forge=forge).review_pr(pr_number=_PR)
+
+    assert team.round_budget is not None
+    assert team.round_budget.rounds_used is None
+    assert team.round_budget.archive_read is False
+    assert "ForeignArchiveError" in team.round_budget.error
+    assert forge.archive_calls == []
+    assert _budget_dossiers(fired) == []
+    with pytest.raises(ForeignArchiveError):
+        archive_heads(forge_trusts_it, _PR, bot_username=_BOT)
+
+
+@pytest.mark.parametrize("forge_name", ["github", "gitlab"])
+def test_base_bot_identity_counts_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forge_name: str
+) -> None:
+    fired = _review_team(monkeypatch)
+    db = tmp_path / "review.db"
+    _open_blocker(db, _sha(3))
+    repo = _based_repo(tmp_path / "repo", base=_BASE_NAMES_ITS_BOT, head=_PR_DISARMS)
+    forge = _BudgetForge(
+        comments=[_archive_comment([_sha(1), _sha(2)], author="repoach-bot")],
+        bot_login="repoach-bot",
+    )
+    forge.name = forge_name
+
+    team = _orchestrator(db, _sha(3), repo, forge=forge).review_pr(pr_number=_PR)
+
+    assert team.round_budget is not None
+    budget = team.round_budget
+    assert budget.bot_username == "repoach-bot"
+    assert budget.source == "archive+ledger"
+    assert budget.max_rounds == 2
+    assert budget.rounds_used == 2
+    assert budget.exhausted is True
+    assert [d["head_sha"] for d in _budget_dossiers(fired)] == [_sha(3)]
+    assert forge.archive_calls
+    assert all(_sha(1) in call["body"] for call in forge.archive_calls)
 
 
 def _settings(db: Path) -> SimpleNamespace:

@@ -22,7 +22,7 @@ from ..core.config import configured_env_value
 from ..core.logging import get_logger
 from ..project.config import ConfigError, ProjectConfig, parse_project_config
 from ..project.resolve import ENV_NAMES, default_bot_username
-from .generated_git import blob_at
+from .generated_git import blob_at, resolve_commit
 
 _log = get_logger(__name__)
 
@@ -42,6 +42,12 @@ class BaseConfig(BaseModel):
             defaults when it could not be.
         base: The base revision it was read at; None when unknown.
         from_base: True when ``repoach.toml`` at the base was parsed.
+        known: False when the base's configuration is unknown: no base
+            revision, one that does not resolve, or a ``repoach.toml``
+            there that does not parse (0.5 D2b). The defaults then stand
+            in for values nobody read, so a caller that decides from
+            them (the round budget) treats them as unknown. True when
+            the file was parsed, or the resolved base has none.
         reason: Why the defaults apply; empty when ``from_base``.
     """
 
@@ -50,21 +56,25 @@ class BaseConfig(BaseModel):
     config: ProjectConfig
     base: str | None
     from_base: bool
+    known: bool
     reason: str = ""
 
 
-def _defaults(base: str | None, reason: str) -> BaseConfig:
+def _defaults(base: str | None, reason: str, *, known: bool) -> BaseConfig:
     """Return the built-in defaults, logged with why they apply."""
-    _log.info("base_config.defaults", base=(base or "")[:40], reason=reason)
-    return BaseConfig(config=ProjectConfig(), base=base, from_base=False, reason=reason)
+    _log.info("base_config.defaults", base=(base or "")[:40], reason=reason, known=known)
+    return BaseConfig(
+        config=ProjectConfig(), base=base, from_base=False, known=known, reason=reason
+    )
 
 
 def trusted_base_config(root: Path, base: str | None) -> BaseConfig:
     """Read ``repoach.toml`` at ``base``; never the checkout, never raises.
 
-    No base, no file at the base, or a file that does not parse there is
-    the built-in defaults, with the reason: never the pull request's own
-    values.
+    No base, a base that does not resolve, no file at the base, or a file
+    that does not parse there is the built-in defaults, with the reason:
+    never the pull request's own values. Only the missing file is a
+    known configuration; the other cases are ``known`` False.
 
     Args:
         root: Any checkout of the repository.
@@ -74,10 +84,12 @@ def trusted_base_config(root: Path, base: str | None) -> BaseConfig:
         The :class:`BaseConfig`.
     """
     if not base:
-        return _defaults(base, "no base revision")
+        return _defaults(base, "no base revision", known=False)
+    if resolve_commit(root, base) is None:
+        return _defaults(base, f"base revision {base[:40]!r} does not resolve", known=False)
     blob = blob_at(root, base, CONFIG_FILE)
     if blob is None:
-        return _defaults(base, "no repoach.toml at the base")
+        return _defaults(base, "no repoach.toml at the base", known=True)
     try:
         config = parse_project_config(blob.decode("utf-8"), Path(f"{base}:{CONFIG_FILE}"))
     except (ConfigError, UnicodeDecodeError) as exc:
@@ -87,8 +99,12 @@ def trusted_base_config(root: Path, base: str | None) -> BaseConfig:
             exc=type(exc).__name__,
             message=str(exc)[:200],
         )
-        return _defaults(base, f"repoach.toml at the base does not parse ({type(exc).__name__})")
-    return BaseConfig(config=config, base=base, from_base=True)
+        return _defaults(
+            base,
+            f"repoach.toml at the base does not parse ({type(exc).__name__})",
+            known=False,
+        )
+    return BaseConfig(config=config, base=base, from_base=True, known=True)
 
 
 def trusted_bot_username(base_config: BaseConfig, *, forge_name: str, root: Path) -> str:

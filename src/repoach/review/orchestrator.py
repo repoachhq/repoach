@@ -1365,7 +1365,7 @@ class ReviewTeamOrchestrator:
         Args:
             pr_number: The pull request.
             head_sha: The head to count; empty when this run's row is not stored.
-            base: The base tip; None when the base is unknown (the default applies).
+            base: The base tip; None when the base is unknown (the count is then unknown).
             blocking: Whether the review leaves open blocking findings.
 
         Returns:
@@ -1387,8 +1387,8 @@ class ReviewTeamOrchestrator:
         A replay fetches nothing (the fresh run at this head already
         resolved the base, fetching it when absent), so the base is read
         from the refs the clone holds, ``origin/<base>`` first. A forge or
-        resolution failure is logged and leaves the budget at its default
-        (never the pull request's own value).
+        resolution failure is logged and makes the count unknown (0.5
+        D2b): never the defaults, never the pull request's own value.
 
         Returns:
             The base tip, or None.
@@ -1400,7 +1400,7 @@ class ReviewTeamOrchestrator:
                 "review_team.replay_base_unread",
                 pr_number=pr_number,
                 stderr=exc.message[:200],
-                consequence="the round budget takes its default",
+                consequence="the round budget count is unknown",
             )
             return None
         if not base_ref:
@@ -1413,7 +1413,7 @@ class ReviewTeamOrchestrator:
                 pr_number=pr_number,
                 base_ref=base_ref,
                 error=str(exc)[:200],
-                consequence="the round budget takes its default",
+                consequence="the round budget count is unknown",
             )
             return None
 

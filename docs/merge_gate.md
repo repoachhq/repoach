@@ -137,7 +137,10 @@ opening review. The reviewed heads are the union of two sources:
   (`pr_review_runs`);
 - the bot's archive comments: their JSON's `round_budget.reviewed_heads`,
   read only when the bot identity wrote them; a comment carrying the
-  archive marker from anyone else is ignored. That identity is
+  archive marker from anyone else is ignored, unless the archive write
+  would edit or delete it (it was posted under the identity the forge
+  runs as): the count is then unknown and the archive left as it is.
+  That identity is
   `REPOACH_REVIEW_BOT_LOGIN` when the operator sets it, else
   `[review].bot_username` in `repoach.toml` on the pull request's
   **base** branch, else the forge's default (`github-actions[bot]` on
@@ -173,8 +176,11 @@ section.
 - The value is read from `repoach.toml` on the pull request's **base**
   branch (its resolved tip), by the review and by `review fix` alike,
   never from the pull request's own checkout: a pull request cannot
-  raise its own budget. No base, no `repoach.toml` there, or one that
-  does not parse means the default, 4.
+  raise its own budget. No `repoach.toml` on the base means the
+  default, 4. A base that is unknown (the forge could not say which
+  it is), does not resolve, or holds a `repoach.toml` that does not
+  parse makes the count unknown: `round budget: unknown (base: ...)`,
+  `review fix` refuses to push, and the archive is left as it is.
 - Every `review pr` prints `round budget: <used> of <max> fix rounds
   used ([review].max_rounds)` on stderr and carries a `round_budget`
   object (`max_rounds`, `rounds_used`, `reviewed_heads`, `spent`,

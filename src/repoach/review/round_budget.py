@@ -59,6 +59,7 @@ __all__ = [
     "ARCHIVE_HEADS_MAX",
     "DEFAULT_MAX_ROUNDS",
     "DOSSIER_KIND",
+    "ForeignArchiveError",
     "RoundBudget",
     "archive_heads",
     "assess_round_budget",
@@ -89,6 +90,17 @@ NO_IDENTITY_LINE = (
     "with (set [review].bot_username in repoach.toml on the base branch)"
 )
 """The line naming a count that could not read the archive for want of an identity."""
+
+
+class ForeignArchiveError(Exception):
+    """A marked comment the forge would rewrite, written by an identity the base does not trust (0.5 D1b).
+
+    The archive write edits, and deletes the extra copies of, the marked
+    comments the forge's own identity trusts. When the base's identity
+    does not trust one of them, its heads were never counted, so the
+    count is unknown and the run must not rewrite the archive.
+    """
+
 
 _JSON_FENCE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 _SHA = re.compile(r"[0-9a-f]{7,64}")
@@ -298,7 +310,10 @@ def archive_heads(forge: Forge, pr_number: int, *, bot_username: str) -> list[st
     ``find_marked_comment``: that one keeps the comments of the identity
     the forge was built with, which in CI is the PR checkout's (0.4 D2b).
     A comment counts when ``ARCHIVE_MARKER`` opens it and ``bot_username``
-    wrote it; any other author is ignored (and logged). Every such
+    wrote it. Another author is ignored (and logged) unless the forge's
+    own identity trusts it: the archive write would then edit or delete a
+    comment whose heads were never counted, so it raises instead (0.5
+    D1b). Every such
     comment is united, oldest first: a forge built with another identity
     posts a new copy instead of editing the old one, and the oldest copy
     alone would miss the newest heads.
@@ -314,6 +329,8 @@ def archive_heads(forge: Forge, pr_number: int, *, bot_username: str) -> list[st
 
     Raises:
         ForgeError: The comments could not be listed.
+        ForeignArchiveError: A marked comment the forge trusts was written
+            by an identity the base does not trust.
     """
     if not bot_username:
         return []
@@ -323,6 +340,11 @@ def archive_heads(forge: Forge, pr_number: int, *, bot_username: str) -> list[st
     ]
     for comment in sorted(marked, key=lambda c: c.id):
         if not trusted(bot_username, comment.author):
+            if forge.is_trusted_author(comment):
+                raise ForeignArchiveError(
+                    f"marked comment {comment.id} by {comment.author[:80]!r} is one the archive "
+                    f"write would replace, but the base trusts {bot_username!r}"
+                )
             _log.warning(
                 "round_budget.archive_untrusted_author",
                 pr_number=pr_number,
@@ -423,7 +445,11 @@ def read_round_budget(
     The base is read once, through the trusted seam, for both values it
     controls: ``max_rounds`` and the bot identity the archive is trusted
     with (0.4 D2b). With no identity the archive is not read, and the
-    budget says so (0.4 D9).
+    budget says so (0.4 D9). An unknown base (none, unresolvable, or an
+    unparsable ``repoach.toml``) knows neither value: the count is
+    unknown and the archive neither read nor rewritten (0.5 D2b), since
+    the default identity could miss the base's real archive and the
+    write would then replace it with fewer heads.
 
     Returns:
         The :class:`RoundBudget` at the head.
@@ -441,17 +467,27 @@ def read_round_budget(
     errors: list[str] = []
     archived: list[str] = []
     archive_read = True
-    try:
-        archived = archive_heads(forge, pr_number, bot_username=bot_username)
-    except Exception as exc:
+    if not base_config.known:
         archive_read = False
-        errors.append(f"archive: {type(exc).__name__}: {str(exc)[:120]}")
+        errors.append(f"base: {base_config.reason}")
         _log.warning(
-            "round_budget.archive_unreadable",
+            "round_budget.base_unknown",
             pr_number=pr_number,
-            exc=type(exc).__name__,
-            message=str(exc)[:200],
+            reason=base_config.reason,
+            consequence="the count is unknown; the archive is neither read nor rewritten",
         )
+    else:
+        try:
+            archived = archive_heads(forge, pr_number, bot_username=bot_username)
+        except Exception as exc:
+            archive_read = False
+            errors.append(f"archive: {type(exc).__name__}: {str(exc)[:120]}")
+            _log.warning(
+                "round_budget.archive_unreadable",
+                pr_number=pr_number,
+                exc=type(exc).__name__,
+                message=str(exc)[:200],
+            )
     ledger: list[str] = []
     try:
         ledger = fetch_reviewed_heads(db_path, pr_number)
