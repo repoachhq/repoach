@@ -1,7 +1,7 @@
 ---
 id: SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR
 title: safe_merge tells a PR merged by someone else from a merge-ready PR and from a stale head
-version: 0.5
+version: 0.6
 status: approved
 author: agent
 created: 2026-12-08
@@ -48,7 +48,7 @@ still in step 3; step 3 exited non-zero under `set -e` without re-reading
 the PR state, and step 1 refused an already-`MERGED` PR as a plain
 failure without naming the winning merge.
 
-| # | Fact (at `74eb8a0`) | Where |
+| # | Fact (F1-F8 at `74eb8a0`, F9 at `2ba87f4`) | Where |
 |---|---|---|
 | F1 | `repoach review gate` exits 0 both when the gate is satisfied (`merge` true) and when the PR is already merged (`outcome` `ALREADY_MERGED`, `merge` false): the merged case returns before the `merge` check | `src/repoach/cli/review_cmds.py:1374-1377`, docstring `:1204-1207` |
 | F2 | A merged PR short-circuits the gate with `outcome_tag = ALREADY_MERGED`, its reason as the only entry of `reasons`, and `_unknown_facts()` | `src/repoach/review/auto_merge.py:954-963` |
@@ -198,8 +198,7 @@ def pr_state_verdict(
     stdout: str,
     *,
     pr_number: int,
-    passed_through: int | None = None,
-    failed_step: str | None = None,
+    outcome: PassedThrough | FailedAt | None = None,
 ) -> SafeMergeVerdict: ...
 def main(argv: Sequence[str] | None = None) -> int: ...
 ```
@@ -402,10 +401,18 @@ and exits `3`.
   is printed; and `scripts/safe_merge.sh` documents exit `3` as
   `"merged by someone else, local gate not passed"` —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_this_run_merged_prints_success_wording_and_exit_3_is_documented`.
-- [x] AC28 (D1, D9): `pr_state_verdict` renders the `passed_through`,
-  `failed_step` (`[k/7] <label>` and empty `not reached`), and rejects
-  both flags together —
+- [x] AC28 (D1, D9): `pr_state_verdict` takes one tagged `outcome`
+  (`PassedThrough(k)` or `FailedAt(step)`, so both at once cannot be
+  expressed) and renders `local gate steps 1-<k> passed` and
+  `[k/7] <label>` / empty `not reached`; `PassedThrough` rejects `k < 1`
+  (`>= 1`) —
   `pytest -q tests/unit/test_safe_merge_verdict.py -k pr_state`.
+- [x] AC29 (G6, D9, D10): the EXIT trap calls `reconcile_merged_elsewhere`
+  and exits `3` for a failure at step 2 or step 4 while the PR is
+  `MERGED`, preserves the original exit code when the state is
+  unreadable, and a failing `gh pr merge` with the PR still `OPEN`
+  preserves its exit code —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py -k "step2_merge_conflict or step4_failure or unreadable_state or still_open"`.
 
 ## History
 
@@ -425,3 +432,7 @@ and exits `3`.
   `local gate not reached`), steps 5–7 report `local gate steps 1-<k> passed`,
   `"merged into develop"` reserved for merges performed by this run,
   exit `3` documented (D3–D5, D9–D10, G6–G7, AC23–AC28).
+- 0.6 (2026-12-09): PR #431 review round 1 — the trap delegates the
+  state re-read to `reconcile_merged_elsewhere`; `pr_state_verdict` takes
+  one tagged `outcome` instead of two exclusive kwargs (the CLI flags
+  are unchanged); fact table header names both measuring shas; AC29.
