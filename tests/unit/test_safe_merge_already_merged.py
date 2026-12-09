@@ -214,6 +214,7 @@ def _run(
     git_merge_post_state: dict[str, object] | None = None,
     review_rc: int = 0,
     review_post_state: dict[str, object] | None = None,
+    script_args: tuple[str, ...] = (),
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     fixture_scripts = tmp_path / "fixture_repo" / "scripts"
     fixture_scripts.mkdir(parents=True)
@@ -274,7 +275,7 @@ def _run(
         merge_post_file.write_text(json.dumps(merge_post_state), encoding="utf-8")
         env["FAKE_MERGE_POST_STATE_JSON"] = str(merge_post_file)
     result = subprocess.run(
-        [str(fixture_scripts / "safe_merge.sh"), "42"],
+        [str(fixture_scripts / "safe_merge.sh"), "42", *script_args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -753,3 +754,44 @@ def test_this_run_merged_prints_success_wording_and_exit_3_is_documented(
     assert "merged by someone else, local gate not passed" in _REAL_SAFE_MERGE.read_text(
         encoding="utf-8"
     )
+
+
+def test_skipped_review_steps_are_named_when_merged_at_the_fresh_head_guard(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        remote_sha="",
+        pr_state=_MERGED_STATE,
+        script_args=("--skip-review", "--i-understand-skip-review"),
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert (
+        "PR #42 merged by app/repoach-merge at abcdef1;"
+        " local gate steps 1-3 passed; steps 4-5 skipped (--skip-review)"
+    ) in out
+    assert "steps 1-5 passed" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_skipped_review_and_lint_only_steps_are_named_when_merged_before_the_merge(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_MERGED_STATE,
+        script_args=("--skip-review", "--skip-tests", "--i-understand-skip-review"),
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert (
+        "PR #42 merged by app/repoach-merge at abcdef1;"
+        " local gate steps 1-3 and 6 passed; step 3 lint-only (--skip-tests);"
+        " steps 4-5 skipped (--skip-review)"
+    ) in out
+    assert "MERGE_FAKE_INVOKED" not in calls

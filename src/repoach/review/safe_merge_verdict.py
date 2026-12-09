@@ -178,13 +178,17 @@ class PassedThrough:
     """The winning merge landed after the local gate steps ``1-<steps>`` passed.
 
     Attributes:
-        steps: The last local-gate step that passed; at least 1.
+        steps: The last local-gate step reached; at least 1.
+        skipped: Steps at or below ``steps`` that never ran (``--skip-review``).
+        lint_only: Whether step 3 ran lint-only (``--skip-tests``).
 
     Raises:
         ValueError: When ``steps`` is less than 1.
     """
 
     steps: int
+    skipped: tuple[int, ...] = ()
+    lint_only: bool = False
 
     def __post_init__(self) -> None:
         """Reject a step count below 1."""
@@ -202,6 +206,32 @@ class FailedAt:
     """
 
     step: str
+
+
+def _ranges(numbers: Sequence[int]) -> str:
+    """Render sorted step numbers as ``1-3 and 6``."""
+    runs: list[list[int]] = []
+    for number in numbers:
+        if runs and runs[-1][1] == number - 1:
+            runs[-1][1] = number
+        else:
+            runs.append([number, number])
+    parts = [str(a) if a == b else f"{a}-{b}" for a, b in runs]
+    if len(parts) <= 2:
+        return " and ".join(parts)
+    return ", ".join(parts[:-1]) + f" and {parts[-1]}"
+
+
+def _passed_through_text(outcome: PassedThrough) -> str:
+    """Name the steps that passed and the ones that did not run."""
+    skipped = sorted(step for step in set(outcome.skipped) if step <= outcome.steps)
+    passed = [step for step in range(1, outcome.steps + 1) if step not in skipped]
+    text = f"local gate steps {_ranges(passed)} passed"
+    if outcome.lint_only and outcome.steps >= 3:
+        text += "; step 3 lint-only (--skip-tests)"
+    if skipped:
+        text += f"; steps {_ranges(skipped)} skipped (--skip-review)"
+    return text
 
 
 StateOutcome = PassedThrough | FailedAt
@@ -251,10 +281,7 @@ def pr_state_verdict(
             f"PR #{pr_number} merged by {actor} at {sha7} before the local gate finished; {suffix}"
         )
     elif isinstance(outcome, PassedThrough):
-        line = (
-            f"PR #{pr_number} merged by {actor} at {sha7};"
-            f" local gate steps 1-{outcome.steps} passed"
-        )
+        line = f"PR #{pr_number} merged by {actor} at {sha7}; {_passed_through_text(outcome)}"
     else:
         line = f"PR #{pr_number} already merged by {actor} at {sha7}"
     return SafeMergeVerdict(word="already-merged", lines=[line])
@@ -281,6 +308,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     state.add_argument("--pr", type=int, required=True)
     state_mode = state.add_mutually_exclusive_group()
     state_mode.add_argument("--passed-through", type=int, default=None)
+    state.add_argument("--skipped-steps", type=str, default="")
+    state.add_argument("--lint-only-step3", action="store_true")
     state_mode.add_argument("--failed-step", type=str, default=None)
     args = parser.parse_args(argv)
     stdin = sys.stdin.read()
@@ -289,7 +318,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         outcome: StateOutcome | None = None
         if args.passed_through is not None:
-            outcome = PassedThrough(args.passed_through)
+            skipped = tuple(int(item) for item in args.skipped_steps.split(",") if item)
+            outcome = PassedThrough(
+                args.passed_through, skipped=skipped, lint_only=args.lint_only_step3
+            )
         elif args.failed_step is not None:
             outcome = FailedAt(args.failed_step)
         verdict = pr_state_verdict(stdin, pr_number=args.pr, outcome=outcome)

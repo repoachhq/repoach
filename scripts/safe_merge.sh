@@ -186,8 +186,13 @@ exit_already_merged() {
 
 pr_state_verdict() {
     local state_json
+    local -a skip_args=()
+    if [[ "${1:-}" == "--passed-through" ]] ; then
+        if [[ "$skip_review" == "yes" ]] ; then skip_args+=(--skipped-steps "4,5") ; fi
+        if [[ "$skip_tests" == "yes" ]] ; then skip_args+=(--lint-only-step3) ; fi
+    fi
     state_json=$(gh pr view "$pr_number" --json state,mergedAt,mergeCommit,mergedBy) || state_json=""
-    printf '%s' "$state_json" | python -m repoach.review.safe_merge_verdict pr-state --pr "$pr_number" "$@"
+    printf '%s' "$state_json" | python -m repoach.review.safe_merge_verdict pr-state --pr "$pr_number" "$@" ${skip_args[@]+"${skip_args[@]}"}
 }
 
 bold "[1/7] PR base must be develop"

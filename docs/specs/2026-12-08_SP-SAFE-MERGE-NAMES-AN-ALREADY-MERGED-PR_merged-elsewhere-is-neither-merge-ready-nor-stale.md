@@ -1,7 +1,7 @@
 ---
 id: SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR
 title: safe_merge tells a PR merged by someone else from a merge-ready PR and from a stale head
-version: 0.6
+version: 0.7
 status: approved
 author: agent
 created: 2026-12-08
@@ -413,6 +413,11 @@ and exits `3`.
   unreadable, and a failing `gh pr merge` with the PR still `OPEN`
   preserves its exit code —
   `pytest -q tests/unit/test_safe_merge_already_merged.py -k "step2_merge_conflict or step4_failure or unreadable_state or still_open"`.
+- [x] AC30 (G6, D10): with `--skip-review` the winning-merge line from step 6 or 7
+  never claims a skipped step passed: it reads `local gate steps 1-3 and 6 passed;
+  steps 4-5 skipped (--skip-review)`, and `--skip-tests` adds `step 3 lint-only
+  (--skip-tests)`; exit codes are unchanged —
+  `pytest -q tests/unit/test_safe_merge_verdict.py tests/unit/test_safe_merge_already_merged.py -k "skipped or lint_only"`.
 
 ## History
 
@@ -436,3 +441,6 @@ and exits `3`.
   state re-read to `reconcile_merged_elsewhere`; `pr_state_verdict` takes
   one tagged `outcome` instead of two exclusive kwargs (the CLI flags
   are unchanged); fact table header names both measuring shas; AC29.
+- 0.7 (2026-12-09): PR #431 review round 4 — the winning-merge audit line
+  names the steps skipped by `--skip-review` and a lint-only step 3
+  (`pr-state --skipped-steps`, `--lint-only-step3`); AC30.

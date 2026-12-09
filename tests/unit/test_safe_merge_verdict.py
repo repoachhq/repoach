@@ -489,3 +489,67 @@ def test_every_unevaluated_outcome_is_a_gate_short_circuit_with_unknown_facts(
 def test_unevaluated_outcomes_hold_only_the_short_circuits() -> None:
     short_circuits = {OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_STALE_HEAD, OUTCOME_SKIP_LEDGER_SKEW}
     assert short_circuits == UNEVALUATED_OUTCOMES
+
+
+_MERGED_BY_APP = json.dumps(
+    {
+        "state": "MERGED",
+        "mergedAt": "2026-12-09T06:00:00Z",
+        "mergeCommit": {"oid": "abcdef1234567890"},
+        "mergedBy": {"login": "app/repoach-merge"},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (
+            PassedThrough(5, skipped=(4, 5)),
+            "local gate steps 1-3 passed; steps 4-5 skipped (--skip-review)",
+        ),
+        (
+            PassedThrough(6, skipped=(4, 5)),
+            "local gate steps 1-3 and 6 passed; steps 4-5 skipped (--skip-review)",
+        ),
+        (
+            PassedThrough(6, skipped=(4, 5), lint_only=True),
+            "local gate steps 1-3 and 6 passed; step 3 lint-only (--skip-tests);"
+            " steps 4-5 skipped (--skip-review)",
+        ),
+        (
+            PassedThrough(6, lint_only=True),
+            "local gate steps 1-6 passed; step 3 lint-only (--skip-tests)",
+        ),
+        (PassedThrough(3, skipped=(4, 5)), "local gate steps 1-3 passed"),
+    ],
+)
+def test_pr_state_passed_through_names_skipped_and_lint_only_steps(
+    outcome: PassedThrough, expected: str
+) -> None:
+    verdict = pr_state_verdict(_MERGED_BY_APP, pr_number=396, outcome=outcome)
+
+    assert verdict.lines == [f"PR #396 merged by app/repoach-merge at abcdef1; {expected}"]
+
+
+def test_main_pr_state_forwards_skipped_steps_and_lint_only_flag(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(_MERGED_BY_APP))
+    argv = [
+        "pr-state",
+        "--pr",
+        "396",
+        "--passed-through",
+        "6",
+        "--skipped-steps",
+        "4,5",
+        "--lint-only-step3",
+    ]
+    assert main(argv) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "already-merged",
+        "PR #396 merged by app/repoach-merge at abcdef1;"
+        " local gate steps 1-3 and 6 passed; step 3 lint-only (--skip-tests);"
+        " steps 4-5 skipped (--skip-review)",
+    ]
