@@ -147,14 +147,15 @@ opening review. The reviewed heads are the union of two sources:
   archive marker from anyone else is ignored, unless the archive write
   would edit or delete it (it was posted under the identity the forge
   runs as): the count is then unknown and the archive left as it is.
-  That identity is
-  `REPOACH_REVIEW_BOT_LOGIN` when the operator sets it, else
-  `[review].bot_username` in `repoach.toml` on the pull request's
-  **base** branch, else the forge's default (`github-actions[bot]` on
-  GitHub, none on GitLab); never the pull request's own `repoach.toml`,
-  so a pull request cannot rename the bot to hide its archive. Every
-  run writes the union back, so the count survives from
-  one CI run to the next even though each CI job starts from an empty
+  The trusted bot identity is the one the archive is read with, as
+  opposed to the one the forge runs as: `REPOACH_REVIEW_BOT_LOGIN` when
+  the operator sets it, else `[review].bot_username` in `repoach.toml` on
+  the pull request's **base** branch, else the forge's default
+  (`github-actions[bot]` on GitHub, none on GitLab); never the pull
+  request's own `repoach.toml`, so a pull request cannot rename the bot
+  to hide its archive. Every run writes the union back, so the count
+  survives from one CI run to the next even though each CI job starts
+  from an empty
   ledger. The list keeps the 101 most recent heads, one more than the
   largest budget, so a long pull request stays spent once spent. When the
   archive cannot be read the count is unknown and that run leaves the
