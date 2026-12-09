@@ -22,6 +22,7 @@ import argparse
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel
@@ -172,12 +173,46 @@ def _nested_text(payload: Mapping[str, object], key: str, field: str) -> str | N
     return value if isinstance(value, str) and value else None
 
 
+@dataclass(frozen=True)
+class PassedThrough:
+    """The winning merge landed after the local gate steps ``1-<steps>`` passed.
+
+    Attributes:
+        steps: The last local-gate step that passed; at least 1.
+
+    Raises:
+        ValueError: When ``steps`` is less than 1.
+    """
+
+    steps: int
+
+    def __post_init__(self) -> None:
+        """Reject a step count below 1."""
+        if self.steps < 1:
+            raise ValueError("passed_through must be >= 1")
+
+
+@dataclass(frozen=True)
+class FailedAt:
+    """The script exited non-zero at ``step`` and the pull request was found merged.
+
+    Attributes:
+        step: The step label (``[k/7] <label>``); an empty string means the
+            local gate was not reached.
+    """
+
+    step: str
+
+
+StateOutcome = PassedThrough | FailedAt
+"""How the local gate ended; ``None`` at the call site means a plain state read."""
+
+
 def pr_state_verdict(
     stdout: str,
     *,
     pr_number: int,
-    passed_through: int | None = None,
-    failed_step: str | None = None,
+    outcome: StateOutcome | None = None,
 ) -> SafeMergeVerdict:
     """Name whether the pull request is already merged.
 
@@ -185,13 +220,10 @@ def pr_state_verdict(
         stdout: The output of ``gh pr view --json
             state,mergedAt,mergeCommit,mergedBy``.
         pr_number: The pull request, for the printed line.
-        passed_through: When set, the last local-gate step passed before
-            the winning merge was detected (renders ``local gate steps
-            1-<k> passed``).
-        failed_step: When set, the step that exited non-zero when the PR
-            was found merged at exit (empty string renders ``local gate
-            not reached``; non-empty renders ``local gate failed at
-            <step>``). Mutually exclusive with ``passed_through``.
+        outcome: ``PassedThrough`` renders ``local gate steps 1-<k>
+            passed``; ``FailedAt`` renders ``local gate failed at
+            <step>`` (an empty step renders ``local gate not reached``);
+            ``None`` renders the plain line.
 
     Returns:
         ``already-merged`` with the single operator-facing line naming
@@ -200,15 +232,7 @@ def pr_state_verdict(
         closed without merge`` when the state is ``CLOSED``;
         ``not-merged`` for any other state; ``unevaluable`` when the
         output carries no state.
-
-    Raises:
-        ValueError: When both ``passed_through`` and ``failed_step`` are
-            given, or when ``passed_through`` is less than 1.
     """
-    if passed_through is not None and failed_step is not None:
-        raise ValueError("passed_through and failed_step are mutually exclusive")
-    if passed_through is not None and passed_through < 1:
-        raise ValueError("passed_through must be >= 1")
     payload = _decode_object(stdout)
     state = payload.get("state") if payload is not None else None
     if payload is None or not isinstance(state, str):
@@ -220,16 +244,16 @@ def pr_state_verdict(
     actor = _nested_text(payload, "mergedBy", "login") or UNKNOWN
     commit = _nested_text(payload, "mergeCommit", "oid")
     sha7 = commit[:7] if commit else UNKNOWN
-    if failed_step is not None:
-        step_text = _one_line(failed_step)
+    if isinstance(outcome, FailedAt):
+        step_text = _one_line(outcome.step)
         suffix = f"local gate failed at {step_text}" if step_text else "local gate not reached"
         line = (
             f"PR #{pr_number} merged by {actor} at {sha7} before the local gate finished; {suffix}"
         )
-    elif passed_through is not None:
+    elif isinstance(outcome, PassedThrough):
         line = (
             f"PR #{pr_number} merged by {actor} at {sha7};"
-            f" local gate steps 1-{passed_through} passed"
+            f" local gate steps 1-{outcome.steps} passed"
         )
     else:
         line = f"PR #{pr_number} already merged by {actor} at {sha7}"
@@ -263,12 +287,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "gate":
         verdict = gate_verdict(stdin, args.rc, pr_number=args.pr)
     else:
-        verdict = pr_state_verdict(
-            stdin,
-            pr_number=args.pr,
-            passed_through=args.passed_through,
-            failed_step=args.failed_step,
-        )
+        outcome: StateOutcome | None = None
+        if args.passed_through is not None:
+            outcome = PassedThrough(args.passed_through)
+        elif args.failed_step is not None:
+            outcome = FailedAt(args.failed_step)
+        verdict = pr_state_verdict(stdin, pr_number=args.pr, outcome=outcome)
     print(verdict.render())
     return 0
 

@@ -141,17 +141,26 @@ current_step=""
 passed_steps=0
 merged_by_this_run="no"
 
+reconcile_merged_elsewhere() {
+    local state_verdict=""
+    state_verdict=$(pr_state_verdict --failed-step "$current_step") || state_verdict=""
+    if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
+        fail "$(verdict_lines "$state_verdict")"
+        return 3
+    fi
+    return 0
+}
+
 cleanup_on_exit() {
     local exit_code=$?
     if [[ "$exit_code" -ne 0 ]] ; then
         git merge --abort 2>/dev/null || true
         restore_branch "$original_branch" || true
         if [[ "$merged_by_this_run" != "yes" ]] ; then
-            local state_verdict=""
-            state_verdict=$(pr_state_verdict --failed-step "$current_step") || state_verdict=""
-            if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
-                fail "$(verdict_lines "$state_verdict")"
-                exit 3
+            local reconciled=0
+            reconcile_merged_elsewhere || reconciled=$?
+            if [[ "$reconciled" -ne 0 ]] ; then
+                exit "$reconciled"
             fi
         fi
     fi

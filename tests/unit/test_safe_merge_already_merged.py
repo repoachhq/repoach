@@ -84,6 +84,14 @@ case "$1" in
     checkout)
         echo "$2" > "$FAKE_BRANCH_FILE"
         ;;
+    merge)
+        if [[ "${{2:-}}" == "--no-edit" ]] ; then
+            if [[ -n "${{FAKE_GIT_MERGE_POST_STATE_JSON:-}}" ]] ; then
+                cp "$FAKE_GIT_MERGE_POST_STATE_JSON" "$FAKE_PR_STATE_JSON"
+            fi
+            exit "${{FAKE_GIT_MERGE_RC:-0}}"
+        fi
+        ;;
     ls-remote)
         if [[ -n "$FAKE_REMOTE_SHA" ]] ; then
             printf '%s\\trefs/heads/{_HEAD_BRANCH}\\n' "$FAKE_REMOTE_SHA"
@@ -102,6 +110,12 @@ case "$*" in
     "review gate"*)
         cat "$FAKE_GATE_JSON"
         exit "$FAKE_GATE_RC"
+        ;;
+    "review pr"*)
+        if [[ -n "${FAKE_REVIEW_POST_STATE_JSON:-}" ]] ; then
+            cp "$FAKE_REVIEW_POST_STATE_JSON" "$FAKE_PR_STATE_JSON"
+        fi
+        exit "${FAKE_REVIEW_RC:-0}"
         ;;
     *)
         exit 0
@@ -196,6 +210,10 @@ def _run(
     ci_post_state: dict[str, object] | None = None,
     merge_rc: int = 0,
     merge_post_state: dict[str, object] | None = None,
+    git_merge_rc: int = 0,
+    git_merge_post_state: dict[str, object] | None = None,
+    review_rc: int = 0,
+    review_post_state: dict[str, object] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     fixture_scripts = tmp_path / "fixture_repo" / "scripts"
     fixture_scripts.mkdir(parents=True)
@@ -237,6 +255,16 @@ def _run(
     env["FAKE_INITIAL_STATE"] = initial_state
     env["FAKE_CI_RC"] = str(ci_rc)
     env["FAKE_MERGE_RC"] = str(merge_rc)
+    env["FAKE_GIT_MERGE_RC"] = str(git_merge_rc)
+    env["FAKE_REVIEW_RC"] = str(review_rc)
+    if git_merge_post_state is not None:
+        git_merge_post_file = tmp_path / "git_merge_post_state.json"
+        git_merge_post_file.write_text(json.dumps(git_merge_post_state), encoding="utf-8")
+        env["FAKE_GIT_MERGE_POST_STATE_JSON"] = str(git_merge_post_file)
+    if review_post_state is not None:
+        review_post_file = tmp_path / "review_post_state.json"
+        review_post_file.write_text(json.dumps(review_post_state), encoding="utf-8")
+        env["FAKE_REVIEW_POST_STATE_JSON"] = str(review_post_file)
     if ci_post_state is not None:
         ci_post_file = tmp_path / "ci_post_state.json"
         ci_post_file.write_text(json.dumps(ci_post_state), encoding="utf-8")
@@ -583,6 +611,78 @@ def test_step3_failure_when_not_merged_preserves_exit_code(tmp_path: Path) -> No
     assert "merged by" not in out
     assert "merged into develop" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step2_merge_conflict_when_merged_meanwhile_exits_three(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_OPEN_STATE,
+        git_merge_rc=1,
+        git_merge_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [2/7] sync local checkout with PR head + origin/develop"
+    )
+    matching_lines = [line for line in result.stdout.splitlines() if expected in line]
+    assert result.returncode == 3, out
+    assert len(matching_lines) == 1, result.stdout
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step4_failure_when_merged_meanwhile_exits_three(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_OPEN_STATE,
+        review_rc=1,
+        review_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [4/7] repoach review pr 42"
+    )
+    matching_lines = [line for line in result.stdout.splitlines() if expected in line]
+    assert result.returncode == 3, out
+    assert len(matching_lines) == 1, result.stdout
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step_failure_with_unreadable_state_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=None, ci_rc=7)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 7, out
+    assert "merged by" not in out
+    assert "before the local gate finished" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_gh_pr_merge_failure_when_still_open_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_OPEN_STATE,
+        merge_rc=1,
+        merge_post_state=_OPEN_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "merged by" not in out
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" in calls
     assert _restored_last(calls), calls
 
 

@@ -27,7 +27,14 @@ from repoach.review.auto_merge import (
 )
 from repoach.review.ledger_format import stamp
 from repoach.review.persistence import init_schema
-from repoach.review.safe_merge_verdict import facts_line, gate_verdict, main, pr_state_verdict
+from repoach.review.safe_merge_verdict import (
+    FailedAt,
+    PassedThrough,
+    facts_line,
+    gate_verdict,
+    main,
+    pr_state_verdict,
+)
 
 _HEAD = "0123456789abcdef0123456789abcdef01234567"
 
@@ -251,7 +258,7 @@ def test_pr_state_merged_with_passed_through_names_passed_steps() -> None:
             }
         ),
         pr_number=396,
-        passed_through=4,
+        outcome=PassedThrough(4),
     )
 
     assert verdict.word == "already-merged"
@@ -271,7 +278,7 @@ def test_pr_state_merged_with_failed_step_names_step() -> None:
             }
         ),
         pr_number=396,
-        failed_step="[3/7] scripts/ci_local.sh",
+        outcome=FailedAt("[3/7] scripts/ci_local.sh"),
     )
 
     assert verdict.word == "already-merged"
@@ -292,7 +299,7 @@ def test_pr_state_merged_with_empty_failed_step_names_not_reached() -> None:
             }
         ),
         pr_number=396,
-        failed_step="",
+        outcome=FailedAt(""),
     )
 
     assert verdict.word == "already-merged"
@@ -302,15 +309,15 @@ def test_pr_state_merged_with_empty_failed_step_names_not_reached() -> None:
     ]
 
 
-def test_pr_state_merged_rejects_both_passed_through_and_failed_step() -> None:
-    with pytest.raises(ValueError, match="mutually exclusive"):
+@pytest.mark.parametrize("steps", [0, -1])
+def test_pr_state_rejects_passed_through_below_one(steps: int) -> None:
+    with pytest.raises(ValueError, match=">= 1"):
         pr_state_verdict(
             json.dumps(
                 {"state": "MERGED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
             ),
             pr_number=396,
-            passed_through=4,
-            failed_step="[3/7] scripts/ci_local.sh",
+            outcome=PassedThrough(steps),
         )
 
 
