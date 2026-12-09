@@ -357,6 +357,17 @@ def test_main_pr_state_forwards_passed_through_and_failed_step(
     ]
 
 
+def test_main_pr_state_rejects_both_passed_through_and_failed_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["pr-state", "--pr", "396", "--passed-through", "5", "--failed-step", "[3/7] x"])
+
+    assert excinfo.value.code == 2
+
+
 def test_pr_state_open_is_not_merged() -> None:
     verdict = pr_state_verdict(
         json.dumps({"state": "OPEN", "mergedAt": None, "mergeCommit": None, "mergedBy": None}),

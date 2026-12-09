@@ -669,6 +669,23 @@ def test_step_failure_with_unreadable_state_preserves_exit_code(tmp_path: Path) 
     assert _restored_last(calls), calls
 
 
+def test_step_failure_with_crashing_helper_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_MERGED_STATE,
+        ci_rc=7,
+        helper_crashes_on="pr-state",
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 7, out
+    assert "injected pr-state helper crash" in out
+    assert "before the local gate finished" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
 def test_gh_pr_merge_failure_when_still_open_preserves_exit_code(tmp_path: Path) -> None:
     result, calls = _run(
         tmp_path,
