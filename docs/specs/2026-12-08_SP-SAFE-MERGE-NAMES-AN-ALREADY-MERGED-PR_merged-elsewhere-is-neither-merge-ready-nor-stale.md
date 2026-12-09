@@ -1,7 +1,7 @@
 ---
 id: SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR
 title: safe_merge tells a PR merged by someone else from a merge-ready PR and from a stale head
-version: 0.7
+version: 0.8
 status: approved
 author: agent
 created: 2026-12-08
@@ -179,6 +179,10 @@ failure without naming the winning merge.
   the consumer reads `outcome`).
 - NG2: no change to the `rp-merge` wrapper, which lives outside the repository.
 - NG3: no override on the stale-head path (SP-AUTOMERGE-FRESH-HEAD G6).
+- NG4: the `local gate steps ... passed` line reports the steps this run
+  passed on its own checkout; it does not bind them to the PR's
+  `mergeCommit`. Binding the merge to the gated head is tracked in #432
+  (it also concerns the step 5/6/7 pre-merge paths already on develop).
 
 ## Interface
 
@@ -192,20 +196,38 @@ class SafeMergeVerdict(BaseModel):
     lines: list[str]
     def render(self) -> str: ...
 
+@dataclass(frozen=True)
+class PassedThrough:
+    steps: int
+    skipped: tuple[int, ...] = ()
+    lint_only: bool = False
+
+@dataclass(frozen=True)
+class FailedAt:
+    step: str
+
+StateOutcome = PassedThrough | FailedAt
+
 def gate_verdict(stdout: str, rc: int, *, pr_number: int) -> SafeMergeVerdict: ...
 def facts_line(payload: Mapping[str, object]) -> str: ...
 def pr_state_verdict(
     stdout: str,
     *,
     pr_number: int,
-    outcome: PassedThrough | FailedAt | None = None,
+    outcome: StateOutcome | None = None,
 ) -> SafeMergeVerdict: ...
 def main(argv: Sequence[str] | None = None) -> int: ...
 ```
 
 CLI: `python -m repoach.review.safe_merge_verdict gate --pr <N> --rc <rc>`
-and `python -m repoach.review.safe_merge_verdict pr-state --pr <N> [--passed-through <k> | --failed-step <step>]`,
-input on stdin, verdict word on the first stdout line, exit 0.
+and `python -m repoach.review.safe_merge_verdict pr-state --pr <N> [--passed-through <k> [--skipped-steps <csv>] [--lint-only-step3] | --failed-step <step>]`,
+input on stdin, verdict word on the first stdout line, exit 0. `<k>` is an
+integer from 1 to 7 and `<csv>` lists steps from 1 to 7 (ASCII digits,
+spaces around items allowed); `--skipped-steps` and `--lint-only-step3`
+need `--passed-through`, and a set that skips every step up to `<k>` is
+refused. Any bad input exits `2` before stdin is read. Free text printed
+on the audit line (the failed step, the actor login, the commit) has
+whitespace collapsed and C0 control characters and DEL dropped.
 
 ## Behavior
 
@@ -405,7 +427,7 @@ and exits `3`.
   (`PassedThrough(k)` or `FailedAt(step)`, so both at once cannot be
   expressed) and renders `local gate steps 1-<k> passed` and
   `[k/7] <label>` / empty `not reached`; `PassedThrough` rejects `k < 1`
-  (`>= 1`) —
+  (`>= 1`) and `k > 7` —
   `pytest -q tests/unit/test_safe_merge_verdict.py -k pr_state`.
 - [x] AC29 (G6, D9, D10): the EXIT trap calls `reconcile_merged_elsewhere`
   and exits `3` for a failure at step 2 or step 4 while the PR is
@@ -418,6 +440,22 @@ and exits `3`.
   steps 4-5 skipped (--skip-review)`, and `--skip-tests` adds `step 3 lint-only
   (--skip-tests)`; exit codes are unchanged —
   `pytest -q tests/unit/test_safe_merge_verdict.py tests/unit/test_safe_merge_already_merged.py -k "skipped or lint_only"`.
+
+- [x] AC31 (G6, D9): every bad `pr-state` input exits `2` with no traceback
+  (`--passed-through` outside 1..7 or non-ASCII, `--skipped-steps` items
+  outside 1..7, empty or non-ASCII, either skip flag without
+  `--passed-through`, a set that leaves no passed step); the failed step,
+  the actor login and the commit print on one line with no byte below
+  0x20 and no 0x7f —
+  `pytest -q tests/unit/test_safe_merge_verdict.py -k "bad_input or control_characters or out_of_range or spaced_and_unordered"`.
+- [x] AC32 (G1, G6, D9, D10): the script's exit code, winning-merge line
+  and `merged into develop` wording hold for failures at steps 2, 3, 4,
+  the step 6 stale-head path, the step 7 pre-merge read and the step 7
+  failed merge, each with the post-state MERGED, OPEN, CLOSED,
+  unreadable and (where reachable) a crashing helper; the step 7
+  failed-merge cell with a crashing helper cannot be reached, because the
+  same helper already fails the pre-merge read —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py -k across_steps_and_post_states`.
 
 ## History
 
@@ -444,3 +482,9 @@ and exits `3`.
 - 0.7 (2026-12-09): PR #431 review round 4 — the winning-merge audit line
   names the steps skipped by `--skip-review` and a lint-only step 3
   (`pr-state --skipped-steps`, `--lint-only-step3`); AC30.
+- 0.8 (2026-12-09): PR #431 review round 6 — `pr-state` validates its
+  flags (exit `2`, AC31), free text on the audit line drops control
+  characters, the interface block and the CLI line show `StateOutcome` and
+  the skip flags, exit `3` documented for any failure at steps 1-7, NG4
+  (the audit line is not bound to the merge commit, #432), the exit-code
+  matrix (AC32).

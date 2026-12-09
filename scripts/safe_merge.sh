@@ -67,10 +67,13 @@
 #
 # Exit codes :
 #   0 — merged successfully, or merged by someone else during steps 5-7
-#       with all earlier local gate steps passed.
+#       with all earlier local gate steps passed (step 7 included: a
+#       failed ``gh pr merge`` whose re-read finds the PR MERGED).
 #   1 — a gate failed and the user did not authorise the override.
 #   2 — usage error.
-#   3 — merged by someone else, local gate not passed.
+#   3 — merged by someone else, local gate not passed: any failure at
+#       steps 1-7 before this run's own merge, when the re-read at exit
+#       finds the PR MERGED.
 
 set -euo pipefail
 
