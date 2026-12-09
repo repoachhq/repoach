@@ -153,6 +153,7 @@ OUTCOME_SKIP_BEHIND: str = "SKIP_BEHIND"
 OUTCOME_SKIP_MERGE_STATUS_UNRECOGNIZED: str = "SKIP_MERGE_STATUS_UNRECOGNIZED"
 OUTCOME_SKIP_STALE_HEAD: str = "SKIP_STALE_HEAD"
 OUTCOME_SKIP_LEDGER_SKEW: str = "SKIP_LEDGER_SKEW"
+OUTCOME_SKIP_FORK_MANUAL_MERGE: str = "SKIP_FORK_MANUAL_MERGE"
 OUTCOME_FAILED: str = "FAILED"
 
 SUCCESS_OUTCOMES: frozenset[str] = frozenset({OUTCOME_MERGED, OUTCOME_ALREADY_MERGED})
@@ -177,6 +178,7 @@ NON_FATAL_SKIP_OUTCOMES: frozenset[str] = frozenset(
         OUTCOME_SKIP_MERGE_STATUS_UNRECOGNIZED,
         OUTCOME_SKIP_STALE_HEAD,
         OUTCOME_SKIP_LEDGER_SKEW,
+        OUTCOME_SKIP_FORK_MANUAL_MERGE,
     }
 )
 
@@ -1181,10 +1183,13 @@ def run_auto_merge(
     reader's version, never a traceback.
 
     A pull request from a fork (``PullRequest.is_cross_repository``) is
-    verified at :meth:`~repoach.forge.Forge.head_ref_spec` before the gate
-    and again before the squash, and merged pinned to that head without
-    deleting its branch, whatever ``delete_branch`` says: the branch is
-    the contributor's, not ``origin``'s (SP-FORK-GATE-HEAD-REF).
+    verified at :meth:`~repoach.forge.Forge.head_ref_spec` and judged by
+    the same gates, but never merged here: a refused gate keeps its own
+    outcome, and a green one is ``OUTCOME_SKIP_FORK_MANUAL_MERGE`` (exit
+    5) before the pre-squash re-read, so neither the merge nor a branch
+    deletion is ever asked of the forge for a fork. Merging outside code
+    is a maintainer's decision, taken by hand once ``review gate`` is
+    green at the pull head (SP-FORK-GATE-HEAD-REF G4).
 
     The function never raises on a "we should not merge" outcome —
     the caller (CLI) maps the outcome to an exit code.  An
@@ -1418,9 +1423,26 @@ def run_auto_merge(
             )
         )
 
-    tip_sha, tip_err = _ls_remote_tip(
-        forge, head, pr_number=pr_number, cross_repository=cross_repository
-    )
+    if cross_repository:
+        _log.info(
+            "auto_merge.fork_left_to_manual_merge",
+            pr_number=pr_number,
+            base=base,
+            head=head,
+            verified_head=verified_head,
+        )
+        return _persist(
+            AutoMergeResult(
+                pr_number=pr_number,
+                outcome=OUTCOME_SKIP_FORK_MANUAL_MERGE,
+                notes=(
+                    f"fork pull request: gate green at {verified_head[:7]}, "
+                    "not merged automatically; a maintainer merges it by hand"
+                ),
+            )
+        )
+
+    tip_sha, tip_err = _ls_remote_tip(forge, head, pr_number=pr_number)
     if tip_sha is None or tip_sha != verified_head:
         reason = (
             tip_err
@@ -1452,7 +1474,7 @@ def run_auto_merge(
         forge,
         pr_number,
         method=merge_method,
-        delete_branch=delete_branch and not cross_repository,
+        delete_branch=delete_branch,
         head_sha=verified_head,
     )
     if not ok and refusal in _REFUSAL_OUTCOMES:

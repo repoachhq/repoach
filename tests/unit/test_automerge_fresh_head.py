@@ -25,10 +25,12 @@ from repoach.forge.protocol import MergeMethod
 from repoach.review.auto_merge import (
     DEFAULT_REQUIRED_CHECK_NAMES,
     OUTCOME_MERGED,
+    OUTCOME_SKIP_FORK_MANUAL_MERGE,
     OUTCOME_SKIP_GATE,
     OUTCOME_SKIP_STALE_HEAD,
     _ls_remote_tip,
     evaluate_merge_gate,
+    merge_exit_code,
     resolve_verified_head,
     run_auto_merge,
 )
@@ -526,33 +528,87 @@ def test_verified_head_same_repo_keeps_branch_ref(tmp_path: Path) -> None:
     assert "--delete-branch" in _merge_argv(same_repo)[0]
 
 
-def test_run_auto_merge_fork_omits_delete_branch_and_keeps_match_head_commit(
-    tmp_path: Path,
-) -> None:
-    """A green fork merges pinned to the verified head, never deleting the fork's branch.
+def _forge_writes(gh: GitHubForge) -> list[list[str]]:
+    """Every ``gh`` argv that merges or deletes, and every ``git`` argv that is not a read."""
+    gh_writes = [
+        c.args[0]
+        for c in gh._run.call_args_list
+        if c.args[0][:2] == ["pr", "merge"]
+        or "--delete-branch" in c.args[0]
+        or "DELETE" in c.args[0]
+    ]
+    git_writes = [c.args[0] for c in gh._run_git.call_args_list if c.args[0][:1] != ["ls-remote"]]
+    return gh_writes + git_writes
 
-    ``delete_branch=True`` is what the project configured; the fork rule
-    overrides it. Both the fresh-head check and the pre-squash re-read
-    ask ``origin`` for the pull head ref.
+
+def test_run_auto_merge_green_fork_is_left_to_a_manual_merge(tmp_path: Path) -> None:
+    """A fork green on every gate is not merged and its branch is not deleted.
+
+    The head is verified at the pull head ref and the gate is decided at
+    that head, exactly as for a same-repository pull request; only the
+    merge is withheld. ``delete_branch=True`` and a squash method are what
+    the project configured: neither reaches the forge. The single
+    ``ls-remote`` is the fresh-head check, the pre-squash re-read never
+    runs since nothing is squashed.
     """
     pull_ref = "refs/pull/1/head"
+    db = tmp_path / "test.db"
     gh = _make_gh(cross_repository=True, git=_ls_remote_answers(pull_ref, _FRESH_SHA))
 
     with patch(
         "repoach.review.auto_merge.decide_at_head",
         return_value=(_FRESH_SHA, _stub_facts(_FRESH_SHA), MergeDecision(merge=True, reasons=[])),
-    ):
+    ) as mocked_decide:
         res = run_auto_merge(
             1,
             forge=gh,
-            db_path=tmp_path / "test.db",
+            db_path=db,
             sleep=MagicMock(),
             merge_method=MergeMethod.SQUASH,
             delete_branch=True,
         )
 
-    assert res.outcome == OUTCOME_MERGED, res.notes
-    assert _ls_remote_refs(gh) == [pull_ref, pull_ref]
-    [argv] = _merge_argv(gh)
-    assert "--delete-branch" not in argv
-    assert argv[argv.index("--match-head-commit") + 1] == _FRESH_SHA
+    assert res.outcome == OUTCOME_SKIP_FORK_MANUAL_MERGE, res.notes
+    assert res.merged_sha is None
+    assert merge_exit_code(res.outcome) == 5
+    assert _forge_writes(gh) == []
+    assert _ls_remote_refs(gh) == [pull_ref]
+    mocked_decide.assert_called_once()
+    assert mocked_decide.call_args.kwargs["head_sha"] == _FRESH_SHA
+    row = _last_row(db)
+    assert row["outcome"] == OUTCOME_SKIP_FORK_MANUAL_MERGE
+    assert "fork pull request" in str(row["notes"])
+    assert _FRESH_SHA[:7] in str(row["notes"])
+
+
+def test_run_auto_merge_fork_with_a_refused_gate_keeps_the_gate_outcome(tmp_path: Path) -> None:
+    """A fork the gate refuses reports the gate's reasons, not the fork rule."""
+    pull_ref = "refs/pull/1/head"
+    gh = _make_gh(cross_repository=True, git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+    refused = MergeDecision(merge=False, reasons=["1 unresolved review thread(s)"])
+
+    with patch(
+        "repoach.review.auto_merge.decide_at_head",
+        return_value=(_FRESH_SHA, _stub_facts(_FRESH_SHA), refused),
+    ):
+        res = run_auto_merge(1, forge=gh, db_path=tmp_path / "test.db", sleep=MagicMock())
+
+    assert res.outcome == OUTCOME_SKIP_GATE
+    assert "1 unresolved review thread(s)" in res.notes
+    assert _forge_writes(gh) == []
+
+
+def test_run_auto_merge_fork_with_a_stale_pull_head_is_refused_as_stale(tmp_path: Path) -> None:
+    """A fork whose pull head ref disagrees with the API head stops at the fresh-head check."""
+    pull_ref = "refs/pull/1/head"
+    gh = _make_gh(
+        cross_repository=True,
+        api_shas=(_STALE_SHA,),
+        git=_ls_remote_answers(pull_ref, _OTHER_SHA),
+    )
+
+    res = run_auto_merge(1, forge=gh, db_path=tmp_path / "test.db", sleep=MagicMock())
+
+    assert res.outcome == OUTCOME_SKIP_STALE_HEAD
+    assert set(_ls_remote_refs(gh)) == {pull_ref}
+    assert _forge_writes(gh) == []

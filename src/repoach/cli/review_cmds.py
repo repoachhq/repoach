@@ -868,8 +868,8 @@ def review_merge(
       * ``5`` — a non-merge gate prevented action (``SKIP_BASE``,
         ``SKIP_GATE``, ``SKIP_CI_RED``, ``SKIP_CI_FAILED``,
         ``SKIP_CI_TIMEOUT``, ``SKIP_CI_MISSING``, ``SKIP_STALE_HEAD``,
-        ``SKIP_LEDGER_SKEW``). Non-fatal — the next review round can pick
-        it up.
+        ``SKIP_LEDGER_SKEW``, ``SKIP_FORK_MANUAL_MERGE``). Non-fatal — the
+        next review round can pick it up.
       * ``1`` — merge attempted but failed (``FAILED``) or any
         unrecognised outcome.
 
@@ -878,6 +878,11 @@ def review_merge(
     the reason names it with the writer's and this reader's versions and
     says which format a release must carry before this lane can judge
     the head.
+
+    ``SKIP_FORK_MANUAL_MERGE`` (SP-FORK-GATE-HEAD-REF): the pull request
+    comes from a fork and every gate is green at its pull head. This
+    command never merges a fork nor deletes its branch; a maintainer
+    merges it by hand.
 
     Like ``review gate``, the ledger is re-verified on the tree of the
     verified head, never on the checkout's branch; the findings of older
