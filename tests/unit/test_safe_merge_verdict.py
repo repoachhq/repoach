@@ -240,6 +240,116 @@ def test_pr_state_merged_without_actor_or_commit_prints_unknown() -> None:
     assert verdict.lines == ["PR #396 already merged by unknown at unknown"]
 
 
+def test_pr_state_merged_with_passed_through_names_passed_steps() -> None:
+    verdict = pr_state_verdict(
+        json.dumps(
+            {
+                "state": "MERGED",
+                "mergedAt": "2026-12-09T06:00:00Z",
+                "mergeCommit": {"oid": "abcdef1234567890"},
+                "mergedBy": {"login": "app/repoach-merge"},
+            }
+        ),
+        pr_number=396,
+        passed_through=4,
+    )
+
+    assert verdict.word == "already-merged"
+    assert verdict.lines == [
+        "PR #396 merged by app/repoach-merge at abcdef1; local gate steps 1-4 passed"
+    ]
+
+
+def test_pr_state_merged_with_failed_step_names_step() -> None:
+    verdict = pr_state_verdict(
+        json.dumps(
+            {
+                "state": "MERGED",
+                "mergedAt": "2026-12-09T06:00:00Z",
+                "mergeCommit": {"oid": "abcdef1234567890"},
+                "mergedBy": {"login": "app/repoach-merge"},
+            }
+        ),
+        pr_number=396,
+        failed_step="[3/7] scripts/ci_local.sh",
+    )
+
+    assert verdict.word == "already-merged"
+    assert verdict.lines == [
+        "PR #396 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [3/7] scripts/ci_local.sh"
+    ]
+
+
+def test_pr_state_merged_with_empty_failed_step_names_not_reached() -> None:
+    verdict = pr_state_verdict(
+        json.dumps(
+            {
+                "state": "MERGED",
+                "mergedAt": "2026-12-09T06:00:00Z",
+                "mergeCommit": {"oid": "abcdef1234567890"},
+                "mergedBy": {"login": "app/repoach-merge"},
+            }
+        ),
+        pr_number=396,
+        failed_step="",
+    )
+
+    assert verdict.word == "already-merged"
+    assert verdict.lines == [
+        "PR #396 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate not reached"
+    ]
+
+
+def test_pr_state_merged_rejects_both_passed_through_and_failed_step() -> None:
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        pr_state_verdict(
+            json.dumps(
+                {"state": "MERGED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
+            ),
+            pr_number=396,
+            passed_through=4,
+            failed_step="[3/7] scripts/ci_local.sh",
+        )
+
+
+def test_main_pr_state_forwards_passed_through_and_failed_step(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    merged = json.dumps(
+        {
+            "state": "MERGED",
+            "mergedAt": "2026-12-09T06:00:00Z",
+            "mergeCommit": {"oid": "abcdef1234567890"},
+            "mergedBy": {"login": "app/repoach-merge"},
+        }
+    )
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(merged))
+    assert main(["pr-state", "--pr", "396", "--passed-through", "5"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "already-merged",
+        "PR #396 merged by app/repoach-merge at abcdef1; local gate steps 1-5 passed",
+    ]
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(merged))
+    assert main(["pr-state", "--pr", "396", "--failed-step", "[3/7] scripts/ci_local.sh"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "already-merged",
+        "PR #396 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [3/7] scripts/ci_local.sh",
+    ]
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(merged))
+    assert main(["pr-state", "--pr", "396", "--failed-step", ""]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "already-merged",
+        "PR #396 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate not reached",
+    ]
+
+
 def test_pr_state_open_is_not_merged() -> None:
     verdict = pr_state_verdict(
         json.dumps({"state": "OPEN", "mergedAt": None, "mergeCommit": None, "mergedBy": None}),

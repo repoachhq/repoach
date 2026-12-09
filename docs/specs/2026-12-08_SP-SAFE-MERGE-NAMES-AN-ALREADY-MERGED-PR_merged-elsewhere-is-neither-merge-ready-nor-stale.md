@@ -376,33 +376,33 @@ and exits `3`.
 - [x] AC22 (D2): the gate exits 5 and the operator types `merge` →
   "Override accepted", steps 6 and 7 run, the PR is merged —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_refused_gate_override_typed_merge_reaches_the_guarded_merge`.
-- [ ] AC23 (G6, D9): step 1 sees the PR is already `MERGED` (failed
+- [x] AC23 (G6, D9): step 1 sees the PR is already `MERGED` (failed
   before step 1 finished) → exit `3`, exactly one winning-merge line
   `PR #<N> merged by <login> at <sha7> before the local gate finished; local gate not reached`,
   no `gh pr merge`, no `"merged into develop"` —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_step1_already_merged_exits_three_naming_not_reached`.
-- [ ] AC24 (G6, D9): step 3 (`scripts/ci_local.sh`) exits non-zero while
+- [x] AC24 (G6, D9): step 3 (`scripts/ci_local.sh`) exits non-zero while
   another actor merged the PR meanwhile → exit `3`, exactly one
   winning-merge line
   `PR #<N> merged by <login> at <sha7> before the local gate finished; local gate failed at [3/7] scripts/ci_local.sh`,
   no `gh pr merge`, no `"merged into develop"`, the original branch
   checked out last —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_step3_failure_when_merged_meanwhile_exits_three`.
-- [ ] AC25 (G6, D9): step 3 exits non-zero (e.g. exit `7`) while the PR
+- [x] AC25 (G6, D9): step 3 exits non-zero (e.g. exit `7`) while the PR
   is still `OPEN` → original exit code (`7`) preserved unchanged, no
   winning-merge line, no `gh pr merge`, the original branch checked out
   last —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_step3_failure_when_not_merged_preserves_exit_code`.
-- [ ] AC26 (G1, G7, D5, D10): steps 1–6 pass and `gh pr merge` fails
+- [x] AC26 (G1, G7, D5, D10): steps 1–6 pass and `gh pr merge` fails
   because another actor merged in the narrow window → exit `0`,
   `PR #<N> merged by <login> at <sha7>; local gate steps 1-6 passed`,
   no `"merged into develop"`, the original branch checked out last —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_gh_pr_merge_beaten_by_concurrent_merge_exits_zero_without_success_wording`.
-- [ ] AC27 (G7, D10): when this run itself merges, `"PR #<N> merged into develop"`
+- [x] AC27 (G7, D10): when this run itself merges, `"PR #<N> merged into develop"`
   is printed; and `scripts/safe_merge.sh` documents exit `3` as
   `"merged by someone else, local gate not passed"` —
   `pytest -q tests/unit/test_safe_merge_already_merged.py::test_this_run_merged_prints_success_wording_and_exit_3_is_documented`.
-- [ ] AC28 (D1, D9): `pr_state_verdict` renders the `passed_through`,
+- [x] AC28 (D1, D9): `pr_state_verdict` renders the `passed_through`,
   `failed_step` (`[k/7] <label>` and empty `not reached`), and rejects
   both flags together —
   `pytest -q tests/unit/test_safe_merge_verdict.py -k pr_state`.

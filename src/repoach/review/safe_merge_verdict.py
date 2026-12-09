@@ -9,8 +9,9 @@ and names one verdict word the script switches on, so every rule that
 decides lives here, under unit tests, and the shell only dispatches.
 
 Run as ``python -m repoach.review.safe_merge_verdict gate --pr <N> --rc
-<rc>`` (gate stdout on stdin) or ``... pr-state --pr <N>`` (the stdout
-of ``gh pr view --json state,mergedAt,mergeCommit,mergedBy`` on stdin).
+<rc>`` (gate stdout on stdin) or ``... pr-state --pr <N>
+[--passed-through <k> | --failed-step <step>]`` (the stdout of
+``gh pr view --json state,mergedAt,mergeCommit,mergedBy`` on stdin).
 The first stdout line is the verdict word, the next ones are the lines
 the script prints. The exit code is 0 whatever the verdict.
 """
@@ -171,21 +172,43 @@ def _nested_text(payload: Mapping[str, object], key: str, field: str) -> str | N
     return value if isinstance(value, str) and value else None
 
 
-def pr_state_verdict(stdout: str, *, pr_number: int) -> SafeMergeVerdict:
+def pr_state_verdict(
+    stdout: str,
+    *,
+    pr_number: int,
+    passed_through: int | None = None,
+    failed_step: str | None = None,
+) -> SafeMergeVerdict:
     """Name whether the pull request is already merged.
 
     Args:
         stdout: The output of ``gh pr view --json
             state,mergedAt,mergeCommit,mergedBy``.
         pr_number: The pull request, for the printed line.
+        passed_through: When set, the last local-gate step passed before
+            the winning merge was detected (renders ``local gate steps
+            1-<k> passed``).
+        failed_step: When set, the step that exited non-zero when the PR
+            was found merged at exit (empty string renders ``local gate
+            not reached``; non-empty renders ``local gate failed at
+            <step>``). Mutually exclusive with ``passed_through``.
 
     Returns:
-        ``already-merged`` with ``PR #<N> already merged by <login> at
-        <sha7>`` (``unknown`` for a missing actor or commit) when the
-        state is ``MERGED``; ``closed`` with ``PR #<N> was closed without
-        merge`` when the state is ``CLOSED``; ``not-merged`` for any other
-        state; ``unevaluable`` when the output carries no state.
+        ``already-merged`` with the single operator-facing line naming
+        actor and commit (``unknown`` for a missing actor or commit)
+        when the state is ``MERGED``; ``closed`` with ``PR #<N> was
+        closed without merge`` when the state is ``CLOSED``;
+        ``not-merged`` for any other state; ``unevaluable`` when the
+        output carries no state.
+
+    Raises:
+        ValueError: When both ``passed_through`` and ``failed_step`` are
+            given, or when ``passed_through`` is less than 1.
     """
+    if passed_through is not None and failed_step is not None:
+        raise ValueError("passed_through and failed_step are mutually exclusive")
+    if passed_through is not None and passed_through < 1:
+        raise ValueError("passed_through must be >= 1")
     payload = _decode_object(stdout)
     state = payload.get("state") if payload is not None else None
     if payload is None or not isinstance(state, str):
@@ -197,16 +220,28 @@ def pr_state_verdict(stdout: str, *, pr_number: int) -> SafeMergeVerdict:
     actor = _nested_text(payload, "mergedBy", "login") or UNKNOWN
     commit = _nested_text(payload, "mergeCommit", "oid")
     sha7 = commit[:7] if commit else UNKNOWN
-    return SafeMergeVerdict(
-        word="already-merged", lines=[f"PR #{pr_number} already merged by {actor} at {sha7}"]
-    )
+    if failed_step is not None:
+        step_text = _one_line(failed_step)
+        suffix = f"local gate failed at {step_text}" if step_text else "local gate not reached"
+        line = (
+            f"PR #{pr_number} merged by {actor} at {sha7} before the local gate finished; {suffix}"
+        )
+    elif passed_through is not None:
+        line = (
+            f"PR #{pr_number} merged by {actor} at {sha7};"
+            f" local gate steps 1-{passed_through} passed"
+        )
+    else:
+        line = f"PR #{pr_number} already merged by {actor} at {sha7}"
+    return SafeMergeVerdict(word="already-merged", lines=[line])
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Read stdin, print the verdict word and its lines.
 
     Args:
-        argv: ``gate --pr <N> --rc <rc>`` or ``pr-state --pr <N>``.
+        argv: ``gate --pr <N> --rc <rc>`` or ``pr-state --pr <N>
+            [--passed-through <k> | --failed-step <step>]``.
 
     Returns:
         0; the verdict is the first stdout line. Logs go to stderr, so
@@ -220,12 +255,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     gate.add_argument("--rc", type=int, required=True)
     state = sub.add_parser("pr-state")
     state.add_argument("--pr", type=int, required=True)
+    state_mode = state.add_mutually_exclusive_group()
+    state_mode.add_argument("--passed-through", type=int, default=None)
+    state_mode.add_argument("--failed-step", type=str, default=None)
     args = parser.parse_args(argv)
     stdin = sys.stdin.read()
     if args.command == "gate":
         verdict = gate_verdict(stdin, args.rc, pr_number=args.pr)
     else:
-        verdict = pr_state_verdict(stdin, pr_number=args.pr)
+        verdict = pr_state_verdict(
+            stdin,
+            pr_number=args.pr,
+            passed_through=args.passed_through,
+            failed_step=args.failed_step,
+        )
     print(verdict.render())
     return 0
 
