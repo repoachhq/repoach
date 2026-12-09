@@ -51,7 +51,7 @@ Measured 2026-12-08 on `ad28e4f` (`origin/develop`). Issue #393.
 | F7 | The forge has no dismissal write; every numbered write passes `write_barrier` (read-only refusal, then the PR state) | `src/repoach/forge/protocol.py:425-450` |
 | F8 | GitLab's `reviews` lists only approvals, as `APPROVED`; its `post_review` posts a note and never a change request, so GitLab has nothing to dismiss | `src/repoach/forge/gitlab.py:741-758`, `:856-899` |
 | F9 | `review pr` runs inside `usage_run`, so `current_run_id()` names the run while it publishes | `src/repoach/cli/review_cmds.py:460`, `src/repoach/providers/usage.py:255` |
-| F10 | In CI the review runs from a checkout of the PR head, so the `repoach.toml` it reads is written by the PR author; `effective_bot_username` honours `[review].bot_username` from that file over the forge default | `.github/workflows/auto-review.yml:245-250`, `:633`; `src/repoach/project/resolve.py:209-210` |
+| F10 | In CI the review runs from a checkout of the PR head, so the `repoach.toml` it reads is written by the PR author; `effective_bot_username` honours `[review].bot_username` from that file over the forge default | `.github/workflows/auto-review.yml:245-250`, `:633`; `src/repoach/project/resolve.py` (`effective_bot_username`, `bot_username_precedence`) |
 | F11 | The batched review `POST pulls/<N>/reviews` answers with the created review, whose `user.login` is the account the token belongs to | GitHub REST "Create a review for a pull request" response; `src/repoach/forge/github.py:1592-1616` |
 
 ## Decisions (0.1, 2026-12-08)
