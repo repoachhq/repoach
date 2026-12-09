@@ -140,13 +140,20 @@ restore_branch() {
 current_step=""
 passed_steps=0
 merged_by_this_run="no"
+readonly EXIT_MERGED_ELSEWHERE=3
+
+begin_step() {
+    passed_steps=$(($1 - 1))
+    current_step="$2"
+    bold "$current_step"
+}
 
 reconcile_merged_elsewhere() {
     local state_verdict=""
     state_verdict=$(pr_state_verdict --failed-step "$current_step") || state_verdict=""
     if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
         fail "$(verdict_lines "$state_verdict")"
-        return 3
+        return "$EXIT_MERGED_ELSEWHERE"
     fi
     return 0
 }
@@ -196,10 +203,8 @@ if [[ "$base_ref" != "develop" ]] ; then
     exit 1
 fi
 ok "base=$base_ref state=$state head=$head_ref"
-passed_steps=1
 
-current_step="[2/7] sync local checkout with PR head + origin/develop"
-bold "$current_step"
+begin_step 2 "[2/7] sync local checkout with PR head + origin/develop"
 if ! git diff --quiet HEAD 2>/dev/null || ! git diff --cached --quiet 2>/dev/null ; then
     fail "uncommitted changes detected — commit or stash before safe_merge"
     git status --short
@@ -217,28 +222,22 @@ if ! git merge --no-edit origin/develop ; then
     exit 1
 fi
 ok "checked out $head_ref + merged origin/develop"
-passed_steps=2
 
-current_step="[3/7] scripts/ci_local.sh"
-bold "$current_step"
+begin_step 3 "[3/7] scripts/ci_local.sh"
 if [[ "$skip_tests" == "yes" ]] ; then
     ./scripts/ci_local.sh --fast
 else
     ./scripts/ci_local.sh
 fi
-passed_steps=3
 
-current_step="[4/7] repoach review pr $pr_number"
-bold "$current_step"
+begin_step 4 "[4/7] repoach review pr $pr_number"
 if [[ "$skip_review" == "yes" ]] ; then
     echo "  (skipped via --skip-review — verdict check also skipped)"
 else
     repoach review pr "$pr_number"
 fi
-passed_steps=4
 
-current_step="[5/7] pure merge gate (repoach review gate)"
-bold "$current_step"
+begin_step 5 "[5/7] pure merge gate (repoach review gate)"
 if [[ "$skip_review" == "yes" ]] ; then
     echo "  (skipped — --skip-review implies the user accepts no automated gate)"
 else
@@ -308,10 +307,8 @@ else
         gate_attempt=$((gate_attempt + 1))
     done
 fi
-passed_steps=5
 
-current_step="[6/7] fresh-head guard (SP-AUTOMERGE-FRESH-HEAD)"
-bold "$current_step"
+begin_step 6 "[6/7] fresh-head guard (SP-AUTOMERGE-FRESH-HEAD)"
 api_head=$(gh pr view "$pr_number" --json headRefOid --jq .headRefOid)
 remote_head=$(git ls-remote origin "refs/heads/$head_ref" | awk '{print $1}')
 if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote_head" ]] ; then
@@ -327,10 +324,8 @@ if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote
     exit 1
 fi
 ok "head verified api=remote=$api_head"
-passed_steps=6
 
-current_step="[7/7] gh pr merge --squash"
-bold "$current_step"
+begin_step 7 "[7/7] gh pr merge --squash"
 state_verdict=$(pr_state_verdict --passed-through "$passed_steps") || state_verdict=""
 case "$(verdict_word "$state_verdict")" in
     already-merged)
