@@ -1744,6 +1744,31 @@ async def test_antigravity_failure_measure_attached_on_zero_exit_without_result_
     assert type(exc) is ProviderError
 
 
+@pytest.mark.parametrize(
+    ("exit_code", "status"),
+    [(1, "SUCCESS"), (0, None), (0, "WAITING")],
+    ids=["nonzero-exit", "missing-result", "non-success-status"],
+)
+async def test_measure_log_line_carries_request_id(
+    fake_agy: FakeAgy, exit_code: int, status: str | None
+) -> None:
+    """AC14: each measured failure can be traced to its request."""
+    lines = [] if status is None else [_result_event(status=status)]
+    fake_agy.configure(lines=lines, exit_code=exit_code)
+    request_id = "req_measure_14"
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        await _collect_until_error(_provider(fake_agy), make_request(), request_id=request_id)
+    finally:
+        logger.remove(sink_id)
+
+    measure_lines = [m for m in messages if m.startswith("ANTIGRAVITY_FAILURE_MEASURE:")]
+    assert len(measure_lines) == 1
+    prefix = measure_lines[0].partition("{")[0]
+    assert f"request_id={request_id}" in prefix.split()
+
+
 async def test_antigravity_success_turn_emits_no_failure_measure(
     fake_agy: FakeAgy,
 ) -> None:
