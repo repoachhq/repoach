@@ -32,6 +32,9 @@ from repoach.review.orchestrator import ReviewTeamOrchestrator, TeamOutcome
 from repoach.review.reviewer import Architect, ReviewVerdict, Scribe, Sentinel
 from tests.unit.test_review_team import _StubGitHubForge
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 APPROVE = json.dumps({"verdict": "APPROVE", "summary": "looks right", "comments": []})
 
 

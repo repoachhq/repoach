@@ -1,11 +1,11 @@
 ---
 id: SP-REVIEW-CONVERGES
 title: Umbrella — a review converges in a few rounds, remembers every round, re-raises nothing settled, reviews the delta, blocks only on minor and worse, and runs on a metered budget
-version: 0.9
+version: 0.10
 status: approved
 author: agent
 created: 2026-11-15
-updated: 2026-11-18
+updated: 2026-12-08
 
 owns:
   code: []
@@ -19,6 +19,23 @@ constraints:
 ---
 
 # Umbrella — a review converges
+
+## Amendment (0.10, 2026-12-08): a round budget is a safety net, not the convergence mechanism
+
+Issue #398 (owner, 2026-12-08): a review bot can raise new minor
+findings on every push, so a merge request can loop without end (seven
+rounds on #385). NG3 ("no round cap") is withdrawn: SP-REVIEW-ROUND-BUDGET
+counts the fix rounds of a merge request from the ledger and, past
+`[review].max_rounds` (default 4), stops the Coder and escalates by name;
+its later slices add the systemic analysis, the extra rounds after it and
+the same-family stop. "Easy solution rejected" still holds for what it
+rejects: a cap is not how the family converges; the rows of G1 remain the
+mechanism and the budget is the net under them. F6 is amended: the
+orchestrator has no round cap at `5354767`; at `48c262d` the Coder has its
+own narrower cap (`MAX_CODER_ROUNDS = 3`, its own pushes only,
+`src/repoach/review/stuck.py:48`), and SP-REVIEW-ROUND-BUDGET adds the
+merge-request-wide budget. The budget is not a row of G1 and adds no edge
+to this spec: it orders nothing in the family and depends on none of it.
 
 ## Amendment (0.8, 2026-11-18): the family is for everyone; the owner's projects are a reference measurement
 
@@ -84,7 +101,7 @@ each fact is re-cited with its lines in the child that acts on it.
 | F3 | `{RESOLVED_DISAGREEMENTS}` takes only threads whose reply is by the trusted bot login and carries the evidence sentinel, eight per role at most; the owner's and the agents' refutations are never fed back | `src/repoach/review/thread_context.py:96`, `:182-215` |
 | F4 | De-duplication is per head: the same fingerprint at the same head stamps the row; a fingerprint refuted at another head is re-opened to `proposed` | `src/repoach/review/findings_bridge.py:6-9`, `:168-186` |
 | F5 | `nit` and `minor` are `ADVISORY`; a nit-only verdict is auto-promoted to `APPROVE`; but every posted comment is a resolvable discussion and every open discussion blocks the merge | `findings_bridge.py:59-64`; `orchestrator.py:918-928`; `docs/merge_gate.md:12-31` |
-| F6 | There is no round cap, no delta review and no accepted-memory: `grep -n "max_round\|delta\|accepted" orchestrator.py` → 0 | `src/repoach/review/orchestrator.py` |
+| F6 | There is no round cap, no delta review and no accepted-memory: `grep -n "max_round\|delta\|accepted" orchestrator.py` → 0 (0.10: the round budget is SP-REVIEW-ROUND-BUDGET's, see the 0.10 amendment) | `src/repoach/review/orchestrator.py` |
 | F7 | !366: twelve rounds, threads per round 11, 4, 6, 6, 5, 3, 5, 5, 4, 6, 8, 8; rounds 9–11: 15 of 18 remarks on code the previous fix added; round 12: 2 of 8 re-raised points settled with a measurement, 3 of 8 asked to confirm tests a reply had already cited | Yoob `.claude/worktrees/agent-a207d792b5083352e/tmp/REVIEW-SPEC.md` §4–§6 |
 | F8 | When the owner's Claude Max five-hour quota ran out, the `claude` CLI's usage-limit answer was classified `provider_error` and three strikes quarantined `claude_code/*` for 21 600 s; the review gate was red several times for it | `src/repoach/llm_proxy/api/services.py:120`; `routing/breaker.py:122-147`; `config/settings.py:343-348` |
 | F9 | The owner installed a workspace-scoped Anthropic key (`REPOACH_ANTHROPIC_API_KEY`, `settings.py:253`), valid (`GET /v1/models` → 200), backed by 100 € of credits; no chain names an `anthropic/…` hop yet, so nothing is spent; a user-level key was refused for lack of `anthropic-workspace-id` | coordinator, 2026-11-15; `chains.env:88,98,107` |
@@ -195,7 +212,7 @@ SP-REVIEW-TOKEN-ESTIMATE (0.7: cited by no row).
 
 - NG1: no cross-merge-request memory (SP-REVIEW-MEMORY-STORE, its own family).
 - NG2: no change to the coder, planner or developer loops.
-- NG3: no round cap.
+- NG3 (withdrawn 0.10, #398): a round budget exists, SP-REVIEW-ROUND-BUDGET; the family still converges by its rows, not by the cap.
 - NG4: no change to the owner's `/resolve` and `/reopen` (SP-OWNER-SETTLES-A-FINDING).
 
 ## Assumptions

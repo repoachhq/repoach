@@ -26,6 +26,9 @@ from repoach.review.orchestrator import ReviewTeamOrchestrator, TeamOutcome
 from tests.unit.test_review_team import _StubGitHubForge
 from tests.unit.test_review_transport_error_verdict import _install_unreachable_reviewers
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 _SRC = Path(__file__).resolve().parents[2] / "src"
 
 

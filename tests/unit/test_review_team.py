@@ -32,6 +32,9 @@ from repoach.review.reviewer import (
 )
 from tests.forge_fakes import NO_OPEN_THREADS
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 _BOT = "github-actions[bot]"
 
 
@@ -341,7 +344,16 @@ class _StubGitHubForge(GitHubForge):
     ``upsert_marked_comment``...) runs unchanged on top of the stubbed
     transport, so the orchestrator's posting sequence is exercised
     through the same code it uses in production.
+
+    ``base_ref_name`` is the base ``gh pr view`` reports, ``develop`` by
+    default; a module using this stub resolves it with ``base_resolves``,
+    so that an assertion of "no archive write" is not met by an unknown
+    base. A test of the unknown base sets it empty: ``gh pr view`` then
+    reports none, and the round budget leaves the archive unwritten
+    (SP-REVIEW-ROUND-BUDGET 0.5 D2b).
     """
+
+    base_ref_name = "develop"
 
     def __init__(
         self,
@@ -360,9 +372,10 @@ class _StubGitHubForge(GitHubForge):
 
     def _run(self, args: list[str], *, input_data: str | None = None) -> GhResult:
         if args[:2] == ["pr", "view"]:
-            return GhResult(
-                0, json.dumps({"headRefName": "feat/stub-head", "state": "OPEN"}), "", argv=args
-            )
+            view = {"headRefName": "feat/stub-head", "state": "OPEN"}
+            if self.base_ref_name:
+                view["baseRefName"] = self.base_ref_name
+            return GhResult(0, json.dumps(view), "", argv=args)
         if args[:3] == ["api", "--paginate", "--slurp"]:
             return GhResult(0, "[[]]", "", argv=args)
         if args[:2] == ["api", "graphql"]:
@@ -721,6 +734,25 @@ def test_review_pr_writes_archive_comment_when_posting(tmp_path, monkeypatch):
     assert "```json" in body
     assert '"pr_number": 42' in body
     assert '"final_verdict": "APPROVE"' in body
+
+
+def test_stub_without_base_skips_archive_upsert(tmp_path, monkeypatch):
+    """A stub reporting no base posts its reviews and leaves the archive unwritten."""
+    out = _outcome(BotRole.ARCHITECT, ReviewVerdict.APPROVE)
+    for role in ("Architect", "Sentinel", "Tester", "Scribe"):
+        monkeypatch.setattr(
+            f"repoach.review.orchestrator.{role}",
+            lambda **_kw: _StubReviewer(out),
+        )
+    gh = _StubGitHubForge()
+    gh.base_ref_name = ""
+    orch = ReviewTeamOrchestrator(forge=gh, db_path=tmp_path / "review.db", post_to_github=True)
+    team = orch.review_pr(pr_number=8)
+
+    assert team.posted_reviews == 4
+    assert team.round_budget is not None
+    assert team.round_budget.archive_read is False
+    assert gh.archive_calls == []
 
 
 def test_review_pr_skips_archive_when_dry_run(tmp_path, monkeypatch):

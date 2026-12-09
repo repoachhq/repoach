@@ -84,6 +84,7 @@ class _FakeTeam:
     repost_skipped: list[dict[str, object]] = field(default_factory=list)
     repost_lines: list[str] = field(default_factory=list)
     nit_digest: NitDigest | None = None
+    round_budget: Any = None
     nits_json = TeamOutcome.nits_json
 
 

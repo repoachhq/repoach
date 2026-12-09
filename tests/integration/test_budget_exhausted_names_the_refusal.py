@@ -41,6 +41,9 @@ from tests.unit.test_budget_gate_dispatch import CountingProvider, FakeRegistry
 from tests.unit.test_review_team import _StubGitHubForge
 from tests.unit.test_universal_install import _repo
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 APPROVE = json.dumps({"verdict": "APPROVE", "summary": "looks right", "comments": []})
 SINCE = date(2026, 11, 15)
 FALLBACK_LINE = re.compile(
@@ -203,11 +206,13 @@ def _spend_rows(state_db: Path) -> int:
         return int(conn.execute(select(func.count()).select_from(anthropic_spend)).scalar() or 0)
 
 
+@pytest.mark.usefixtures("base_resolves")
 def test_review_pr_completes_on_the_subscription_and_names_it_in_json_and_comment(
     tmp_path: Path, gateway: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("REPOACH_BUDGET_USD", BUDGET)
     forge = _StubGitHubForge()
+    forge.base_ref_name = "develop"
     with patch("repoach.cli.review_cmds.run_review", _review(tmp_path, forge, gateway)):
         result = CliRunner().invoke(review_app, ["pr", "288"])
 

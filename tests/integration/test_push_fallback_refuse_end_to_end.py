@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from repoach.forge import Diff, PullRequest
+from repoach.forge import Comment, Diff, PullRequest
 from repoach.review import coder_loop
 from repoach.review.coder_findings import run_coder_fix_from_findings
 from repoach.review.findings import (
@@ -71,6 +71,11 @@ class _ScriptedGh:
     def diff(self, number: int) -> Diff:
         del number
         return Diff(text="diff")
+
+    def conversation_comments(self, number: int) -> list[Comment]:
+        """No archive comment on the PR yet (SP-REVIEW-ROUND-BUDGET reads them)."""
+        del number
+        return []
 
 
 class _FakeCoder:

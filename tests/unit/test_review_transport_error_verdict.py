@@ -32,6 +32,9 @@ from repoach.review.reviewer import (
 )
 from tests.unit.test_review_team import _StubGitHubForge
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 
 class _UnreachableGatewayLoop:
     """Agent-loop boundary fake: every call fails at the transport layer."""
