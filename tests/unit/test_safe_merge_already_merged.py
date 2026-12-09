@@ -1,4 +1,4 @@
-"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9, AC11-AC12, AC14-AC16, AC18-AC22 — safe_merge.sh.
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9, AC11-AC12, AC14-AC16, AC18-AC27, AC29, AC30, AC32 — safe_merge.sh.
 
 Issue #396: ``repoach review gate`` exits 0 for an already-merged PR,
 ``safe_merge.sh`` printed "pure gate satisfied — merge-ready" with facts
@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -41,7 +42,10 @@ case "$*" in
         ;;
     "pr merge"*)
         printf 'MERGE_FAKE_INVOKED\\n' >> "$FAKE_CALL_LOG"
-        exit 0
+        if [[ -n "${{FAKE_MERGE_POST_STATE_JSON:-}}" ]] ; then
+            cp "$FAKE_MERGE_POST_STATE_JSON" "$FAKE_PR_STATE_JSON"
+        fi
+        exit "${{FAKE_MERGE_RC:-0}}"
         ;;
     "pr view"*"--json state,mergedAt"*)
         if [[ ! -f "$FAKE_PR_STATE_JSON" ]] ; then
@@ -54,7 +58,7 @@ case "$*" in
         echo "develop"
         ;;
     "pr view"*"--json state"*)
-        echo "OPEN"
+        echo "${{FAKE_INITIAL_STATE:-OPEN}}"
         ;;
     "pr view"*"--json headRefName"*)
         echo "{_HEAD_BRANCH}"
@@ -81,6 +85,14 @@ case "$1" in
     checkout)
         echo "$2" > "$FAKE_BRANCH_FILE"
         ;;
+    merge)
+        if [[ "${{2:-}}" == "--no-edit" ]] ; then
+            if [[ -n "${{FAKE_GIT_MERGE_POST_STATE_JSON:-}}" ]] ; then
+                cp "$FAKE_GIT_MERGE_POST_STATE_JSON" "$FAKE_PR_STATE_JSON"
+            fi
+            exit "${{FAKE_GIT_MERGE_RC:-0}}"
+        fi
+        ;;
     ls-remote)
         if [[ -n "$FAKE_REMOTE_SHA" ]] ; then
             printf '%s\\trefs/heads/{_HEAD_BRANCH}\\n' "$FAKE_REMOTE_SHA"
@@ -100,6 +112,12 @@ case "$*" in
         cat "$FAKE_GATE_JSON"
         exit "$FAKE_GATE_RC"
         ;;
+    "review pr"*)
+        if [[ -n "${FAKE_REVIEW_POST_STATE_JSON:-}" ]] ; then
+            cp "$FAKE_REVIEW_POST_STATE_JSON" "$FAKE_PR_STATE_JSON"
+        fi
+        exit "${FAKE_REVIEW_RC:-0}"
+        ;;
     *)
         exit 0
         ;;
@@ -111,7 +129,10 @@ printf 'sleep %s\\n' "$*" >> "$FAKE_CALL_LOG"
 """
 
 _FAKE_CI_LOCAL = """#!/usr/bin/env bash
-exit 0
+if [[ -n "${FAKE_CI_POST_STATE_JSON:-}" ]] ; then
+    cp "$FAKE_CI_POST_STATE_JSON" "$FAKE_PR_STATE_JSON"
+fi
+exit "${FAKE_CI_RC:-0}"
 """
 
 _CRASHING_HELPER_PYTHON = """#!/usr/bin/env bash
@@ -185,6 +206,16 @@ def _run(
     pr_state: dict[str, object] | None = None,
     helper_crashes_on: str | None = None,
     stdin: str = "",
+    initial_state: str = "OPEN",
+    ci_rc: int = 0,
+    ci_post_state: dict[str, object] | None = None,
+    merge_rc: int = 0,
+    merge_post_state: dict[str, object] | None = None,
+    git_merge_rc: int = 0,
+    git_merge_post_state: dict[str, object] | None = None,
+    review_rc: int = 0,
+    review_post_state: dict[str, object] | None = None,
+    script_args: tuple[str, ...] = (),
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     fixture_scripts = tmp_path / "fixture_repo" / "scripts"
     fixture_scripts.mkdir(parents=True)
@@ -223,8 +254,29 @@ def _run(
     env["FAKE_REMOTE_SHA"] = remote_sha
     env["FAKE_PR_STATE_JSON"] = str(state_file)
     env["FAKE_BRANCH_FILE"] = str(branch_file)
+    env["FAKE_INITIAL_STATE"] = initial_state
+    env["FAKE_CI_RC"] = str(ci_rc)
+    env["FAKE_MERGE_RC"] = str(merge_rc)
+    env["FAKE_GIT_MERGE_RC"] = str(git_merge_rc)
+    env["FAKE_REVIEW_RC"] = str(review_rc)
+    if git_merge_post_state is not None:
+        git_merge_post_file = tmp_path / "git_merge_post_state.json"
+        git_merge_post_file.write_text(json.dumps(git_merge_post_state), encoding="utf-8")
+        env["FAKE_GIT_MERGE_POST_STATE_JSON"] = str(git_merge_post_file)
+    if review_post_state is not None:
+        review_post_file = tmp_path / "review_post_state.json"
+        review_post_file.write_text(json.dumps(review_post_state), encoding="utf-8")
+        env["FAKE_REVIEW_POST_STATE_JSON"] = str(review_post_file)
+    if ci_post_state is not None:
+        ci_post_file = tmp_path / "ci_post_state.json"
+        ci_post_file.write_text(json.dumps(ci_post_state), encoding="utf-8")
+        env["FAKE_CI_POST_STATE_JSON"] = str(ci_post_file)
+    if merge_post_state is not None:
+        merge_post_file = tmp_path / "merge_post_state.json"
+        merge_post_file.write_text(json.dumps(merge_post_state), encoding="utf-8")
+        env["FAKE_MERGE_POST_STATE_JSON"] = str(merge_post_file)
     result = subprocess.run(
-        [str(fixture_scripts / "safe_merge.sh"), "42"],
+        [str(fixture_scripts / "safe_merge.sh"), "42", *script_args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -246,7 +298,8 @@ def test_gate_already_merged_exits_zero_without_merging(tmp_path: Path) -> None:
 
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-    assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
+    assert "PR #42 merged by app/repoach-merge at abcdef1; local gate steps 1-4 passed" in out
+    assert "merged into develop" not in out
     assert "merge-ready" not in out
     assert "stale head" not in out
     assert '"ci_green": "unknown"' in out
@@ -262,6 +315,7 @@ def test_gate_already_merged_with_unreadable_state_names_the_gate_reason(tmp_pat
     assert result.returncode == 0, out
     assert "PR #42 already merged (ALREADY_MERGED: #42 is already merged into 'develop')" in out
     assert "already merged by" not in out
+    assert "merged into develop" not in out
     assert "merge-ready" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
     assert _restored_last(calls), calls
@@ -272,7 +326,8 @@ def test_merged_during_run_exits_zero_without_merging(tmp_path: Path) -> None:
 
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-    assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
+    assert "PR #42 merged by app/repoach-merge at abcdef1; local gate steps 1-5 passed" in out
+    assert "merged into develop" not in out
     assert "stale head" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
     assert _restored_last(calls), calls
@@ -284,7 +339,8 @@ def test_merged_just_before_the_merge_exits_zero_without_merging(tmp_path: Path)
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
     assert "head verified" in out
-    assert "PR #42 already merged by app/repoach-merge at abcdef1" in out
+    assert "PR #42 merged by app/repoach-merge at abcdef1; local gate steps 1-6 passed" in out
+    assert "merged into develop" not in out
     assert "MERGE_FAKE_INVOKED" not in calls
     assert _restored_last(calls), calls
 
@@ -497,3 +553,358 @@ def test_unreadable_state_before_the_merge_refuses(tmp_path: Path) -> None:
     assert "could not re-read the state of PR #42 — refusing to merge" in out
     assert "MERGE_FAKE_INVOKED" not in calls
     assert _restored_last(calls), calls
+
+
+def test_step1_already_merged_exits_three_naming_not_reached(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        initial_state="MERGED",
+        pr_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate not reached"
+    )
+    matching_lines = [line for line in result.stdout.splitlines() if expected in line]
+    assert result.returncode == 3, out
+    assert len(matching_lines) == 1, result.stdout
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_step3_failure_when_merged_meanwhile_exits_three(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        initial_state="OPEN",
+        pr_state=_OPEN_STATE,
+        ci_rc=1,
+        ci_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [3/7] scripts/ci_local.sh"
+    )
+    matching_lines = [line for line in result.stdout.splitlines() if expected in line]
+    assert result.returncode == 3, out
+    assert len(matching_lines) == 1, result.stdout
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step3_failure_when_not_merged_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        initial_state="OPEN",
+        pr_state=_OPEN_STATE,
+        ci_rc=7,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 7, out
+    assert "before the local gate finished" not in out
+    assert "merged by" not in out
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step3_failure_when_closed_without_merge_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        initial_state="OPEN",
+        pr_state=_OPEN_STATE,
+        ci_rc=7,
+        ci_post_state=_CLOSED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 7, out
+    assert "before the local gate finished" not in out
+    assert "merged by" not in out
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step2_merge_conflict_when_merged_meanwhile_exits_three(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_OPEN_STATE,
+        git_merge_rc=1,
+        git_merge_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [2/7] sync local checkout with PR head + origin/develop"
+    )
+    matching_lines = [line for line in result.stdout.splitlines() if expected in line]
+    assert result.returncode == 3, out
+    assert len(matching_lines) == 1, result.stdout
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step4_failure_when_merged_meanwhile_exits_three(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_OPEN_STATE,
+        review_rc=1,
+        review_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [4/7] repoach review pr 42"
+    )
+    matching_lines = [line for line in result.stdout.splitlines() if expected in line]
+    assert result.returncode == 3, out
+    assert len(matching_lines) == 1, result.stdout
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step_failure_with_unreadable_state_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=None, ci_rc=7)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 7, out
+    assert "merged by" not in out
+    assert "before the local gate finished" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_step_failure_with_crashing_helper_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_MERGED_STATE,
+        ci_rc=7,
+        helper_crashes_on="pr-state",
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 7, out
+    assert "injected pr-state helper crash" in out
+    assert "before the local gate finished" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+def test_gh_pr_merge_failure_when_still_open_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_OPEN_STATE,
+        merge_rc=1,
+        merge_post_state=_OPEN_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "merged by" not in out
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" in calls
+    assert _restored_last(calls), calls
+
+
+def test_gh_pr_merge_beaten_by_concurrent_merge_exits_zero_without_success_wording(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_OPEN_STATE,
+        merge_rc=1,
+        merge_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "PR #42 merged by app/repoach-merge at abcdef1; local gate steps 1-6 passed" in out
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" in calls
+    assert _restored_last(calls), calls
+
+
+def test_this_run_merged_prints_success_wording_and_exit_3_is_documented(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run(tmp_path, gate=_SATISFIED_GATE, pr_state=_OPEN_STATE)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "PR #42 merged into develop" in out
+    assert "MERGE_FAKE_INVOKED" in calls
+    assert "merged by someone else, local gate not passed" in _REAL_SAFE_MERGE.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_skipped_review_steps_are_named_when_merged_at_the_fresh_head_guard(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        remote_sha="",
+        pr_state=_MERGED_STATE,
+        script_args=("--skip-review", "--i-understand-skip-review"),
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert (
+        "PR #42 merged by app/repoach-merge at abcdef1;"
+        " local gate steps 1-3 passed; steps 4-5 skipped (--skip-review)"
+    ) in out
+    assert "steps 1-5 passed" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+def test_skipped_review_and_lint_only_steps_are_named_when_merged_before_the_merge(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        pr_state=_MERGED_STATE,
+        script_args=("--skip-review", "--skip-tests", "--i-understand-skip-review"),
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert (
+        "PR #42 merged by app/repoach-merge at abcdef1;"
+        " local gate steps 1-3 and 6 passed; step 3 lint-only (--skip-tests);"
+        " steps 4-5 skipped (--skip-review)"
+    ) in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+
+
+_POST_STATES = ("merged", "open", "closed", "unreadable", "helper-crash")
+
+_TRAP_STEPS: dict[str, tuple[dict[str, Any], str, str, int]] = {
+    "step2": (
+        {"git_merge_rc": 1},
+        "git_merge_post_state",
+        "[2/7] sync local checkout with PR head + origin/develop",
+        1,
+    ),
+    "step3": ({"ci_rc": 7}, "ci_post_state", "[3/7] scripts/ci_local.sh", 7),
+    "step4": ({"review_rc": 9}, "review_post_state", "[4/7] repoach review pr 42", 9),
+}
+"""Per trap step: the failure injected, the post-state hook, the printed label, the original rc."""
+
+_POST_FILES: dict[str, dict[str, Any] | None] = {
+    "merged": _MERGED_STATE,
+    "open": _OPEN_STATE,
+    "closed": _CLOSED_STATE,
+    "unreadable": None,
+    "helper-crash": _MERGED_STATE,
+}
+
+
+def _trap_cell(step: str, post: str) -> tuple[dict[str, Any], int, str | None, bool]:
+    failure, hook, label, original_rc = _TRAP_STEPS[step]
+    kwargs: dict[str, Any] = {"gate": _SATISFIED_GATE, **failure}
+    if post in ("merged", "open", "closed"):
+        kwargs["pr_state"] = _OPEN_STATE
+        kwargs[hook] = _POST_FILES[post]
+    elif post == "unreadable":
+        kwargs["pr_state"] = None
+    else:
+        kwargs["pr_state"] = _MERGED_STATE
+        kwargs["helper_crashes_on"] = "pr-state"
+    if post == "merged":
+        return (
+            kwargs,
+            3,
+            f"before the local gate finished; local gate failed at {label}",
+            False,
+        )
+    return kwargs, original_rc, None, False
+
+
+def _late_cell(path: str, post: str) -> tuple[dict[str, Any], int, str | None, bool] | None:
+    """Return the cell for step 6, step 7 before the merge, or step 7 after a failed merge.
+
+    ``None`` marks a cell that cannot be reached: a crashing ``pr-state`` helper
+    fails the step 7 re-read before ``gh pr merge`` runs, so it cannot fail
+    only the re-read that follows a failed merge.
+    """
+    kwargs: dict[str, Any] = {"gate": _SATISFIED_GATE}
+    if path == "step6":
+        kwargs["remote_sha"] = ""
+        passed = "local gate steps 1-5 passed"
+    else:
+        passed = "local gate steps 1-6 passed"
+    if path == "step7-post-failure":
+        if post == "helper-crash":
+            return None
+        kwargs["pr_state"] = _OPEN_STATE
+        kwargs["merge_rc"] = 4
+        kwargs["merge_post_state"] = {} if post == "unreadable" else _POST_FILES[post]
+        return (kwargs, 0, passed, False) if post == "merged" else (kwargs, 4, None, False)
+    if post == "helper-crash":
+        kwargs["pr_state"] = _MERGED_STATE
+        kwargs["helper_crashes_on"] = "pr-state"
+    else:
+        kwargs["pr_state"] = _POST_FILES[post]
+    if post == "merged":
+        return kwargs, 0, passed, False
+    if post == "open" and path == "step7-pre-merge":
+        return kwargs, 0, None, True
+    return kwargs, 1, None, False
+
+
+def _matrix_cells() -> list[object]:
+    cells: list[object] = []
+    for step in _TRAP_STEPS:
+        for post in _POST_STATES:
+            cells.append(pytest.param(*_trap_cell(step, post), id=f"{step}-{post}"))
+    for path in ("step6", "step7-pre-merge", "step7-post-failure"):
+        for post in _POST_STATES:
+            cell = _late_cell(path, post)
+            if cell is not None:
+                cells.append(pytest.param(*cell, id=f"{path}-{post}"))
+    return cells
+
+
+@pytest.mark.parametrize(("kwargs", "expected_rc", "expected_line", "merges"), _matrix_cells())
+def test_exit_code_and_winning_merge_line_across_steps_and_post_states(
+    tmp_path: Path,
+    kwargs: dict[str, Any],
+    expected_rc: int,
+    expected_line: str | None,
+    merges: bool,
+) -> None:
+    result, calls = _run(tmp_path, **kwargs)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == expected_rc, out
+    if expected_line is None:
+        assert "merged by" not in out
+        assert "before the local gate finished" not in out
+    else:
+        matching = [line for line in result.stdout.splitlines() if expected_line in line]
+        assert len(matching) == 1, result.stdout
+    assert ("PR #42 merged into develop" in out) is merges
+    if not merges:
+        assert _restored_last(calls), calls

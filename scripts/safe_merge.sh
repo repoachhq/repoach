@@ -66,9 +66,14 @@
 # (no tty, no opt-in flag) reads EOF and aborts (fails closed).
 #
 # Exit codes :
-#   0 — merged successfully, or the PR was already merged by someone else.
+#   0 — merged successfully, or merged by someone else during steps 5-7
+#       with all earlier local gate steps passed (step 7 included: a
+#       failed ``gh pr merge`` whose re-read finds the PR MERGED).
 #   1 — a gate failed and the user did not authorise the override.
 #   2 — usage error.
+#   3 — merged by someone else, local gate not passed: any failure at
+#       steps 1-7 before this run's own merge, when the re-read at exit
+#       finds the PR MERGED.
 
 set -euo pipefail
 
@@ -127,19 +132,47 @@ original_branch=$(git symbolic-ref --short -q HEAD || echo "")
 restore_branch() {
     local target="$1"
     if [[ -z "$target" ]] || [[ "$target" == "(detached)" ]] ; then
-        return
+        return 0
     fi
     if [[ "$(git symbolic-ref --short -q HEAD || echo "")" == "$target" ]] ; then
-        return
+        return 0
     fi
     git checkout "$target" 2>/dev/null || true
+}
+
+current_step=""
+passed_steps=0
+merged_by_this_run="no"
+readonly EXIT_MERGED_ELSEWHERE=3
+
+begin_step() {
+    passed_steps=$(($1 - 1))
+    current_step="$2"
+    bold "$current_step"
+}
+
+reconcile_merged_elsewhere() {
+    local state_verdict=""
+    state_verdict=$(pr_state_verdict --failed-step "$current_step") || state_verdict=""
+    if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
+        fail "$(verdict_lines "$state_verdict")"
+        return "$EXIT_MERGED_ELSEWHERE"
+    fi
+    return 0
 }
 
 cleanup_on_exit() {
     local exit_code=$?
     if [[ "$exit_code" -ne 0 ]] ; then
         git merge --abort 2>/dev/null || true
-        restore_branch "$original_branch"
+        restore_branch "$original_branch" || true
+        if [[ "$merged_by_this_run" != "yes" ]] ; then
+            local reconciled=0
+            reconcile_merged_elsewhere || reconciled=$?
+            if [[ "$reconciled" -ne 0 ]] ; then
+                exit "$reconciled"
+            fi
+        fi
     fi
     return "$exit_code"
 }
@@ -156,8 +189,13 @@ exit_already_merged() {
 
 pr_state_verdict() {
     local state_json
+    local -a skip_args=()
+    if [[ "${1:-}" == "--passed-through" ]] ; then
+        if [[ "$skip_review" == "yes" ]] ; then skip_args+=(--skipped-steps "4,5") ; fi
+        if [[ "$skip_tests" == "yes" ]] ; then skip_args+=(--lint-only-step3) ; fi
+    fi
     state_json=$(gh pr view "$pr_number" --json state,mergedAt,mergeCommit,mergedBy) || state_json=""
-    printf '%s' "$state_json" | python -m repoach.review.safe_merge_verdict pr-state --pr "$pr_number"
+    printf '%s' "$state_json" | python -m repoach.review.safe_merge_verdict pr-state --pr "$pr_number" "$@" ${skip_args[@]+"${skip_args[@]}"}
 }
 
 bold "[1/7] PR base must be develop"
@@ -174,7 +212,7 @@ if [[ "$base_ref" != "develop" ]] ; then
 fi
 ok "base=$base_ref state=$state head=$head_ref"
 
-bold "[2/7] sync local checkout with PR head + origin/develop"
+begin_step 2 "[2/7] sync local checkout with PR head + origin/develop"
 if ! git diff --quiet HEAD 2>/dev/null || ! git diff --cached --quiet 2>/dev/null ; then
     fail "uncommitted changes detected — commit or stash before safe_merge"
     git status --short
@@ -193,21 +231,21 @@ if ! git merge --no-edit origin/develop ; then
 fi
 ok "checked out $head_ref + merged origin/develop"
 
-bold "[3/7] scripts/ci_local.sh"
+begin_step 3 "[3/7] scripts/ci_local.sh"
 if [[ "$skip_tests" == "yes" ]] ; then
     ./scripts/ci_local.sh --fast
 else
     ./scripts/ci_local.sh
 fi
 
-bold "[4/7] repoach review pr $pr_number"
+begin_step 4 "[4/7] repoach review pr $pr_number"
 if [[ "$skip_review" == "yes" ]] ; then
     echo "  (skipped via --skip-review — verdict check also skipped)"
 else
     repoach review pr "$pr_number"
 fi
 
-bold "[5/7] pure merge gate (repoach review gate)"
+begin_step 5 "[5/7] pure merge gate (repoach review gate)"
 if [[ "$skip_review" == "yes" ]] ; then
     echo "  (skipped — --skip-review implies the user accepts no automated gate)"
 else
@@ -236,7 +274,7 @@ else
         fi
 
         if [[ "$gate_word" == "already-merged" ]] ; then
-            state_verdict=$(pr_state_verdict) || state_verdict=""
+            state_verdict=$(pr_state_verdict --passed-through "$passed_steps") || state_verdict=""
             if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
                 ok "$(verdict_lines "$state_verdict")"
             else
@@ -278,11 +316,11 @@ else
     done
 fi
 
-bold "[6/7] fresh-head guard (SP-AUTOMERGE-FRESH-HEAD)"
+begin_step 6 "[6/7] fresh-head guard (SP-AUTOMERGE-FRESH-HEAD)"
 api_head=$(gh pr view "$pr_number" --json headRefOid --jq .headRefOid)
 remote_head=$(git ls-remote origin "refs/heads/$head_ref" | awk '{print $1}')
 if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote_head" ]] ; then
-    state_verdict=$(pr_state_verdict) || state_verdict=""
+    state_verdict=$(pr_state_verdict --passed-through "$passed_steps") || state_verdict=""
     if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
         exit_already_merged "$(verdict_lines "$state_verdict")"
     fi
@@ -295,8 +333,8 @@ if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote
 fi
 ok "head verified api=remote=$api_head"
 
-bold "[7/7] gh pr merge --squash"
-state_verdict=$(pr_state_verdict) || state_verdict=""
+begin_step 7 "[7/7] gh pr merge --squash"
+state_verdict=$(pr_state_verdict --passed-through "$passed_steps") || state_verdict=""
 case "$(verdict_word "$state_verdict")" in
     already-merged)
         exit_already_merged "$(verdict_lines "$state_verdict")"
@@ -317,7 +355,18 @@ if ! squash_body=$(gh pr view "$pr_number" --json commits | python -m repoach.co
     fail "could not compose the squash body — refusing to merge"
     exit 1
 fi
+set +e
 printf '%s' "$squash_body" | gh pr merge "$pr_number" --squash --delete-branch --body-file -
+merge_rc=$?
+set -e
+if [[ "$merge_rc" -ne 0 ]] ; then
+    state_verdict=$(pr_state_verdict --passed-through "$passed_steps") || state_verdict=""
+    if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
+        exit_already_merged "$(verdict_lines "$state_verdict")"
+    fi
+    exit "$merge_rc"
+fi
+merged_by_this_run="yes"
 ok "PR #$pr_number merged into develop"
 
 git fetch origin --quiet
