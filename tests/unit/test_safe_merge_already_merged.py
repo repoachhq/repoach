@@ -614,6 +614,25 @@ def test_step3_failure_when_not_merged_preserves_exit_code(tmp_path: Path) -> No
     assert _restored_last(calls), calls
 
 
+def test_step3_failure_when_closed_without_merge_preserves_exit_code(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        initial_state="OPEN",
+        pr_state=_OPEN_STATE,
+        ci_rc=7,
+        ci_post_state=_CLOSED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 7, out
+    assert "before the local gate finished" not in out
+    assert "merged by" not in out
+    assert "merged into develop" not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
 def test_step2_merge_conflict_when_merged_meanwhile_exits_three(tmp_path: Path) -> None:
     result, calls = _run(
         tmp_path,
