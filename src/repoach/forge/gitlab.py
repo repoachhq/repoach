@@ -211,6 +211,19 @@ def decode_concatenated(text: str) -> object:
     return merged
 
 
+def _cross_project(mr: dict[str, object]) -> bool:
+    """Whether a merge request comes from another project (a fork).
+
+    True only when ``source_project_id`` and ``target_project_id`` are
+    both integers (a boolean is not one) and differ; a missing or
+    malformed id reads as the same project (SP-FORK-GATE-HEAD-REF).
+    """
+    source, target = mr.get("source_project_id"), mr.get("target_project_id")
+    if not all(isinstance(i, int) and not isinstance(i, bool) for i in (source, target)):
+        return False
+    return source != target
+
+
 def pull_request_from_gitlab(mr: dict[str, object]) -> PullRequest:
     """Normalise a ``merge_requests/:iid`` payload into a :class:`PullRequest`."""
     return PullRequest(
@@ -224,6 +237,7 @@ def pull_request_from_gitlab(mr: dict[str, object]) -> PullRequest:
         base_ref=str(mr.get("target_branch") or ""),
         url=str(mr.get("web_url") or ""),
         draft=bool(mr.get("draft") or mr.get("work_in_progress")),
+        is_cross_repository=_cross_project(mr),
     )
 
 
@@ -1261,9 +1275,13 @@ class GitLabForge:
             draft=draft,
         )
 
+    def head_ref_spec(self, number: int) -> str:
+        """The server-side ref holding a merge request's head, fork or not."""
+        return f"refs/merge-requests/{number}/head"
+
     def fetch_head(self, number: int) -> str:
         """Fetch ``refs/merge-requests/<iid>/head`` into the local object store."""
-        ref = f"refs/merge-requests/{number}/head"
+        ref = self.head_ref_spec(number)
         res = self.git(["fetch", "--quiet", "origin", ref])
         if not res.ok:
             raise ForgeError(res.stderr.strip()[:200] or f"git fetch {ref} failed")

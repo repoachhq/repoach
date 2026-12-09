@@ -522,6 +522,7 @@ def pull_request_from_github(payload: dict[str, object], *, number: int) -> Pull
         base_ref=str(payload.get("baseRefName") or ""),
         url=str(payload.get("url") or ""),
         draft=bool(payload.get("isDraft")),
+        is_cross_repository=bool(payload.get("isCrossRepository")),
     )
 
 
@@ -833,7 +834,7 @@ class GitHubForge:
             return api_result
         head_probe = ["cat-file", "-e", f"{head}^{{commit}}"]
         if not self._run_git(head_probe).ok:
-            self._run_git(["fetch", "--quiet", "origin", self._head_ref_spec(pr_number)])
+            self._run_git(["fetch", "--quiet", "origin", self.head_ref_spec(pr_number)])
             if not self._run_git(head_probe).ok:
                 _log.warning(
                     "gh_client.pr_diff_fallback_head_unavailable",
@@ -858,10 +859,9 @@ class GitHubForge:
         )
         return diff
 
-    @staticmethod
-    def _head_ref_spec(pr_number: int) -> str:
-        """The server-side ref holding a PR's head (``refs/pull/<N>/head``)."""
-        return f"refs/pull/{pr_number}/head"
+    def head_ref_spec(self, number: int) -> str:
+        """The server-side ref holding a PR's head (``refs/pull/<N>/head``), fork or not."""
+        return f"refs/pull/{number}/head"
 
     def _pr_view(self, pr_number: int) -> dict[str, object] | None:
         """Fetch PR metadata as a JSON dict.
@@ -1428,7 +1428,8 @@ class GitHubForge:
                 "view",
                 str(number),
                 "--json",
-                "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft",
+                "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft,"
+                "isCrossRepository",
             ]
         )
         if not res.ok:
@@ -2031,7 +2032,7 @@ class GitHubForge:
             "--state",
             "open",
             "--json",
-            "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft",
+            "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft,isCrossRepository",
             "--limit",
             "100",
         ]
@@ -2133,7 +2134,7 @@ class GitHubForge:
         Raises:
             ForgeError: ``git fetch`` failed.
         """
-        ref = self._head_ref_spec(number)
+        ref = self.head_ref_spec(number)
         res = self._run_git(["fetch", "--quiet", "origin", ref])
         if not res.ok:
             raise ForgeError(res.stderr.strip()[:200] or f"git fetch {ref} failed")

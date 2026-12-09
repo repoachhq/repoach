@@ -484,6 +484,9 @@ class PullRequest(_Model):
         base_ref: Target branch name.
         url: Web URL.
         draft: True for a draft / work-in-progress change.
+        is_cross_repository: True when the head lives in another
+            repository (a fork): ``origin`` has no ``refs/heads/<head_ref>``
+            for it, only :meth:`Forge.head_ref_spec` (SP-FORK-GATE-HEAD-REF).
     """
 
     number: int
@@ -496,6 +499,7 @@ class PullRequest(_Model):
     base_ref: str = ""
     url: str = ""
     draft: bool = False
+    is_cross_repository: bool = False
 
 
 class Diff(_Model):
@@ -966,6 +970,16 @@ class Forge(Protocol):
         Raises:
             ForgeError: The permission could not be read; the caller
                 fails closed.
+        """
+        ...
+
+    def head_ref_spec(self, number: int) -> str:
+        """The ref on ``origin`` holding the change's head, fork or not.
+
+        GitHub ``refs/pull/<N>/head``, GitLab
+        ``refs/merge-requests/<iid>/head``: the ref :meth:`fetch_head`
+        fetches and the one a fork's tip is read from with ``git
+        ls-remote`` (SP-FORK-GATE-HEAD-REF).
         """
         ...
 
