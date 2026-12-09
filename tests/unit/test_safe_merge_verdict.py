@@ -1,4 +1,4 @@
-"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC1, AC2, AC13, AC17 — the verdicts safe_merge dispatches on.
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC1, AC2, AC13, AC17, AC28, AC30, AC31 — the verdicts safe_merge dispatches on.
 
 The payloads are the shapes ``repoach review gate`` prints
 (``src/repoach/cli/review_cmds.py``) and ``gh pr view --json
@@ -553,3 +553,127 @@ def test_main_pr_state_forwards_skipped_steps_and_lint_only_flag(
         " local gate steps 1-3 and 6 passed; step 3 lint-only (--skip-tests);"
         " steps 4-5 skipped (--skip-review)",
     ]
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        pytest.param(["--passed-through", "0"], id="passed-through-zero"),
+        pytest.param(["--passed-through", "8"], id="passed-through-eight"),
+        pytest.param(["--passed-through", "-1"], id="passed-through-negative"),
+        pytest.param(["--passed-through", "x"], id="passed-through-word"),
+        pytest.param(["--passed-through", "٤"], id="passed-through-non-ascii-digit"),
+        pytest.param(["--passed-through", "6", "--skipped-steps", "4,x"], id="skipped-word"),
+        pytest.param(["--passed-through", "6", "--skipped-steps", "0"], id="skipped-zero"),
+        pytest.param(["--passed-through", "6", "--skipped-steps", "9"], id="skipped-nine"),
+        pytest.param(["--passed-through", "6", "--skipped-steps", "-1"], id="skipped-negative"),
+        pytest.param(["--passed-through", "6", "--skipped-steps", ""], id="skipped-empty"),
+        pytest.param(["--passed-through", "6", "--skipped-steps", "4,,5"], id="skipped-empty-item"),
+        pytest.param(
+            ["--passed-through", "6", "--skipped-steps", "4,"], id="skipped-trailing-comma"
+        ),
+        pytest.param(
+            ["--passed-through", "6", "--skipped-steps", "٤"], id="skipped-non-ascii-digit"
+        ),
+        pytest.param(["--skipped-steps", "4,5"], id="skipped-without-passed-through"),
+        pytest.param(["--lint-only-step3"], id="lint-only-without-passed-through"),
+        pytest.param(
+            ["--failed-step", "[3/7] x", "--lint-only-step3"], id="lint-only-with-failed-step"
+        ),
+        pytest.param(["--passed-through", "3", "--skipped-steps", "1,2,3"], id="no-passed-step"),
+        pytest.param(
+            ["--passed-through", "2", "--skipped-steps", "1,2,5"], id="no-passed-step-extra-skip"
+        ),
+    ],
+)
+def test_main_pr_state_rejects_bad_input_with_exit_two(
+    monkeypatch: pytest.MonkeyPatch, bad_args: list[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(_MERGED_BY_APP))
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["pr-state", "--pr", "396", *bad_args])
+
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("skipped", ["4, 5", "5,4"])
+def test_main_pr_state_accepts_spaced_and_unordered_skipped_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    skipped: str,
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(_MERGED_BY_APP))
+    argv = ["pr-state", "--pr", "396", "--passed-through", "5", "--skipped-steps", skipped]
+
+    assert main(argv) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "already-merged",
+        "PR #396 merged by app/repoach-merge at abcdef1;"
+        " local gate steps 1-3 passed; steps 4-5 skipped (--skip-review)",
+    ]
+
+
+def _one_printable_line(lines: list[str]) -> str:
+    assert len(lines) == 1, lines
+    (line,) = lines
+    assert all(ord(char) >= 0x20 and ord(char) != 0x7F for char in line), repr(line)
+    return line
+
+
+def test_pr_state_failed_step_collapses_newlines_and_drops_control_characters() -> None:
+    verdict = pr_state_verdict(
+        _MERGED_BY_APP,
+        pr_number=396,
+        outcome=FailedAt("[3/7] a\n\x1b[31mb\x00"),
+    )
+
+    line = _one_printable_line(verdict.lines)
+    assert line.endswith("local gate failed at [3/7] a [31mb")
+
+
+def test_pr_state_merged_by_login_drops_control_characters_and_collapses_newlines() -> None:
+    hostile = json.dumps(
+        {
+            "state": "MERGED",
+            "mergedAt": "2026-12-09T06:00:00Z",
+            "mergeCommit": {"oid": "abcdef1234567890"},
+            "mergedBy": {"login": "evil\n\x1b[31mbot\x00\x7f"},
+        }
+    )
+
+    verdict = pr_state_verdict(hostile, pr_number=396, outcome=PassedThrough(5))
+
+    line = _one_printable_line(verdict.lines)
+    assert line.startswith("PR #396 merged by evil [31mbot at abcdef1;")
+
+
+def test_pr_state_login_made_only_of_control_characters_prints_unknown() -> None:
+    hostile = json.dumps(
+        {
+            "state": "MERGED",
+            "mergeCommit": {"oid": "abcdef1234567890"},
+            "mergedBy": {"login": "\x1b\x00"},
+        }
+    )
+
+    verdict = pr_state_verdict(hostile, pr_number=396)
+
+    assert verdict.lines == ["PR #396 already merged by unknown at abcdef1"]
+
+
+@pytest.mark.parametrize(
+    ("steps", "skipped", "message"),
+    [
+        (8, (), "<= 7"),
+        (5, (0,), "within 1..7"),
+        (5, (8,), "within 1..7"),
+        (3, (1, 2, 3), "no passed step"),
+    ],
+)
+def test_passed_through_rejects_out_of_range_steps(
+    steps: int, skipped: tuple[int, ...], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        PassedThrough(steps, skipped=skipped)

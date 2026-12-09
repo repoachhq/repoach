@@ -10,7 +10,8 @@ decides lives here, under unit tests, and the shell only dispatches.
 
 Run as ``python -m repoach.review.safe_merge_verdict gate --pr <N> --rc
 <rc>`` (gate stdout on stdin) or ``... pr-state --pr <N>
-[--passed-through <k> | --failed-step <step>]`` (the stdout of
+[--passed-through <k> [--skipped-steps <csv>] [--lint-only-step3] |
+--failed-step <step>]`` (the stdout of
 ``gh pr view --json state,mergedAt,mergeCommit,mergedBy`` on stdin).
 The first stdout line is the verdict word, the next ones are the lines
 the script prints. The exit code is 0 whatever the verdict.
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -34,6 +36,9 @@ _log = get_logger(__name__)
 
 VerdictWord = Literal["merge-ready", "already-merged", "refused", "unevaluable"]
 StateWord = Literal["already-merged", "closed", "not-merged", "unevaluable"]
+
+LAST_STEP = 7
+"""The last numbered step of ``scripts/safe_merge.sh`` (``[k/7]``)."""
 
 GATE_REFUSED_RC = 5
 """Exit code of ``repoach review gate`` when the gate refuses the merge."""
@@ -103,9 +108,18 @@ def facts_line(payload: Mapping[str, object]) -> str:
     return f"  head={head_text}  facts={json.dumps(shown)}"
 
 
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+"""C0 control characters and DEL; whitespace controls are already spaces when this runs."""
+
+
 def _one_line(text: str) -> str:
-    """Return ``text`` with every run of whitespace, newlines included, as one space."""
-    return " ".join(text.split())
+    """Return ``text`` on one line a terminal prints verbatim.
+
+    Every run of whitespace, newlines included, becomes one space, then
+    the remaining C0 control characters and DEL (escape sequences, NUL)
+    are dropped.
+    """
+    return _CONTROL_CHARACTERS.sub("", " ".join(text.split()))
 
 
 def _first_reason(payload: Mapping[str, object]) -> str:
@@ -178,12 +192,15 @@ class PassedThrough:
     """The winning merge landed after the local gate steps ``1-<steps>`` passed.
 
     Attributes:
-        steps: The last local-gate step reached; at least 1.
-        skipped: Steps at or below ``steps`` that never ran (``--skip-review``).
+        steps: The last local-gate step reached, from 1 to ``LAST_STEP`` (7).
+        skipped: Steps that never ran (``--skip-review``), each from 1 to
+            ``LAST_STEP``; those above ``steps`` are not rendered.
         lint_only: Whether step 3 ran lint-only (``--skip-tests``).
 
     Raises:
-        ValueError: When ``steps`` is less than 1.
+        ValueError: When ``steps`` or a skipped step is outside 1..7, or
+            when every step up to ``steps`` is skipped, which would
+            render ``local gate steps  passed``.
     """
 
     steps: int
@@ -191,9 +208,15 @@ class PassedThrough:
     lint_only: bool = False
 
     def __post_init__(self) -> None:
-        """Reject a step count below 1."""
+        """Reject a step outside 1..7 and a gate with no passed step."""
         if self.steps < 1:
             raise ValueError("passed_through must be >= 1")
+        if self.steps > LAST_STEP:
+            raise ValueError(f"passed_through must be <= {LAST_STEP}")
+        if any(not 1 <= step <= LAST_STEP for step in self.skipped):
+            raise ValueError(f"skipped steps must be within 1..{LAST_STEP}")
+        if all(step in self.skipped for step in range(1, self.steps + 1)):
+            raise ValueError("skipped steps leave no passed step")
 
 
 @dataclass(frozen=True)
@@ -271,8 +294,8 @@ def pr_state_verdict(
         return SafeMergeVerdict(word="closed", lines=[f"PR #{pr_number} was closed without merge"])
     if state != "MERGED":
         return SafeMergeVerdict(word="not-merged", lines=[f"PR #{pr_number} state is {state}"])
-    actor = _nested_text(payload, "mergedBy", "login") or UNKNOWN
-    commit = _nested_text(payload, "mergeCommit", "oid")
+    actor = _one_line(_nested_text(payload, "mergedBy", "login") or "") or UNKNOWN
+    commit = _one_line(_nested_text(payload, "mergeCommit", "oid") or "")
     sha7 = commit[:7] if commit else UNKNOWN
     if isinstance(outcome, FailedAt):
         step_text = _one_line(outcome.step)
@@ -287,16 +310,41 @@ def pr_state_verdict(
     return SafeMergeVerdict(word="already-merged", lines=[line])
 
 
+def _passed_through_arg(value: str) -> int:
+    """Parse ``--passed-through``: ASCII digits only, from 1 to ``LAST_STEP``."""
+    if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= LAST_STEP:
+        raise argparse.ArgumentTypeError(f"must be an integer from 1 to {LAST_STEP}: {value!r}")
+    return int(value)
+
+
+def _skipped_steps_arg(value: str) -> tuple[int, ...]:
+    """Parse ``--skipped-steps``: comma-separated ASCII-digit steps from 1 to ``LAST_STEP``."""
+    steps: list[int] = []
+    for item in value.split(","):
+        text = item.strip()
+        if not text.isascii() or not text.isdigit() or not 1 <= int(text) <= LAST_STEP:
+            raise argparse.ArgumentTypeError(
+                f"each step must be an integer from 1 to {LAST_STEP}: {item!r}"
+            )
+        steps.append(int(text))
+    return tuple(steps)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Read stdin, print the verdict word and its lines.
 
     Args:
         argv: ``gate --pr <N> --rc <rc>`` or ``pr-state --pr <N>
-            [--passed-through <k> | --failed-step <step>]``.
+            [--passed-through <k> [--skipped-steps <csv>]
+            [--lint-only-step3] | --failed-step <step>]``. ``<k>`` is an
+            integer from 1 to 7 and ``<csv>`` lists steps from 1 to 7;
+            ``--skipped-steps`` and ``--lint-only-step3`` need
+            ``--passed-through``.
 
     Returns:
         0; the verdict is the first stdout line. Logs go to stderr, so
-        stdout carries the verdict alone.
+        stdout carries the verdict alone. A bad argument exits 2 before
+        stdin is read.
     """
     route_default_logs_to_stderr()
     parser = argparse.ArgumentParser(prog="python -m repoach.review.safe_merge_verdict")
@@ -307,23 +355,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     state = sub.add_parser("pr-state")
     state.add_argument("--pr", type=int, required=True)
     state_mode = state.add_mutually_exclusive_group()
-    state_mode.add_argument("--passed-through", type=int, default=None)
-    state.add_argument("--skipped-steps", type=str, default="")
+    state_mode.add_argument("--passed-through", type=_passed_through_arg, default=None)
+    state.add_argument("--skipped-steps", type=_skipped_steps_arg, default=None)
     state.add_argument("--lint-only-step3", action="store_true")
     state_mode.add_argument("--failed-step", type=str, default=None)
     args = parser.parse_args(argv)
+    outcome: StateOutcome | None = None
+    if args.command == "pr-state":
+        if args.passed_through is None and (args.skipped_steps is not None or args.lint_only_step3):
+            parser.error("--skipped-steps and --lint-only-step3 need --passed-through")
+        if args.passed_through is not None:
+            try:
+                outcome = PassedThrough(
+                    args.passed_through,
+                    skipped=args.skipped_steps or (),
+                    lint_only=args.lint_only_step3,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.failed_step is not None:
+            outcome = FailedAt(args.failed_step)
     stdin = sys.stdin.read()
     if args.command == "gate":
         verdict = gate_verdict(stdin, args.rc, pr_number=args.pr)
     else:
-        outcome: StateOutcome | None = None
-        if args.passed_through is not None:
-            skipped = tuple(int(item) for item in args.skipped_steps.split(",") if item)
-            outcome = PassedThrough(
-                args.passed_through, skipped=skipped, lint_only=args.lint_only_step3
-            )
-        elif args.failed_step is not None:
-            outcome = FailedAt(args.failed_step)
         verdict = pr_state_verdict(stdin, pr_number=args.pr, outcome=outcome)
     print(verdict.render())
     return 0

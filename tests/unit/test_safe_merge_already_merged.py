@@ -1,4 +1,4 @@
-"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9, AC11-AC12, AC14-AC16, AC18-AC27 — safe_merge.sh.
+"""SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR AC3-AC9, AC11-AC12, AC14-AC16, AC18-AC27, AC29, AC30, AC32 — safe_merge.sh.
 
 Issue #396: ``repoach review gate`` exits 0 for an already-merged PR,
 ``safe_merge.sh`` printed "pure gate satisfied — merge-ready" with facts
@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -795,3 +796,115 @@ def test_skipped_review_and_lint_only_steps_are_named_when_merged_before_the_mer
         " steps 4-5 skipped (--skip-review)"
     ) in out
     assert "MERGE_FAKE_INVOKED" not in calls
+
+
+_POST_STATES = ("merged", "open", "closed", "unreadable", "helper-crash")
+
+_TRAP_STEPS: dict[str, tuple[dict[str, Any], str, str, int]] = {
+    "step2": (
+        {"git_merge_rc": 1},
+        "git_merge_post_state",
+        "[2/7] sync local checkout with PR head + origin/develop",
+        1,
+    ),
+    "step3": ({"ci_rc": 7}, "ci_post_state", "[3/7] scripts/ci_local.sh", 7),
+    "step4": ({"review_rc": 9}, "review_post_state", "[4/7] repoach review pr 42", 9),
+}
+"""Per trap step: the failure injected, the post-state hook, the printed label, the original rc."""
+
+_POST_FILES: dict[str, dict[str, Any] | None] = {
+    "merged": _MERGED_STATE,
+    "open": _OPEN_STATE,
+    "closed": _CLOSED_STATE,
+    "unreadable": None,
+    "helper-crash": _MERGED_STATE,
+}
+
+
+def _trap_cell(step: str, post: str) -> tuple[dict[str, Any], int, str | None, bool]:
+    failure, hook, label, original_rc = _TRAP_STEPS[step]
+    kwargs: dict[str, Any] = {"gate": _SATISFIED_GATE, **failure}
+    if post in ("merged", "open", "closed"):
+        kwargs["pr_state"] = _OPEN_STATE
+        kwargs[hook] = _POST_FILES[post]
+    elif post == "unreadable":
+        kwargs["pr_state"] = None
+    else:
+        kwargs["pr_state"] = _MERGED_STATE
+        kwargs["helper_crashes_on"] = "pr-state"
+    if post == "merged":
+        return (
+            kwargs,
+            3,
+            f"before the local gate finished; local gate failed at {label}",
+            False,
+        )
+    return kwargs, original_rc, None, False
+
+
+def _late_cell(path: str, post: str) -> tuple[dict[str, Any], int, str | None, bool] | None:
+    """Return the cell for step 6, step 7 before the merge, or step 7 after a failed merge.
+
+    ``None`` marks a cell that cannot be reached: a crashing ``pr-state`` helper
+    fails the step 7 re-read before ``gh pr merge`` runs, so it cannot fail
+    only the re-read that follows a failed merge.
+    """
+    kwargs: dict[str, Any] = {"gate": _SATISFIED_GATE}
+    if path == "step6":
+        kwargs["remote_sha"] = ""
+        passed = "local gate steps 1-5 passed"
+    else:
+        passed = "local gate steps 1-6 passed"
+    if path == "step7-post-failure":
+        if post == "helper-crash":
+            return None
+        kwargs["pr_state"] = _OPEN_STATE
+        kwargs["merge_rc"] = 4
+        kwargs["merge_post_state"] = {} if post == "unreadable" else _POST_FILES[post]
+        return (kwargs, 0, passed, False) if post == "merged" else (kwargs, 4, None, False)
+    if post == "helper-crash":
+        kwargs["pr_state"] = _MERGED_STATE
+        kwargs["helper_crashes_on"] = "pr-state"
+    else:
+        kwargs["pr_state"] = _POST_FILES[post]
+    if post == "merged":
+        return kwargs, 0, passed, False
+    if post == "open" and path == "step7-pre-merge":
+        return kwargs, 0, None, True
+    return kwargs, 1, None, False
+
+
+def _matrix_cells() -> list[object]:
+    cells: list[object] = []
+    for step in _TRAP_STEPS:
+        for post in _POST_STATES:
+            cells.append(pytest.param(*_trap_cell(step, post), id=f"{step}-{post}"))
+    for path in ("step6", "step7-pre-merge", "step7-post-failure"):
+        for post in _POST_STATES:
+            cell = _late_cell(path, post)
+            if cell is not None:
+                cells.append(pytest.param(*cell, id=f"{path}-{post}"))
+    return cells
+
+
+@pytest.mark.parametrize(("kwargs", "expected_rc", "expected_line", "merges"), _matrix_cells())
+def test_exit_code_and_winning_merge_line_across_steps_and_post_states(
+    tmp_path: Path,
+    kwargs: dict[str, Any],
+    expected_rc: int,
+    expected_line: str | None,
+    merges: bool,
+) -> None:
+    result, calls = _run(tmp_path, **kwargs)
+
+    out = result.stdout + result.stderr
+    assert result.returncode == expected_rc, out
+    if expected_line is None:
+        assert "merged by" not in out
+        assert "before the local gate finished" not in out
+    else:
+        matching = [line for line in result.stdout.splitlines() if expected_line in line]
+        assert len(matching) == 1, result.stdout
+    assert ("PR #42 merged into develop" in out) is merges
+    if not merges:
+        assert _restored_last(calls), calls
