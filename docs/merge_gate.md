@@ -153,9 +153,11 @@ opening review. The reviewed heads are the union of two sources:
   request's **base** branch, else the forge's default
   (`github-actions[bot]` on GitHub, none on GitLab); never the pull
   request's own `repoach.toml`, so a pull request cannot rename the bot
-  to hide its archive. Every run writes the union back, so the count
-  survives from one CI run to the next even though each CI job starts
-  from an empty ledger. The list keeps the 101 most recent heads, one
+  to hide its archive. Every publishing run that could read the archive
+  writes the union back (a dry run, a run with an errored role and a run
+  whose archive could not be read write nothing), so the count survives
+  from one CI run to the next even though each CI job starts from an
+  empty ledger. The list keeps the 101 most recent heads, one
   more than the largest budget, so a long pull request stays spent once
   spent. When the archive cannot be read the count is unknown and that
   run leaves the archive as it is, so a read failure never erases the
@@ -216,9 +218,11 @@ section.
 - `review fix` reads the same count before it plans a fix. Once the
   budget is spent it plans and pushes nothing, changes no finding's
   state, prints `round_budget_exhausted: true` with the sentence above as
-  `no_op_reason`, and exits 3. An unreadable count (`round budget:
-  unknown (<reason>)`) is treated as spent: the Coder never takes an
-  unknown count for a free round.
+  `no_op_reason`, and exits 3. An unreadable count is treated as spent:
+  the Coder never takes an unknown count for a free round. The review
+  prints `round budget: unknown (<reason>)`; `review fix` reports
+  `round budget unknown (<reason>); the Coder refuses to push without a
+  known count` (no colon) as `no_op_reason`.
 - The review keeps running on every push: the budget stops the Coder,
   not the review, and does not change the merge gate. The Coder's own
   cap (`MAX_CODER_ROUNDS = 3`, its own pushes only) still applies; the
