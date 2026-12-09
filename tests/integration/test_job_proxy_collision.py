@@ -15,6 +15,7 @@ AC7 is this PR's own review job: a base-ref proxy that predates the
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import subprocess
@@ -22,6 +23,8 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+import pytest
 
 from tests.job_proxy_fakes import (
     HELPER,
@@ -56,10 +59,12 @@ def _pid(tmp_path: Path, name: str) -> int:
 
 
 def _gone(pid: int) -> bool:
-    return (
-        not Path(f"/proc/{pid}").exists()
-        or "zombie" in Path(f"/proc/{pid}/status").read_text().lower()
-    )
+    """True once ``pid`` no longer exists, or is a zombie awaiting its reaper."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return "zombie" in status.lower()
 
 
 def test_two_overlapping_jobs_get_two_ports_and_prove_their_own_proxy(tmp_path: Path) -> None:
@@ -175,3 +180,34 @@ def test_base_proxy_without_instance_echo_starts_on_the_pid_proof(tmp_path: Path
         _stop(env)
     time.sleep(0.5)
     assert _gone(pid)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(ProcessLookupError(errno.ESRCH, "No such process"), id="esrch"),
+        pytest.param(FileNotFoundError(errno.ENOENT, "No such file or directory"), id="enoent"),
+    ],
+)
+def test_gone_treats_proc_status_read_race_as_gone(
+    monkeypatch: pytest.MonkeyPatch, exc: OSError
+) -> None:
+    """``_gone`` treats ENOENT and mid-read ESRCH on ``/proc/<pid>/status`` as gone."""
+    proc_dir = Path("/proc/999999")
+    status = proc_dir / "status"
+    original_exists = Path.exists
+    original_read_text = Path.read_text
+
+    def exists_before_reap(self: Path) -> bool:
+        if self == proc_dir:
+            return True
+        return original_exists(self)
+
+    def fail_on_proc_status(self: Path, *args: object, **kwargs: object) -> str:
+        if self == status:
+            raise exc
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", exists_before_reap)
+    monkeypatch.setattr(Path, "read_text", fail_on_proc_status)
+    assert _gone(999999) is True

@@ -23,7 +23,7 @@ import subprocess
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel
@@ -60,15 +60,18 @@ _log = get_logger(__name__)
 
 _metadata = MetaData()
 
-SPEC_COVERAGE_RULE_VERSION = 2
+SPEC_COVERAGE_RULE_VERSION = 3
 """Version of the rule that graded a coverage row (SP-PLAN-SELECTOR-AUDIT-WIRE 0.3).
 
 ``0`` marks a row recorded before the marker existed, by code that knew
 neither planned selectors nor the ``origin/<base>`` retry; ``1`` graded a
 spec past draft only against its plan (``plan-absent`` otherwise); ``2``
-is today's rule, which grades a spec without a plan against its
-Acceptance Criteria whatever its status
-(SP-APPROVED-SPEC-WITHOUT-PLAN-GRADES-ITS-ACS).
+graded a spec without a plan against its Acceptance Criteria whatever its
+status (SP-APPROVED-SPEC-WITHOUT-PLAN-GRADES-ITS-ACS); ``3`` is today's
+rule, under which an undeclared PR resolved by ownership against a draft
+spec keeps a selector ``planned`` only when its test file is absent at
+both base and head instead of withholding the draft exemption for
+touching code outside ``docs/`` (SP-OWNERSHIP-DRAFT-IS-PLANNED).
 
 ``review gate`` recomputes a row at head whose version is below this one
 (:func:`~repoach.review.spec_grading.refresh_stale_coverage`), so a row graded by retired code can
@@ -685,8 +688,51 @@ def promised_body_non_trivial(repo_root: Path, selector: str) -> bool:
     return False
 
 
+def _path_exists_at_ref(repo_root: Path, ref: str, relpath: str) -> bool:
+    """Return whether *relpath* exists in the git tree committed at *ref*.
+
+    Reads the committed tree via ``git ls-tree`` without touching the
+    working tree.
+
+    Args:
+        repo_root: Repository root the git command runs against.
+        ref: A git revision (branch, remote-tracking ref, or commit SHA).
+        relpath: Repo-relative path to check at *ref*.
+
+    Returns:
+        ``True`` when *relpath* is present in *ref*'s tree, ``False``
+        when *ref* is readable and *relpath* is absent from it.
+
+    Raises:
+        BaseRefUnavailableError: *ref* does not resolve to a commit or
+            ``git ls-tree`` fails (fail closed — never falls back to
+            treating the path as absent).
+    """
+    base = repo_root.resolve()
+    if not ref_resolves(base, ref):
+        raise BaseRefUnavailableError(f"base ref {ref!r} does not resolve to a commit in {base}")
+    normalised = PurePosixPath(relpath).as_posix()
+    listing = subprocess.run(
+        ["git", "ls-tree", "--name-only", ref, "--", f":(literal){normalised}"],
+        cwd=base,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if listing.returncode != 0:
+        raise BaseRefUnavailableError(
+            f"base ref {ref!r} unreadable for {relpath!r}: {listing.stderr.strip()[:200]}"
+        )
+    return bool(listing.stdout.strip())
+
+
 def compute_spec_coverage(
-    repo_root: Path, *, spec_id: str, plan: ActionPlan, draft: DraftScope | None = None
+    repo_root: Path,
+    *,
+    spec_id: str,
+    plan: ActionPlan,
+    draft: DraftScope | None = None,
+    base_ref: str | None = None,
 ) -> SpecCoverage:
     """Build the presence coverage report for *plan* against the head tree.
 
@@ -707,6 +753,9 @@ def compute_spec_coverage(
             selectors — the BASE-ref plan in normal operation.
         draft: The draft scope when the spec is pre-implementation (see
             :func:`coverage_of_selectors`), else ``None``.
+        base_ref: Optional base git ref used to verify that an
+            absent-at-head selector file was also absent at base before
+            marking it ``planned``.
 
     Returns:
         A :class:`SpecCoverage` whose ``covered`` is ``True`` only when
@@ -720,6 +769,7 @@ def compute_spec_coverage(
         selectors=[entry.selector for entry in contract],
         draft=draft,
         origins={entry.selector: entry.origin for entry in contract},
+        base_ref=base_ref,
     ).model_copy(update={"contract": "plan"})
 
 
@@ -730,14 +780,21 @@ def coverage_of_selectors(
     selectors: list[str],
     draft: DraftScope | None = None,
     origins: dict[str, str] | None = None,
+    base_ref: str | None = None,
 ) -> SpecCoverage:
     """Grade *selectors* against the head tree, honouring a draft scope.
 
     A selector that is present with a non-trivial body counts as present.
     Any other selector is ``missing``, except one whose FILE is absent at
-    head while *draft* allows planned selectors: that one is ``planned``
-    (SP-PLAN-SELECTOR-AUDIT-WIRE 0.2). A selector whose file exists but
-    whose test does not is always missing, draft or not.
+    both base and head while *draft* allows planned selectors: that one
+    is ``planned`` (SP-PLAN-SELECTOR-AUDIT-WIRE 0.2,
+    SP-OWNERSHIP-DRAFT-IS-PLANNED 0.3). A selector whose file exists at
+    head while its test is absent, or whose file existed at base and was
+    deleted or renamed at head, is always ``missing``. Whenever *draft*
+    allows planned selectors (declared or undeclared), a readable
+    *base_ref* (argument or ``draft.base_ref``) is required; if it is
+    missing or unreadable, coverage fails closed before grading selectors
+    with no silent fallback, even when all selectors are present at head.
 
     Args:
         repo_root: The PR head checkout the selectors resolve against.
@@ -745,6 +802,9 @@ def coverage_of_selectors(
         selectors: The acceptance selectors, in order.
         draft: The draft scope of a pre-implementation spec, or ``None``.
         origins: Selector to origin, recorded on the report.
+        base_ref: Base git ref (branch, remote ref, or commit SHA) used
+            to verify absent-at-head selector files were also absent at
+            base; falls back to ``draft.base_ref`` when omitted.
 
     Returns:
         The :class:`SpecCoverage`; ``covered`` holds when at least one
@@ -752,16 +812,43 @@ def coverage_of_selectors(
         refusal.
     """
     allow_planned = draft is not None and draft.allows_planned
+    refusals = list(draft.refusals) if draft is not None else []
+    effective_base = (
+        base_ref if base_ref is not None else (draft.base_ref if draft is not None else None)
+    )
+    if allow_planned and (
+        not effective_base or not ref_resolves(repo_root.resolve(), effective_base)
+    ):
+        label = effective_base or "(unknown)"
+        _log.warning("spec_gate.base_ref_unavailable", spec_id=spec_id, base_ref=label)
+        refusals.append(base_ref_unavailable_reason(label))
+        allow_planned = False
     missing: list[str] = []
     planned: list[str] = []
     for selector in selectors:
         if selector_present(repo_root, selector) and promised_body_non_trivial(repo_root, selector):
             continue
-        if allow_planned and not (repo_root / selector_file(selector)).exists():
+        file_part = selector_file(selector)
+        if allow_planned and effective_base and not (repo_root / file_part).exists():
+            try:
+                present_at_base = _path_exists_at_ref(repo_root, effective_base, file_part)
+            except BaseRefUnavailableError as exc:
+                _log.warning(
+                    "spec_gate.base_ref_unavailable",
+                    spec_id=spec_id,
+                    base_ref=effective_base,
+                    error=redact_error(str(exc))[:200],
+                )
+                refusals.append(base_ref_unavailable_reason(effective_base))
+                allow_planned = False
+                missing.append(selector)
+                continue
+            if present_at_base:
+                missing.append(selector)
+                continue
             planned.append(selector)
         else:
             missing.append(selector)
-    refusals = list(draft.refusals) if draft is not None else []
     return SpecCoverage(
         spec_id=spec_id,
         n_promised=len(selectors),
@@ -787,10 +874,16 @@ class DraftScope:
             :data:`PRE_IMPLEMENTATION_STATUSES`).
         refusals: One line per rule that withholds the exemption — the PR
             touches code the spec owns, or the spec is past draft at base.
+        declared: ``True`` when the PR explicitly declared the spec,
+            ``False`` when resolved by ownership.
+        base_ref: The resolved base git ref read when constructing this
+            scope, or ``None`` when constructed without a repository base.
     """
 
     status: str
     refusals: tuple[str, ...] = ()
+    declared: bool = True
+    base_ref: str | None = None
 
     @property
     def allows_planned(self) -> bool:
@@ -805,15 +898,21 @@ def draft_scope(
     owns_code: tuple[str, ...],
     changed_files: list[str],
     spec_path: str | None,
+    declared: bool = True,
 ) -> DraftScope | None:
     """Build the draft scope of a spec, or ``None`` when it is not a draft.
 
-    The exemption is for a PR that only writes documentation: it is
-    withheld when the PR changes any path outside :data:`DOCS_ROOT`
-    other than the spec file itself, when it changes a path under
-    :data:`DOCS_ROOT` that the spec owns (head or base ``owns``), and
-    when the spec exists at base with a status past draft — a PR cannot
-    step its own spec back to draft to escape its selectors.
+    For a declared PR (``declared=True``), the exemption is for a PR that
+    only writes documentation: it is withheld when the PR changes any path
+    outside :data:`DOCS_ROOT` other than the spec file itself, when it
+    changes a path under :data:`DOCS_ROOT` that the spec owns (head or
+    base ``owns``), and when the spec exists at base with a status past
+    draft — a PR cannot step its own spec back to draft to escape its
+    selectors. For an undeclared PR resolved by ownership
+    (``declared=False``, SP-OWNERSHIP-DRAFT-IS-PLANNED), touching code
+    outside :data:`DOCS_ROOT` does not withhold the exemption, so
+    absent-file selectors stay ``planned``; all other refusals remain
+    enforced.
 
     Args:
         head_status: The spec's frontmatter status at the PR head.
@@ -822,6 +921,8 @@ def draft_scope(
         owns_code: The union of the head and base ``owns.code`` paths.
         changed_files: The paths the PR diff touches.
         spec_path: The spec's repo-relative path, never counted as owned code.
+        declared: ``True`` when the PR explicitly declared the spec,
+            ``False`` when the spec was resolved by ownership.
 
     Returns:
         ``None`` when *head_status* is not pre-implementation; else the scope.
@@ -835,12 +936,13 @@ def draft_scope(
             "does not make its selectors planned"
         )
     others = sorted(path for path in changed_files if path != spec_path)
-    outside_docs = [path for path in others if not path_contains(DOCS_ROOT, path)]
-    if outside_docs:
-        refusals.append(
-            f"{head_status} spec PR touches code outside {DOCS_ROOT} "
-            f"({', '.join(outside_docs)}): its acceptance selectors must be present"
-        )
+    if declared:
+        outside_docs = [path for path in others if not path_contains(DOCS_ROOT, path)]
+        if outside_docs:
+            refusals.append(
+                f"{head_status} spec PR touches code outside {DOCS_ROOT} "
+                f"({', '.join(outside_docs)}): its acceptance selectors must be present"
+            )
     owned_in_docs = [
         path
         for path in others
@@ -851,7 +953,7 @@ def draft_scope(
             f"{head_status} spec PR touches owned code ({', '.join(owned_in_docs)}): "
             "its acceptance selectors must be present"
         )
-    return DraftScope(status=head_status, refusals=tuple(refusals))
+    return DraftScope(status=head_status, refusals=tuple(refusals), declared=declared)
 
 
 DOCS_ROOT = "docs"
@@ -1350,7 +1452,12 @@ def latest_batch(rows: list[SpecCoverage]) -> list[SpecCoverage]:
 
 
 def draft_scope_at_head(
-    repo_root: Path, spec_id: str, *, base_ref: str | None, changed_files: list[str]
+    repo_root: Path,
+    spec_id: str,
+    *,
+    base_ref: str | None,
+    changed_files: list[str],
+    declared: bool = True,
 ) -> tuple[DraftScope | None, str]:
     """Return the draft scope of *spec_id* at head, and the spec's markdown.
 
@@ -1365,6 +1472,8 @@ def draft_scope_at_head(
         spec_id: The spec under review.
         base_ref: The PR's base branch, or ``None`` when unknown.
         changed_files: The paths the PR diff touches.
+        declared: ``True`` when the PR explicitly declared *spec_id*,
+            ``False`` when resolved by ownership.
 
     Returns:
         The scope (or ``None``) and the spec's markdown at head.
@@ -1375,6 +1484,7 @@ def draft_scope_at_head(
     spec_path = head.path.resolve().relative_to(repo_root.resolve()).as_posix()
     base: GovernedSpec | None = None
     base_unreadable = True
+    resolved_ref: str | None = None
     for ref in (base_ref, f"origin/{base_ref}") if base_ref else ():
         try:
             base = load_governed_spec_at_ref(spec_id, ref, root=repo_root)
@@ -1382,6 +1492,7 @@ def draft_scope_at_head(
             _log.info("review_team.draft_scope_ref_unavailable", ref=ref, error=str(exc)[:200])
             continue
         base_unreadable = False
+        resolved_ref = ref
         break
     scope = draft_scope(
         head_status=head.status,
@@ -1389,6 +1500,7 @@ def draft_scope_at_head(
         owns_code=tuple(dict.fromkeys((*head.owns_code, *(base.owns_code if base else ())))),
         changed_files=changed_files,
         spec_path=spec_path,
+        declared=declared,
     )
     if scope is None:
         return None, ""
@@ -1400,6 +1512,8 @@ def draft_scope_at_head(
                 f"base ref {base_ref!r} unreadable: the spec's draft status cannot be checked",
             ),
         )
+    else:
+        scope = replace(scope, base_ref=resolved_ref)
     return scope, head.path.read_text(encoding="utf-8")
 
 
@@ -1410,6 +1524,7 @@ def coverage_at_head(
     base_ref: str | None,
     changed_files: list[str],
     fetch_base: Callable[[str], None] | None = None,
+    declared: bool = True,
 ) -> tuple[SpecCoverage, ContractResolution]:
     """Grade *spec_id*'s acceptance contract at the head tree, without any model call.
 
@@ -1432,6 +1547,8 @@ def coverage_at_head(
         base_ref: The PR's base branch, or ``None`` when unknown.
         changed_files: The paths the PR diff touches.
         fetch_base: Fetches ``origin/<base_ref>`` into *repo_root*.
+        declared: ``True`` when the PR explicitly declared *spec_id*,
+            ``False`` when resolved by ownership.
 
     Returns:
         The coverage report and the contract resolution it used.
@@ -1448,6 +1565,7 @@ def coverage_at_head(
         base_ref=base_ref,
         changed_files=changed_files,
         resolution=resolution,
+        declared=declared,
     )
     return coverage, resolution
 
@@ -1472,6 +1590,7 @@ def _grade(
     base_ref: str | None,
     changed_files: list[str],
     resolution: ContractResolution,
+    declared: bool = True,
 ) -> SpecCoverage:
     """Grade *spec_id* against the contract *resolution* names (see :func:`coverage_at_head`)."""
     if resolution.error:
@@ -1485,10 +1604,35 @@ def _grade(
             spec_id, "unavailable", base_ref_unavailable_reason(resolution.ref or "(unknown)")
         )
     draft, _ = draft_scope_at_head(
-        repo_root, spec_id, base_ref=base_ref, changed_files=changed_files
+        repo_root,
+        spec_id,
+        base_ref=resolution.ref or base_ref,
+        changed_files=changed_files,
+        declared=declared,
     )
     if resolution.plan is not None:
-        return compute_spec_coverage(repo_root, spec_id=spec_id, plan=resolution.plan, draft=draft)
+        if not declared and resolution.fell_back_to_head:
+            plan_contract: dict[str, str] = {}
+            for entry in (
+                *_criteria_at_ref(spec_id, resolution.ref, repo_root),
+                *plan_acceptance_contract(resolution.plan),
+            ):
+                plan_contract.setdefault(entry.selector, entry.origin)
+            return coverage_of_selectors(
+                repo_root,
+                spec_id=spec_id,
+                selectors=list(plan_contract),
+                draft=draft,
+                origins=plan_contract,
+                base_ref=resolution.ref,
+            ).model_copy(update={"contract": "plan"})
+        return compute_spec_coverage(
+            repo_root,
+            spec_id=spec_id,
+            plan=resolution.plan,
+            draft=draft,
+            base_ref=resolution.ref,
+        )
     head = load_governed_spec(spec_id, root=repo_root)
     if head is None or head.path is None:
         return _not_graded(
@@ -1503,7 +1647,12 @@ def _grade(
         contract.setdefault(entry.selector, entry.origin)
     if contract:
         coverage = coverage_of_selectors(
-            repo_root, spec_id=spec_id, selectors=list(contract), draft=draft, origins=contract
+            repo_root,
+            spec_id=spec_id,
+            selectors=list(contract),
+            draft=draft,
+            origins=contract,
+            base_ref=resolution.ref,
         )
         return coverage.model_copy(
             update={
