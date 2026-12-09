@@ -1,11 +1,11 @@
 ---
 id: SP-RECORDER-REDACTS-BY-CLASS
 title: The forge recorder replaces every login by its class word, drops names and avatars, makes user ids synthetic at record time, and refuses a fixture it cannot classify
-version: 0.35
+version: 0.36
 status: approved
 author: agent
 created: 2026-11-18
-updated: 2026-12-08
+updated: 2026-12-09
 
 owns:
   code: [scripts/record_forge_fixture.py, scripts/redact_forge_fixtures.py, tests/unit/test_forge_recording_redaction.py, tests/unit/test_forge_recording_acceptance_corpus.py, tests/unit/test_forge_recording_redaction_urls.py, tests/unit/test_forge_recording_redaction_known_values.py, tests/unit/test_forge_recording_redaction_edges.py, tests/forge_recording_support.py, tests/forge_corpus_model.py, tests/forge_corpus_rows_1.py, tests/forge_corpus_rows_2.py, tests/forge_corpus_rows_3.py, tests/forge_corpus_rows_4.py, tests/forge_corpus_rows_5.py, tests/unit/test_forge_closure.py, tests/unit/test_forge_closure_linearity.py, tests/unit/test_forge_recorder_sweep.py, tests/unit/test_forge_recording_review_fit.py]
@@ -27,6 +27,11 @@ Amendment log. Amendments 0.2 to 0.32 are kept verbatim in
 rules in force, and each amendment that a section cites by number (`0.17`, `0.28 (g)`) is in
 one of those two files. The measurements of AC3, AC4, AC5 and AC8 are kept verbatim in
 `docs/specs/_measurements_recorder-redacts-by-class.md` (0.34).
+
+Amendment (0.36, 2026-12-09): review of PR #428 at `6322e81e`. No rule changes. AC10 and the
+`## Tests` list claimed the test proves the readers linear, beyond the measurement 0.35 limits to
+the reads visible to `_CountedStr`; both now say it bounds the growth of those instrumented
+character reads.
 
 Amendment (0.35, 2026-12-08): issue #406. Amends C15 (0.20 (n)): linearity of the closure host
 readers (`_led`, `_version_context`, `hosts`, `public_addresses` and `judge` over them) is a
@@ -854,7 +859,7 @@ The tests live in:
   `tests/forge_corpus_rows_1.py` to `tests/forge_corpus_rows_5.py` and the model of
   `tests/forge_corpus_model.py`;
 - `tests/unit/test_forge_closure.py`: the oracle, by enumeration and by construction;
-- `tests/unit/test_forge_closure_linearity.py`: the linearity of the oracle's readers (C15, AC10);
+- `tests/unit/test_forge_closure_linearity.py`: the growth bound on the instrumented character reads of the oracle's readers (C15, AC10);
 - `tests/unit/test_forge_recorder_sweep.py`: the class sweep;
 - `tests/unit/test_forge_recording_review_fit.py`: the size of each file of the change against the review's cap.
 
@@ -875,7 +880,7 @@ The tests live in:
 - [x] AC7: `docs/security_posture.md` states D7, D8, D9 and the deletion in its own `docs(security)` commit; the spec is bumped once, in one `docs(specs)` commit.
 - [x] AC8 (0.20): the class sweep `tests/unit/test_forge_recorder_sweep.py` — every lead, token kind, follow, encoding and position of every rule of D7, D8, D1b and D2, 46 realistic carriers in seven host classes, 40 ordinary lines in four positions, each cell's expectation computed from the rule set — gives no crash, no leak, no over-refusal, no corruption and no offline parity break; a deterministic fifth of it (at least 500 cells, by a stable hash of the id) runs in the unit suite, and the whole-sweep figures and the audit are in `docs/specs/_measurements_recorder-redacts-by-class.md`.
 - [x] AC9 (0.34): the files of the change stay inside the review's cap of one file's diff, 140 000 characters (`reviewer._DIFF_HARD_CAP_CHARS`): `tests/unit/test_forge_recording_review_fit.py::test_the_three_files_refused_at_e087615_fit_the_diff_scoper_as_added_files` runs this spec, `tests/unit/test_forge_recording_redaction.py` and `tests/unit/test_forge_recording_acceptance_corpus.py` through `scope_diff` and finds none oversized, omitted or cut, and `tests/unit/test_forge_recording_review_fit.py::test_every_file_the_recorder_spec_owns_stays_under_the_file_budget` holds each file the spec owns under 130 000 characters.
-- [x] AC10 (0.35, C15): `tests/unit/test_forge_closure_linearity.py::test_the_readers_are_linear_in_the_text` proves linearity of `_led`, `_version_context`, `hosts`, `public_addresses` and `judge` via the `n` to `4n` character-operation growth ratio (`< 8.0` for `4x` input, no wall-clock bound) while keeping the 5 000-URL, 1 MB diff and lead-shape assertions; `tests/unit/test_forge_closure_linearity.py::test_a_quadratic_prefix_copying_reader_fails_the_linearity_bound` proves deterministically that a prefix-copying quadratic `_led` or `_version_context` exceeds the `8.0` bound; `tests/unit/test_forge_closure_linearity.py::test_a_quadratic_prefix_scanning_reader_fails_the_linearity_bound` proves the same for a `_led` rescanning its prefix by `count`, `find`, `rfind` or iteration.
+- [x] AC10 (0.36, C15): `tests/unit/test_forge_closure_linearity.py::test_the_readers_are_linear_in_the_text` bounds the growth of the instrumented character reads (0.35) of `_led`, `_version_context`, `hosts`, `public_addresses` and `judge` from `n` to `4n` (ratio `< 8.0` for `4x` input, no wall-clock bound) while keeping the 5 000-URL, 1 MB diff and lead-shape assertions; `tests/unit/test_forge_closure_linearity.py::test_a_quadratic_prefix_copying_reader_fails_the_linearity_bound` proves deterministically that a prefix-copying quadratic `_led` or `_version_context` exceeds the `8.0` bound; `tests/unit/test_forge_closure_linearity.py::test_a_quadratic_prefix_scanning_reader_fails_the_linearity_bound` proves the same for a `_led` rescanning its prefix by `count`, `find`, `rfind` or iteration.
 
 ## Architecture Impact
 
