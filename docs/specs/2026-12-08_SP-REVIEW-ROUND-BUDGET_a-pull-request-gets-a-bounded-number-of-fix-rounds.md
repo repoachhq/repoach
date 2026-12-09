@@ -1,6 +1,6 @@
 ---
 id: SP-REVIEW-ROUND-BUDGET
-title: A pull request gets a bounded number of fix rounds, counted from the ledger, and the review escalates when they run out
+title: A pull request gets a bounded number of fix rounds, counted from the ledger and the bot's archive comment, and the review escalates when they run out
 version: 0.7
 status: approved
 author: agent
@@ -28,8 +28,9 @@ A review bot can raise a new minor finding on every push, so a pull
 request can loop through review and fix rounds without end (seven rounds
 on #385, twelve on the umbrella's reference merge request). Issue #398
 asks for a per-project, forge-neutral round budget. This spec is its
-first slice: count the fix rounds of a pull request from the ledger,
-read `[review].max_rounds` (default 4), and when the budget is spent with
+first slice: count the fix rounds of a pull request from the union of the
+`pr_review_runs` ledger and the bot's archive comment (D1b), read
+`[review].max_rounds` (default 4), and when the budget is spent with
 blocking findings left, stop the Coder from pushing and escalate once,
 by name, through the review's existing dossier path.
 
@@ -40,7 +41,7 @@ Each slice is its own spec, pull request and merge; each is safe alone
 
 | Slice | Spec | Delivers | Depends on |
 |---|---|---|---|
-| S1 | SP-REVIEW-ROUND-BUDGET (this spec) | the round definition and count from `pr_review_runs`; `[review].max_rounds` (default 4, int ≥ 1); the Coder refuses to push once the budget is spent; one `round_budget_exhausted` dossier through the review's routine seam; the budget line in the review JSON, stderr and archive comment | — |
+| S1 | SP-REVIEW-ROUND-BUDGET (this spec) | the round definition and count from the union of the `pr_review_runs` ledger and the bot's archive comment (D1b); `[review].max_rounds` (default 4, int ≥ 1); the Coder refuses to push once the budget is spent; one `round_budget_exhausted` dossier through the review's routine seam; the budget line in the review JSON, stderr and archive comment | — |
 | S2 | SP-REVIEW-ROUND-BUDGET-ANALYSIS | the systemic-analysis dossier (rounds history, findings per round grouped by claim type and file, diff growth per round, per-role findings and refutation rates) handed to a judge whose role and tier are `[review]` settings, never a hard-coded model; its root-cause action is recorded in the ledger | S1 |
 | S3 | SP-REVIEW-ROUND-BUDGET-EXTENSION | `[review].extra_rounds_after_analysis` (default 4): once S2 recorded a root-cause action, the budget becomes `max_rounds + extra_rounds_after_analysis`; spent again, the loop stops and requires a human (no second extension) | S1, S2 |
 | S4 | SP-REVIEW-SAME-FAMILY-STOP | a thread family (a finding's claim type and file, or `finding_key` once SP-REVIEW-SETTLED-STAYS-SETTLED lands) raised in N consecutive rounds (`[review].same_family_rounds`, default 3) stops the loop at once, whatever the budget | S1 (its round definition) |
@@ -89,6 +90,10 @@ Measured on `develop` `48c262d`.
   author. A forced re-review or a replay at the same head adds no round;
   a run whose row is not stored (an errored run, a failed ledger write)
   adds none and does not count its head.
+  **Superseded in part by D1b (0.3):** the ledger is no longer the only
+  source. The distinct reviewed heads are the union of the
+  `pr_review_runs` ledger and the bot's archive comment (the ledger alone
+  when no bot identity is known, D9).
 - D1b (0.3, the durable source): the ledger alone is not durable in CI
   (F9). The distinct reviewed heads are the **union** of the ledger's
   heads and the `round_budget.reviewed_heads` of the bot's archive
@@ -259,8 +264,9 @@ Measured on `develop` `48c262d`.
 
 ## Goals
 
-- G1: the round count of D1 is a pure function over the ledger rows and
-  the head, identical on GitHub and GitLab.
+- G1: the round count of D1 is a pure function over the reviewed heads
+  (ledger ∪ archive comment, D1b) and the head, identical on GitHub and
+  GitLab.
 - G2: `[review].max_rounds` is validated as D2 and documented in the
   template and `docs/merge_gate.md`.
 - G3: an exhausted budget stops the Coder (D4) and escalates once per
