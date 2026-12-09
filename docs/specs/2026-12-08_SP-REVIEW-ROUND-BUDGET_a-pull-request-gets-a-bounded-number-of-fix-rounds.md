@@ -1,11 +1,11 @@
 ---
 id: SP-REVIEW-ROUND-BUDGET
 title: A pull request gets a bounded number of fix rounds, counted from the ledger, and the review escalates when they run out
-version: 0.6
+version: 0.7
 status: approved
 author: agent
 created: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-09
 
 owns:
   code: [src/repoach/review/round_budget.py, src/repoach/review/base_config.py]
@@ -315,6 +315,7 @@ Measured on `develop` `48c262d`.
   unknown one of D7).
 - `assess_round_budget(reviewed_heads: list[str], *, head_sha: str,
   max_rounds: int, blocking: bool) -> RoundBudget` — pure.
+  **Extended in 0.4** by the signature below.
 - `read_round_budget(db_path, pr_number, *, head_sha, config_root,
   blocking) -> RoundBudget` — reads `[review].max_rounds` from
   `config_root` and the heads from the ledger; never raises (D7: a
@@ -376,6 +377,13 @@ Measured on `develop` `48c262d`.
   adds `bot_username` and `source`.
 - `read_round_budget(...)` keeps its 0.3 signature; it reads the base
   once through `trusted_base_config` for both values.
+- `assess_round_budget(reviewed_heads: list[str], *, head_sha: str,
+  max_rounds: int, blocking: bool, bot_username: str = "",
+  archived_heads: list[str] | None = None) -> RoundBudget` — still pure.
+  `bot_username` is carried into the budget; `archived_heads` (the heads
+  the trusted archive listed) sets `head_archived`, true when `head_sha`
+  is one of them, and so decides `escalation_due` when `bot_username` is
+  set.
 
 0.5 changes:
 
@@ -388,6 +396,12 @@ Measured on `develop` `48c262d`.
   `forge.is_trusted_author` trusts (D1b 0.5).
 - `read_round_budget(...)`: an unknown base makes the count unknown
   (`error` starts with `base: `), `archive_read` False, archive not read.
+
+0.7 changes:
+
+- The Interface records the two `assess_round_budget` parameters the code
+  has taken since 0.4, `bot_username` and `archived_heads` (listed under
+  the 0.4 changes above). No behaviour change.
 
 `ReviewTeamOrchestrator._upsert_archive_comment(team) -> bool` and
 `_publish_all(...) -> bool`: whether the archive write was accepted
