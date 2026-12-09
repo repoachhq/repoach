@@ -31,22 +31,23 @@ one of those two files. The measurements of AC3, AC4, AC5 and AC8 are kept verba
 Amendment (0.36, 2026-12-09): review of PR #428 at `6322e81e`. No rule changes. AC10 and the
 `## Tests` list claimed the test proves the readers linear, beyond the measurement 0.35 limits to
 the reads visible to `_CountedStr`; both now say it bounds the growth of those instrumented
-character reads.
+character reads. At `fc06838f`, the same limit is applied to the remaining wording of 0.35, the
+linearity test module and its `_tests_` row.
 
-Amendment (0.35, 2026-12-08): issue #406. Amends C15 (0.20 (n)): linearity of the closure host
-readers (`_led`, `_version_context`, `hosts`, `public_addresses` and `judge` over them) is a
-growth property, not a wall-clock budget. The 0.20 test asserted `time.perf_counter() - started
+Amendment (0.35, 2026-12-08): issue #406. Amends C15 (0.20 (n)): the bound on the closure host
+readers (`_led`, `_version_context`, `hosts`, `public_addresses` and `judge` over them) is on
+growth, not a wall-clock budget. The 0.20 test asserted `time.perf_counter() - started
 < 8.0`, which measured host load under `pytest -n auto` and failed pre-merge CI in #389 and
-#425. C15 now requires the character-read operation count (slicing, indexing, scanning and
-iterating the input string) to grow linearly from `n` to `4n` — strictly under `8x` for a `4x`
-input (linear is `~4x`, a prefix-copying quadratic reader is `~16x`) — while keeping the
+#425. C15 now requires the count of character reads instrumented by `_CountedStr` to grow from
+`n` to `4n` by a ratio strictly under `8x` for a `4x`
+input (a linear count is `~4x`, a prefix-copying quadratic one `~16x`) — while keeping the
 5 000-URL and 1 MB diff correctness assertions and every lead-shape assertion. A permanent
 deterministic test pins that a monkeypatched prefix-copying variant of `_led` or
 `_version_context` exceeds the `8x` bound (AC10). The measurement is deliberately limited to
 the reads visible to `_CountedStr`: `__getitem__` (indexing and slicing), `__iter__`, `find`,
 `rfind` and `count`. Reads through `re`, `in`, `startswith` or `split` are not counted, and
-neither are operations on the plain `str` returned by a slice, so AC10 does not prove linearity
-for those uninstrumented operations.
+neither are operations on the plain `str` returned by a slice, so AC10 bounds nothing about
+those uninstrumented operations, regex scans included.
 
 Amendment (0.34, 2026-11-30): review round 16 of PR #319 at `f945d4e`. No rule changes. (a) `ci.yml`'s
 `Pytest — fixture deny-list` step runs on a `push` alone: a `pull_request` step ran the head's own

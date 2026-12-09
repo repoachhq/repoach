@@ -1,4 +1,7 @@
-"""The forge closure readers grow linearly in the input text (SP-RECORDER-REDACTS-BY-CLASS C15)."""
+"""Growth bound on the forge closure readers' instrumented character reads.
+
+SP-RECORDER-REDACTS-BY-CLASS C15; ``_CountedStr`` names the reads that are counted.
+"""
 
 from __future__ import annotations
 
@@ -81,7 +84,7 @@ def _ipv6(n: int) -> str:
 
 
 def _ops_ratio(reader: Callable[[str], object], make: Callable[[int], str], n: int = 200) -> float:
-    """Character-operation growth ratio between inputs of size ``n`` and ``4n``.
+    """Instrumented character-read growth ratio between inputs of size ``n`` and ``4n``.
 
     The size-``n`` run must count at least ``n`` operations, one per repeated unit of the input,
     so a handful of instrumented reads cannot stand for a measurement of the reader.
@@ -102,7 +105,11 @@ def _judge(text: str) -> object:
 
 
 def test_the_readers_are_linear_in_the_text() -> None:
-    """C15 (0.20, 0.35): host readers grow linearly from n to 4n; 5 000 URLs and a 1 MB diff judge correctly."""
+    """C15 (0.20, 0.35): bounded read growth; 5 000 URLs and a 1 MB diff judge correctly.
+
+    From ``n`` to ``4n``, the character reads of the host readers that ``_CountedStr``
+    instruments grow by less than ``_LINEARITY_BOUND``. Uncounted reads are not bounded.
+    """
     none = closure.Known(())
 
     def public_urls(n: int) -> str:
