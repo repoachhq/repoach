@@ -462,6 +462,41 @@ def test_verified_head_fork_uses_pull_head_ref(tmp_path: Path) -> None:
     assert f"{pull_ref!r} not found on origin" in reason
 
 
+def test_verified_head_fork_with_empty_head_ref_uses_pull_ref(tmp_path: Path) -> None:
+    """A fork whose ``head_ref`` is empty is still resolved through ``refs/pull/<N>/head``.
+
+    The fork check precedes the empty-branch check: an empty ``head_ref``
+    must not short-circuit a fork into an unverifiable head.
+    """
+    pull_ref = "refs/pull/7/head"
+    gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+
+    assert resolve_verified_head(
+        gh, 7, "", cross_repository=True, repo_root=tmp_path, sleep=MagicMock()
+    ) == (_FRESH_SHA, "")
+    assert _ls_remote_refs(gh) == [pull_ref]
+
+
+def test_evaluate_merge_gate_fork_reads_pull_head_ref(tmp_path: Path) -> None:
+    """The gate verifies a fork PR at its pull head ref, never at its branch name.
+
+    ``origin`` answers only ``refs/pull/1/head``: were the gate to ask
+    ``refs/heads/feat/x`` for this ``isCrossRepository`` PR, the head
+    would be unverifiable and the decision would carry a stale-head reason.
+    """
+    pull_ref = "refs/pull/1/head"
+    gh = _make_gh(cross_repository=True, git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+
+    evaluation = evaluate_merge_gate(
+        1, forge=gh, db_path=tmp_path / "test.db", repo_root=tmp_path, sleep=MagicMock()
+    )
+
+    assert _ls_remote_refs(gh)[0] == pull_ref
+    assert set(_ls_remote_refs(gh)) == {pull_ref}
+    assert evaluation.head_sha == _FRESH_SHA
+    assert not any("stale head" in reason for reason in evaluation.decision.reasons)
+
+
 def test_verified_head_same_repo_keeps_branch_ref(tmp_path: Path) -> None:
     """A same-repository PR still reads ``refs/heads/<head_ref>`` and still deletes its branch."""
     branch_ref = "refs/heads/feat/x"
