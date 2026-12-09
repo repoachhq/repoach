@@ -26,8 +26,9 @@ from structlog.testing import capture_logs
 from repoach.cli import review_cmds
 from repoach.forge import ARCHIVE_MARKER, Comment, Diff, PullRequest
 from repoach.forge.github import GhResult
+from repoach.project import resolve as project_resolve
 from repoach.project.config import ConfigError, ProjectConfig, parse_project_config
-from repoach.review import coder_findings, coder_loop
+from repoach.review import base_config, coder_findings, coder_loop
 from repoach.review.base_config import trusted_base_config, trusted_bot_username
 from repoach.review.coder_findings import CoderFindingsResult, run_coder_fix_from_findings
 from repoach.review.finding_verifiers import VerificationReport
@@ -780,6 +781,49 @@ def test_unknown_forge_name_trusts_nobody(tmp_path: Path) -> None:
     [entry] = [log for log in logs if log["event"] == "base_config.unknown_forge"]
     assert entry["forge"] == "local"
     assert entry["log_level"] == "warning"
+
+
+@pytest.mark.parametrize(
+    ("toml", "env", "forge_name", "expected"),
+    [
+        ('[review]\nbot_username = "file-bot"\n', "operator-bot", "github", "operator-bot"),
+        ('[review]\nbot_username = "file-bot"\n', None, "github", "file-bot"),
+        ("[review]\nmax_rounds = 2\n", None, "github", _BOT),
+        ("[review]\nmax_rounds = 2\n", None, "gitlab", ""),
+        ("[review]\nmax_rounds = 2\n", None, "local", ""),
+    ],
+    ids=["env", "file", "github-default", "gitlab-default", "unknown-forge"],
+)
+def test_both_bot_identity_callers_share_the_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toml: str,
+    env: str | None,
+    forge_name: str,
+    expected: str,
+) -> None:
+    repo = _based_repo(tmp_path / "repo", base=toml, head=toml)
+    if env is not None:
+        monkeypatch.setenv("REPOACH_REVIEW_BOT_LOGIN", env)
+    real = project_resolve.bot_username_precedence
+    answers: list[str] = []
+
+    def recording(*args: object, **kwargs: object) -> str:
+        answers.append(real(*args, **kwargs))
+        return answers[-1]
+
+    monkeypatch.setattr(project_resolve, "bot_username_precedence", recording)
+    monkeypatch.setattr(base_config, "bot_username_precedence", recording)
+
+    trusted_login = trusted_bot_username(
+        trusted_base_config(repo, "develop"), forge_name=forge_name, root=repo
+    )
+    resolved_login = project_resolve.effective_bot_username(
+        project_resolve.resolve_project_config(repo), forge_name
+    )
+
+    assert (trusted_login, resolved_login) == (expected, expected)
+    assert answers == [expected, expected]
 
 
 def test_pr_config_cannot_disarm_the_review_budget(

@@ -15,14 +15,13 @@ FU1), never onto a second reader.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import get_args
 
 from pydantic import BaseModel, ConfigDict
 
 from ..core.config import configured_env_value
 from ..core.logging import get_logger
-from ..project.config import ConfigError, ForgeName, ProjectConfig, parse_project_config
-from ..project.resolve import ENV_NAMES, default_bot_username
+from ..project.config import ConfigError, ProjectConfig, parse_project_config
+from ..project.resolve import ENV_NAMES, bot_username_precedence
 from .generated_git import blob_at, resolve_commit
 
 _log = get_logger(__name__)
@@ -117,6 +116,8 @@ def trusted_bot_username(base_config: BaseConfig, *, forge_name: str, root: Path
     ``repoach.toml`` sets it, then the forge's default
     (``github-actions[bot]`` on GitHub, empty on GitLab). A forge name
     that is neither has no default: it is logged and trusts nobody.
+    The order itself is
+    :func:`repoach.project.resolve.bot_username_precedence`.
 
     Args:
         base_config: The configuration at the base.
@@ -126,13 +127,9 @@ def trusted_bot_username(base_config: BaseConfig, *, forge_name: str, root: Path
     Returns:
         The login; empty when nothing names one (trust nobody).
     """
-    from_env = configured_env_value(ENV_NAMES[_BOT_KEY], root)
-    if from_env:
-        return from_env
-    if base_config.from_base and base_config.config.is_set(_BOT_KEY):
-        return base_config.config.review.bot_username
-    for known in get_args(ForgeName):
-        if forge_name == known:
-            return default_bot_username(known)
-    _log.warning("base_config.unknown_forge", forge=forge_name)
-    return ""
+    return bot_username_precedence(
+        base_config.config,
+        forge_name,
+        config_names_it=base_config.from_base and base_config.config.is_set(_BOT_KEY),
+        env_value=configured_env_value(ENV_NAMES[_BOT_KEY], root),
+    )

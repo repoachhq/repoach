@@ -13,12 +13,13 @@ print and the forge selection consumes.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ..core.config import configured_env_value
+from ..core.logging import get_logger
 from ..core.paths import default_logs_dir, is_repoach_checkout, origin_url, resolve_db_path
 from .config import (
     BUDGET_ENV_NAMES,
@@ -29,6 +30,8 @@ from .config import (
     load_project_config,
 )
 from .toml_write import TomlValue
+
+_log = get_logger(__name__)
 
 ConfigSource = Literal["default", "file", "env", "origin"]
 """Where an effective value came from (``flag`` is the caller's own layer)."""
@@ -195,6 +198,43 @@ def default_bot_username(forge: ForgeName) -> str:
     return GITHUB_DEFAULT_BOT if forge == "github" else ""
 
 
+def bot_username_precedence(
+    config: ProjectConfig,
+    forge: str,
+    *,
+    config_names_it: bool,
+    env_value: str | None = None,
+) -> str:
+    """Return the bot identity: environment > configuration > forge default.
+
+    The one statement of that order, shared by
+    :func:`effective_bot_username` (the checkout's configuration) and
+    :func:`repoach.review.base_config.trusted_bot_username` (the base's).
+
+    Args:
+        config: The configuration holding ``[review].bot_username``.
+        forge: The name of the forge actually in use.
+        config_names_it: Whether ``config``'s value was set by someone,
+            as opposed to being the model's default.
+        env_value: The environment layer's value, when it is not already
+            merged into ``config``.
+
+    Returns:
+        The login; empty when nothing names one. A forge name that is not
+        a :data:`~repoach.project.config.ForgeName` has no default: it is
+        logged and trusts nobody.
+    """
+    if env_value:
+        return env_value
+    if config_names_it:
+        return config.review.bot_username
+    for known in get_args(ForgeName):
+        if forge == known:
+            return default_bot_username(known)
+    _log.warning("base_config.unknown_forge", forge=forge)
+    return ""
+
+
 def effective_bot_username(resolved: ResolvedProjectConfig, forge: ForgeName) -> str:
     """Return the bot identity for ``forge``: environment > file > forge default.
 
@@ -206,9 +246,11 @@ def effective_bot_username(resolved: ResolvedProjectConfig, forge: ForgeName) ->
     Returns:
         The login trust markers are honoured from.
     """
-    if resolved.source("review.bot_username") in ("env", "file"):
-        return resolved.config.review.bot_username
-    return default_bot_username(forge)
+    return bot_username_precedence(
+        resolved.config,
+        forge,
+        config_names_it=resolved.source("review.bot_username") in ("env", "file"),
+    )
 
 
 def effective_state_paths(resolved: ResolvedProjectConfig) -> tuple[Path, Path]:

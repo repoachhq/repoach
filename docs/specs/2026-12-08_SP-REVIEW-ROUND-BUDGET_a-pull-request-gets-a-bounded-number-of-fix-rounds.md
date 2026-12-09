@@ -402,6 +402,11 @@ Measured on `develop` `48c262d`.
 - The Interface records the two `assess_round_budget` parameters the code
   has taken since 0.4, `bot_username` and `archived_heads` (listed under
   the 0.4 changes above). No behaviour change.
+- `project/resolve.py` states the identity's precedence once:
+  `bot_username_precedence(config: ProjectConfig, forge: str, *,
+  config_names_it: bool, env_value: str | None = None) -> str`.
+  `effective_bot_username` and `trusted_bot_username` both call it, the
+  latter with the base's configuration. No behaviour change.
 
 `ReviewTeamOrchestrator._upsert_archive_comment(team) -> bool` and
 `_publish_all(...) -> bool`: whether the archive write was accepted
@@ -479,7 +484,7 @@ spent → JSON `round_budget_exhausted: true`, exit 3, no push.
   base's `repoach.toml` through `generated_git.blob_at`).
 - 0.4: `base_config.py` is owned by this spec and depends on what
   `round_budget.py` already depends on (SP-UNIVERSAL-PROJECT-CONFIG for
-  `parse_project_config`, `ENV_NAMES`, `default_bot_username`;
+  `parse_project_config`, `ENV_NAMES`, `bot_username_precedence`;
   SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ for `blob_at`), plus
   SP-DB-PATH-XDG for `core.config.configured_env_value` (the environment
   layer of the bot identity).
