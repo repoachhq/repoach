@@ -607,30 +607,48 @@ evaluated gate whose facts are real.
 """
 
 
-def _ls_remote_tip(forge: Forge, head_ref: str) -> tuple[str | None, str]:
-    """Resolve the branch tip via ``git ls-remote origin refs/heads/<head_ref>``.
+def _ls_remote_tip(
+    forge: Forge, head_ref: str, *, pr_number: int = 0, cross_repository: bool = False
+) -> tuple[str | None, str]:
+    """Resolve the PR's head tip via ``git ls-remote origin <ref>``.
 
     Shared by :func:`resolve_verified_head` and the pre-squash re-read in
     :func:`run_auto_merge` — both need the exact same ``ls-remote`` parsing
     and the exact same fail-closed contract (``None`` plus a reason string
     on any transport or parse failure).
 
+    The ref is ``refs/heads/<head_ref>`` for a same-repository PR. A fork
+    (``cross_repository``) has no branch on ``origin``: its tip is read
+    from :meth:`~Forge.head_ref_spec` (``refs/pull/<N>/head`` on GitHub,
+    ``refs/merge-requests/<N>/head`` on GitLab), SP-FORK-GATE-HEAD-REF.
+
     Args:
-        forge: The forge; only its local :meth:`~Forge.git` is used.
+        forge: The forge; its local :meth:`~Forge.git` and, for a fork,
+            :meth:`~Forge.head_ref_spec` are used.
         head_ref: The branch name to resolve (``headRefName``).
+        pr_number: The PR whose pull head ref a fork is read from.
+        cross_repository: The PR's
+            :attr:`~repoach.forge.PullRequest.is_cross_repository`.
 
     Returns:
         ``(sha, "")`` on success, ``(None, reason)`` on failure.  The
         reason always names its cause (SP-GATE-MERGED-MR-NAMED-REASON):
-        no head branch read, the branch absent from origin (deleted
-        after merge, or never pushed), or the ``ls-remote`` exit code
-        when git printed nothing — never an empty string after a colon.
+        no head branch read, the branch or pull head ref absent from
+        origin (deleted after merge, or never pushed), or the
+        ``ls-remote`` exit code when git printed nothing — never an
+        empty string after a colon.
     """
-    if not head_ref:
+    if cross_repository:
+        ref = forge.head_ref_spec(pr_number)
+        absent = f"pull head {ref!r} not found on origin"
+    elif not head_ref:
         return None, "no head branch: the pull request's source branch could not be read"
-    ls_remote = forge.git(["ls-remote", "origin", f"refs/heads/{head_ref}"])
+    else:
+        ref = f"refs/heads/{head_ref}"
+        absent = f"branch {head_ref!r} not found on origin (deleted, or never pushed)"
+    ls_remote = forge.git(["ls-remote", "origin", ref])
     if ls_remote.ok and not ls_remote.stdout.strip():
-        return None, f"branch {head_ref!r} not found on origin (deleted, or never pushed)"
+        return None, absent
     if not ls_remote.ok:
         error = (ls_remote.stderr or ls_remote.stdout).strip()
         detail = error[:200] if error else f"exit {ls_remote.returncode}, no output"
@@ -648,6 +666,7 @@ def resolve_verified_head(
     pr_number: int,
     head_ref: str,
     *,
+    cross_repository: bool = False,
     repo_root: Path,
     attempts: int = 4,
     delay_s: float = 30.0,
@@ -675,6 +694,9 @@ def resolve_verified_head(
             :meth:`~Forge.git` are used.
         pr_number: PR whose head is under verification.
         head_ref: The PR's head branch name (``headRefName``).
+        cross_repository: The PR comes from a fork; its tip is read from
+            :meth:`~Forge.head_ref_spec` instead of
+            ``refs/heads/<head_ref>`` (SP-FORK-GATE-HEAD-REF).
         repo_root: The checkout the caller is verifying against; kept
             explicit in the signature even though ``gh``'s own working
             directory drives the actual ``git`` invocation, so callers
@@ -695,7 +717,9 @@ def resolve_verified_head(
     api_sha = ""
     remote_sha = ""
     for attempt in range(attempts):
-        tip, reason = _ls_remote_tip(forge, head_ref)
+        tip, reason = _ls_remote_tip(
+            forge, head_ref, pr_number=pr_number, cross_repository=cross_repository
+        )
         if tip is None:
             return None, reason
         remote_sha = tip
@@ -994,6 +1018,7 @@ def evaluate_merge_gate(
         forge,
         pr_number,
         head_ref,
+        cross_repository=pr is not None and pr.is_cross_repository,
         repo_root=repo_root or Path.cwd(),
         sleep=sleep,
     )
@@ -1154,6 +1179,12 @@ def run_auto_merge(
     recorded with a reason naming the value, the writer version and this
     reader's version, never a traceback.
 
+    A pull request from a fork (``PullRequest.is_cross_repository``) is
+    verified at :meth:`~repoach.forge.Forge.head_ref_spec` before the gate
+    and again before the squash, and merged pinned to that head without
+    deleting its branch, whatever ``delete_branch`` says: the branch is
+    the contributor's, not ``origin``'s (SP-FORK-GATE-HEAD-REF).
+
     The function never raises on a "we should not merge" outcome —
     the caller (CLI) maps the outcome to an exit code.  An
     already-merged or closed PR is treated as idempotent success
@@ -1176,6 +1207,7 @@ def run_auto_merge(
     head = pr.head_ref if pr is not None else ""
     state = pr.state.upper() if pr is not None else ""
     decided_head = pr.head_sha if pr is not None else ""
+    cross_repository = pr is not None and pr.is_cross_repository
     pending_checks: list[str] = []
 
     _log.info(
@@ -1275,6 +1307,7 @@ def run_auto_merge(
         forge,
         pr_number,
         head,
+        cross_repository=cross_repository,
         repo_root=repo_root or Path.cwd(),
         sleep=sleep,
     )
@@ -1384,7 +1417,9 @@ def run_auto_merge(
             )
         )
 
-    tip_sha, tip_err = _ls_remote_tip(forge, head)
+    tip_sha, tip_err = _ls_remote_tip(
+        forge, head, pr_number=pr_number, cross_repository=cross_repository
+    )
     if tip_sha is None or tip_sha != verified_head:
         reason = (
             tip_err
@@ -1416,7 +1451,7 @@ def run_auto_merge(
         forge,
         pr_number,
         method=merge_method,
-        delete_branch=delete_branch,
+        delete_branch=delete_branch and not cross_repository,
         head_sha=verified_head,
     )
     if not ok and refusal in _REFUSAL_OUTCOMES:
