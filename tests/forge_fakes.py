@@ -44,6 +44,7 @@ def pr_view_stdout(
     title: str = "",
     body: str = "",
     author: str = "dev",
+    is_cross_repository: bool = False,
 ) -> str:
     """The JSON ``gh pr view --json …`` prints for a PR with these fields."""
     return json.dumps(
@@ -58,6 +59,7 @@ def pr_view_stdout(
             "url": f"https://github.com/o/r/pull/{number}",
             "headRefOid": head_sha,
             "isDraft": False,
+            "isCrossRepository": is_cross_repository,
         }
     )
 

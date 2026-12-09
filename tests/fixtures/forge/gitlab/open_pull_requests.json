@@ -30,6 +30,7 @@
       "draft": false,
       "head_ref": "feat/peripherals-declared-from-the-graph",
       "head_sha": "705dcf809c881cef10ffe105f4af8d4c78897c20",
+      "is_cross_repository": false,
       "number": 289,
       "state": "open",
       "title": "feat(soc): declare spi, i2c and gpio peripherals from the graph and bind their pads",

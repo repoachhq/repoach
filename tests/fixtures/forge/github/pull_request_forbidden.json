@@ -10,7 +10,7 @@
         "view",
         "42",
         "--json",
-        "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft"
+        "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft,isCrossRepository"
       ],
       "program": "gh",
       "returncode": 1,
