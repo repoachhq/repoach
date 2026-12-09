@@ -608,7 +608,7 @@ evaluated gate whose facts are real.
 
 
 def _ls_remote_tip(
-    forge: Forge, head_ref: str, *, pr_number: int = 0, cross_repository: bool = False
+    forge: Forge, head_ref: str, *, pr_number: int, cross_repository: bool = False
 ) -> tuple[str | None, str]:
     """Resolve the PR's head tip via ``git ls-remote origin <ref>``.
 
@@ -627,6 +627,7 @@ def _ls_remote_tip(
             :meth:`~Forge.head_ref_spec` are used.
         head_ref: The branch name to resolve (``headRefName``).
         pr_number: The PR whose pull head ref a fork is read from.
+            Required, so a fork can never be read at ``refs/pull/0/head``.
         cross_repository: The PR's
             :attr:`~repoach.forge.PullRequest.is_cross_repository`.
 

@@ -164,6 +164,9 @@ flowchart TD
   fixed point of the redaction: `tests/unit/test_forge_conformance.py`,
   `tests/unit/test_forge_recording_redaction.py`.
 - [ ] AC7: `repoach arch check --base origin/develop` passes.
+- [ ] AC8: the pull number is a required argument of the head read, so a
+  fork can never be read at `refs/pull/0/head`:
+  `tests/unit/test_automerge_fresh_head.py::test_ls_remote_tip_requires_the_pull_number`.
 
 ## Open Questions
 

@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from sqlalchemy import create_engine, text
 
 from repoach.forge.github import MERGEABILITY_FIELDS, GhResult, GitHubForge
@@ -26,6 +27,7 @@ from repoach.review.auto_merge import (
     OUTCOME_MERGED,
     OUTCOME_SKIP_GATE,
     OUTCOME_SKIP_STALE_HEAD,
+    _ls_remote_tip,
     evaluate_merge_gate,
     resolve_verified_head,
     run_auto_merge,
@@ -410,6 +412,15 @@ def _ls_remote_refs(gh: GitHubForge) -> list[str]:
 
 def _merge_argv(gh: GitHubForge) -> list[list[str]]:
     return [c.args[0] for c in gh._run.call_args_list if c.args[0][:2] == ["pr", "merge"]]
+
+
+def test_ls_remote_tip_requires_the_pull_number() -> None:
+    """A fork head read cannot default to ``refs/pull/0/head``: the number is mandatory."""
+    gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers("x", _FRESH_SHA))
+
+    with pytest.raises(TypeError, match="pr_number"):
+        _ls_remote_tip(gh, "feat/x", **{"cross_repository": True})
+    assert _ls_remote_refs(gh) == []
 
 
 def test_verified_head_fork_uses_pull_head_ref(tmp_path: Path) -> None:
