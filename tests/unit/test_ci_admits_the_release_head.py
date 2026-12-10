@@ -21,7 +21,10 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
+
+from tests.github_concurrency_sim import Simulator, pull_request_event
 
 _ROOT = Path(__file__).resolve().parents[2]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
@@ -116,6 +119,50 @@ def test_the_branch_literals_match_the_config() -> None:
             runs_on = str(job["runs-on"])
             assert f"github.event.pull_request.head.ref == '{integration}'" in runs_on
             assert f"github.event.pull_request.base.ref == '{release}'" in runs_on
+
+
+_MERGE_ACTOR = "repoach-merge[bot]"
+_CONFIGURED_RUNNER = "trusted-self-hosted"
+_REPOSITORY = "repoachhq/repoach"
+
+
+def _release_pr_runners(name: str, *, head_ref: str, base_ref: str) -> set[str | None]:
+    """The runners one workflow's jobs select for a same-repository PR by the merge identity.
+
+    The allowlist is left unset, so only the release alternative of D1 can
+    reach the configured runner.
+    """
+    simulator = Simulator.from_file(
+        _WORKFLOWS / name,
+        variables={"REPOACH_MERGE_ACTOR": _MERGE_ACTOR, "REPOACH_RUNNER": _CONFIGURED_RUNNER},
+        repository=_REPOSITORY,
+    )
+    event = pull_request_event(0, 1, actor=_MERGE_ACTOR, head_ref=head_ref, base_ref=base_ref)
+    return {record.runner for record in simulator.run([event])}
+
+
+@pytest.mark.parametrize("name", _GATED_FILES)
+def test_the_merge_identity_reaches_the_configured_runner_on_the_release_pair(name: str) -> None:
+    assert _release_pr_runners(name, head_ref="develop", base_ref="main") == {_CONFIGURED_RUNNER}
+
+
+@pytest.mark.parametrize("name", _GATED_FILES)
+@pytest.mark.parametrize(
+    ("head_ref", "base_ref"),
+    [
+        pytest.param("develop", "develop", id="wrong-base-ref"),
+        pytest.param("feat/other", "main", id="wrong-head-ref"),
+    ],
+)
+def test_the_merge_identity_off_the_release_pair_routes_to_ubuntu_latest(
+    name: str, head_ref: str, base_ref: str
+) -> None:
+    """Pins the grouping of the predicate: both ref conjuncts bind the identity.
+
+    A regrouped expression that let the identity through with one ref wrong
+    would still carry every substring the tree judges above look for.
+    """
+    assert _release_pr_runners(name, head_ref=head_ref, base_ref=base_ref) == {"ubuntu-latest"}
 
 
 def _steps_with_gh_token(workflow: Mapping[str, Any]) -> Iterator[tuple[str, str, str]]:

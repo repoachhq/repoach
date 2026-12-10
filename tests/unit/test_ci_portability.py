@@ -50,17 +50,23 @@ def _workflow_files() -> list[Path]:
     return sorted(_WORKFLOW_DIR.glob("*.yml"))
 
 
-@pytest.mark.parametrize("path", _workflow_files(), ids=lambda p: p.name)
+_PROVENANCE_ROUTED = ("ci.yml", "shellcheck.yml")
+"""Workflows whose jobs pick their runner from the pull request's provenance.
+
+SP-FORK-CI-HOSTED-RUNNER: their ``runs-on`` is the trust predicate, which
+selects the configurable runner or ``ubuntu-latest``, so the plain
+configurable-runner equality below does not apply to them.
+"""
+
+
+@pytest.mark.parametrize(
+    "path",
+    [p for p in _workflow_files() if p.name not in _PROVENANCE_ROUTED],
+    ids=lambda p: p.name,
+)
 def test_every_runs_on_is_the_configurable_runner(path: Path) -> None:
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     for job_id, job in workflow["jobs"].items():
-        if path.name in {"ci.yml", "shellcheck.yml"}:
-            assert (
-                "github.event.pull_request.head.repo.full_name == github.repository"
-                in job["runs-on"]
-            )
-            assert "ubuntu-latest" in job["runs-on"]
-            continue
         if (path.name, job_id) in _GITHUB_HOSTED:
             assert job["runs-on"] == "ubuntu-latest"
             continue
@@ -68,6 +74,27 @@ def test_every_runs_on_is_the_configurable_runner(path: Path) -> None:
             assert job["runs-on"] == _REVIEW_RUNNER_EXPR
             continue
         assert job["runs-on"] == _RUNNER_EXPR
+
+
+@pytest.mark.parametrize("name", _PROVENANCE_ROUTED)
+def test_provenance_routed_runs_on_names_the_same_repo_conjunct_and_both_runners(
+    name: str,
+) -> None:
+    """Every ``ci.yml`` and ``shellcheck.yml`` job routes on the head repository.
+
+    The expression must name the same-repository conjunct, the configurable
+    runner and the ``ubuntu-latest`` fallback; the routing itself is judged
+    by the simulated cases below.
+    """
+    workflow = yaml.safe_load((_WORKFLOW_DIR / name).read_text(encoding="utf-8"))
+    assert workflow["jobs"]
+    for job_id, job in workflow["jobs"].items():
+        runs_on = str(job["runs-on"])
+        assert "github.event.pull_request.head.repo.full_name == github.repository" in runs_on, (
+            job_id
+        )
+        assert "vars.REPOACH_RUNNER || 'self-hosted'" in runs_on, job_id
+        assert "'ubuntu-latest'" in runs_on, job_id
 
 
 def test_auto_fix_stays_on_the_ci_runner() -> None:
@@ -121,11 +148,22 @@ def _ci_results(event: SimEvent) -> dict[str, str]:
     return {r.job: r.result for r in records}
 
 
-def _runners(path: str, event: SimEvent) -> dict[str, str | None]:
+def _runners(
+    path: str, event: SimEvent, variables: dict[str, str] | None = None
+) -> dict[str, str | None]:
     records = Simulator.from_file(
-        _WORKFLOW_DIR / path, variables=_RUNNER_VARIABLES, repository=_REPOSITORY
+        _WORKFLOW_DIR / path,
+        variables=_RUNNER_VARIABLES if variables is None else variables,
+        repository=_REPOSITORY,
     ).run([event])
     return {record.job: record.runner for record in records}
+
+
+def _assert_every_job_runs_on(
+    runner: str, event: SimEvent, variables: dict[str, str] | None = None
+) -> None:
+    assert _runners("ci.yml", event, variables) == dict.fromkeys(_CI_JOBS, runner)
+    assert _runners("shellcheck.yml", event, variables) == {"shellcheck": runner}
 
 
 def test_fork_pr_routes_every_ci_and_shellcheck_job_to_ubuntu_latest() -> None:
@@ -140,25 +178,50 @@ def test_maintainer_event_on_fork_pr_routes_to_ubuntu_latest() -> None:
     assert _runners("shellcheck.yml", event) == {"shellcheck": "ubuntu-latest"}
 
 
-def test_same_repo_allowed_pr_and_release_pr_and_push_route_to_configured_runner() -> None:
-    allowed_pr = pull_request_event(0, 1, actor=MAINTAINER)
-    release_pr = pull_request_event(
-        0,
-        2,
-        actor="repoach-merge[bot]",
-        head_ref="develop",
-        base_ref="main",
-    )
-    push = SimEvent(
-        at=0, event_name="push", actor=_NOT_ALLOWED, payload={"ref": "refs/heads/develop"}
-    )
-    expected_ci = dict.fromkeys(_CI_JOBS, "trusted-self-hosted")
-    assert _runners("ci.yml", allowed_pr) == expected_ci
-    assert _runners("shellcheck.yml", allowed_pr) == {"shellcheck": "trusted-self-hosted"}
-    assert _runners("ci.yml", release_pr) == expected_ci
-    assert _runners("shellcheck.yml", release_pr) == {"shellcheck": "trusted-self-hosted"}
-    assert _runners("ci.yml", push) == expected_ci
-    assert _runners("shellcheck.yml", push) == {"shellcheck": "trusted-self-hosted"}
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(pull_request_event(0, 1, actor=MAINTAINER), id="same-repo-allowlisted-pr"),
+        pytest.param(
+            pull_request_event(
+                0, 2, actor="repoach-merge[bot]", head_ref="develop", base_ref="main"
+            ),
+            id="release-pr",
+        ),
+        pytest.param(
+            SimEvent(
+                at=0,
+                event_name="push",
+                actor=_NOT_ALLOWED,
+                payload={"ref": "refs/heads/develop"},
+            ),
+            id="push",
+        ),
+    ],
+)
+def test_trusted_event_routes_to_the_configured_runner(event: SimEvent) -> None:
+    _assert_every_job_runs_on("trusted-self-hosted", event)
+
+
+def test_same_repo_pr_from_a_non_allowlisted_actor_routes_to_ubuntu_latest() -> None:
+    _assert_every_job_runs_on("ubuntu-latest", pull_request_event(0, 1, actor=_NOT_ALLOWED))
+
+
+@pytest.mark.parametrize(
+    "allowlist",
+    [pytest.param({}, id="unset"), pytest.param({"REPOACH_ALLOWED_ACTORS": "[]"}, id="empty")],
+)
+def test_same_repo_pr_with_empty_allowlist_routes_to_ubuntu_latest(
+    allowlist: dict[str, str],
+) -> None:
+    """The ``'[]'`` fallback fails closed: no actor reaches the configured runner."""
+    variables = {
+        "REPOACH_MERGE_ACTOR": "repoach-merge[bot]",
+        "REPOACH_RUNNER": "trusted-self-hosted",
+        **allowlist,
+    }
+    event = pull_request_event(0, 1, actor=MAINTAINER)
+    _assert_every_job_runs_on("ubuntu-latest", event, variables)
 
 
 def test_no_job_runs_on_reads_needs_outputs() -> None:
