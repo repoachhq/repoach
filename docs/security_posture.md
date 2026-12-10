@@ -1,20 +1,23 @@
 # Security posture — CI supply chain & branch protection
 
 Closes **SP-CI-SUPPLY-CHAIN-HARDEN** G3 (documentation goal). G1 (pin every
-third-party action to an immutable commit SHA) and G2 (gate `ci.yml`'s
-PR-triggered job to the maintainer allowlist) are already implemented in the
+third-party action to an immutable commit SHA) and G2 (keep untrusted
+pull-request code off the self-hosted runner) are already implemented in the
 workflows themselves; this document records the residual-trust design, the
 compensating controls, and how the branch-protection gap the original spec
 described was closed server-side by GitHub rulesets.
 
-## Residual-trust design (unchanged — SP-CI-SUPPLY-CHAIN-HARDEN NG1)
+## Residual-trust design (SP-CI-SUPPLY-CHAIN-HARDEN NG1, amended by SP-FORK-CI-HOSTED-RUNNER)
 
 Pull-request CI for a same-repository head uses the configured **self-hosted
 runner**, chosen so the review-bot team could work without burning Anthropic
 quota (since #321 its chains lead with the metered Anthropic API). A fork head
 is routed to GitHub-hosted `ubuntu-latest` even when a maintainer triggers the
-event, so fork code does not execute on the maintainer's machine. Two controls
-contain the remaining trust:
+event, so fork code does not execute on the maintainer's machine. NG1 kept
+every pull request on the self-hosted runner behind the actor gate;
+SP-FORK-CI-HOSTED-RUNNER amends it: an untrusted pull request is no longer
+skipped, it runs on a GitHub-hosted runner. Three controls contain the
+remaining trust:
 
 1. **Provenance routing.** The `ci.yml` and `shellcheck.yml` jobs select the
    configured runner only when a `pull_request` head belongs to
@@ -76,6 +79,36 @@ masking misses (base64, reversed). Before a merge, `scripts/ci_local.sh` and
 `scripts/safe_merge.sh` run the same test on the maintainer's machine against the
 deny-list file, and a pull request's own CI skips it.
 `test_no_pull_request_step_receives_the_denylist_secret` locks the guard.
+
+### Untrusted pull requests run, so they read no secret
+
+Owner decision (SP-FORK-CI-HOSTED-RUNNER): an untrusted pull request runs on a
+GitHub-hosted runner instead of being skipped. That covers a fork head and a
+same-repository head whose actor is outside `REPOACH_ALLOWED_ACTORS` (another
+write collaborator, a bot app). GitHub withholds repository secrets from a fork
+head and hands them to a same-repository head, so the rule is stated on the
+workflows, not on the provenance:
+
+- no step of `ci.yml` or `shellcheck.yml` that can run on a `pull_request` event
+  names the `secrets` context; a step may name it only behind an `if` that is, or
+  ends in `&&`, `github.event_name == 'push'`, with no `||`, and no workflow or
+  job `env` may carry one
+  (`tests/unit/test_ci_portability.py::test_no_step_reachable_from_a_pull_request_reads_a_secret`,
+  refusals in `test_a_secret_reachable_from_a_pull_request_is_named`);
+- both workflows grant `permissions: contents: read` and no job widens it
+  (`test_ci_and_shellcheck_declare_read_only_permissions`), so the run's token
+  writes nothing;
+- the five `runs-on` copies are one expression, the one quoted above
+  (`test_ci_and_shellcheck_runs_on_expressions_are_identical`,
+  `test_security_posture_quotes_the_trust_predicate_of_the_workflows`).
+
+Residual, unchanged by the routing: on a `pull_request` event GitHub reads the
+workflow file from the pull request, so a collaborator with write access can edit
+`ci.yml` on their own branch and name a repository secret there. Write access is
+therefore trust in the repository secrets, which is why the provider keys live in
+the `bots` Environment and these two workflows name one repository secret.
+The rule above keeps the committed workflows from handing a secret to the code a
+pull request brings (its tests, its `conftest.py`, its build backend).
 
 ## Fork portability — `REPOACH_RUNNER` and `REPOACH_ALLOWED_ACTORS`
 

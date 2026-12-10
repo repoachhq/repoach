@@ -60,6 +60,23 @@ pull request. Non-`pull_request` events retain the configured runner.
 The predicate is repeated in each affected job's `runs-on` expression. It is
 not derived from a `gate` output or any value written by PR-authored code.
 
+## Constraints
+
+- Owner decision: an untrusted pull request (a fork head, or a
+  same-repository head whose actor is outside the allowlist) runs on a
+  GitHub-hosted runner; it is not skipped. A same-repository head receives
+  repository secrets from GitHub, so no step of `ci.yml` or `shellcheck.yml`
+  that can run on a `pull_request` event may reference `${{ secrets.* }}`.
+  Only a step whose `if` is, or ends in `&&`, `github.event_name == 'push'`
+  with no `||` may, and no workflow-level or job-level key outside the steps
+  may. Workflow permissions stay `contents: read` and no job overrides them.
+- GitHub resolves `runs-on` without the `needs` context, and the predicate
+  may not come from a value a job wrote, so it cannot be computed once and
+  shared: the five copies are held identical by a test instead.
+- Not covered: a collaborator with write access can edit the workflow on
+  their own branch. That trust exists with or without this slice
+  (`docs/security_posture.md`, G2).
+
 ## Acceptance criteria
 
 - A fork pull request routes `ci.yml`'s four jobs and `shellcheck.yml`'s job
@@ -75,7 +92,22 @@ not derived from a `gate` output or any value written by PR-authored code.
   `runs-on` expression and no job-level `if`, so no job routes differently
   and none is skipped again
   (`tests/unit/test_wheel_smoke_ci.py::test_ci_wheel_jobs_share_the_trust_routing_of_gate_and_test`).
-- Workflow permissions are exactly `contents: read`.
+- Workflow permissions are exactly `contents: read` and no job declares its
+  own
+  (`tests/unit/test_ci_portability.py::test_ci_and_shellcheck_declare_read_only_permissions`).
+- A pull request whose head repository object is missing routes to
+  `ubuntu-latest`, allowlisted actor included
+  (`tests/unit/test_ci_portability.py::test_pr_with_null_head_repo_routes_to_ubuntu_latest`).
+- The `runs-on` of the four `ci.yml` jobs and of the `shellcheck.yml` job is
+  one expression once whitespace is collapsed, equal to the one
+  `docs/security_posture.md` quotes
+  (`tests/unit/test_ci_portability.py::test_ci_and_shellcheck_runs_on_expressions_are_identical`,
+  `::test_security_posture_quotes_the_trust_predicate_of_the_workflows`).
+- No step of `ci.yml` or `shellcheck.yml` that can run on a `pull_request`
+  event references the `secrets` context, and a copy of `ci.yml` that hands
+  one to such a step, by any of eight routes, is named
+  (`tests/unit/test_ci_portability.py::test_no_step_reachable_from_a_pull_request_reads_a_secret`,
+  `::test_a_secret_reachable_from_a_pull_request_is_named`).
 - The derived required-check names remain unchanged, and skipped jobs remain
   subject to the existing merge gate.
 - Static checks cover the fork, same-repository, and release cases without
