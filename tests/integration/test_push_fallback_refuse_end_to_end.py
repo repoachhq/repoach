@@ -66,6 +66,7 @@ class _ScriptedGh:
             head_ref=self._head or "",
             state="open",
             head_sha="shaHEAD",
+            is_cross_repository=False,
         )
 
     def diff(self, number: int) -> Diff:

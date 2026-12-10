@@ -42,6 +42,7 @@ OUTPUTS = {
         "verdict": "APPROVE_OR_COMMENT",
         "pr_number": "288",
         "head_ref": "fix/base-ref-must-resolve",
+        "is_cross_repository": "false",
     },
     "auto_fix": {"pushed": "false"},
 }

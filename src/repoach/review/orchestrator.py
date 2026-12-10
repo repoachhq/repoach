@@ -803,7 +803,7 @@ class ReviewTeamOrchestrator:
         fork_context = ForkContext.UNKNOWN
         try:
             pr = self._forge.pull_request(pr_number)
-            fork_context = ForkContext.from_cross_repository(pr.is_cross_repository)
+            fork_context = ForkContext.from_pull_request(pr)
             pr_title = pr.title
             head_ref = pr.head_ref
             base_ref = pr.base_ref or None
@@ -1528,9 +1528,7 @@ class ReviewTeamOrchestrator:
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha)
         replayed_pr = self._replayed_pull_request(pr_number)
-        team.fork_context = ForkContext.from_cross_repository(
-            None if replayed_pr is None else replayed_pr.is_cross_repository
-        )
+        team.fork_context = ForkContext.from_pull_request(replayed_pr)
         team.round_budget = self._read_round_budget(
             pr_number,
             head_sha=head_sha,

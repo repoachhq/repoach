@@ -547,7 +547,7 @@ def _pull_request_or_none(forge: Forge, pr_number: int) -> PullRequest | None:
 
 def _fork_context_of(pr: PullRequest | None) -> ForkContext:
     """Derive the single explicit :class:`ForkContext` for a pull request."""
-    return ForkContext.from_cross_repository(None if pr is None else pr.is_cross_repository)
+    return ForkContext.from_pull_request(pr)
 
 
 def _resolve_trusted_fork_base(

@@ -181,6 +181,7 @@ jobs:
       verdict: ${{ steps.run_review.outputs.verdict }}
       pr_number: ${{ steps.pr.outputs.number }}
       head_ref: ${{ steps.pr.outputs.head_ref }}
+      is_cross_repository: ${{ steps.pr.outputs.is_cross_repository }}
       head_sha: ${{ steps.run_review.outputs.head_sha }}
       incomplete_cause: ${{ steps.run_review.outputs.incomplete_cause }}
     steps:
@@ -230,12 +231,17 @@ jobs:
           # auto_fix / auto_merge; issue_comment and dispatch payloads do
           # not carry it, so read it from the PR.
           number="${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number }}"
+          pr_json="$(gh pr view "$number" --repo "${{ github.repository }}" \
+            --json headRefName,isCrossRepository 2>/dev/null || true)"
           head_ref="$EVENT_HEAD_REF"
           if [ -z "$head_ref" ]; then
-            head_ref="$(gh pr view "$number" --repo "${{ github.repository }}" \
-              --json headRefName --jq .headRefName)"
+            head_ref="$(printf '%s' "$pr_json" | jq -r '.headRefName // empty' 2>/dev/null || true)"
           fi
+          is_cross_repository="$(printf '%s' "$pr_json" | jq -r \
+            'if .isCrossRepository == true then "true" elif .isCrossRepository == false then "false" else empty end' \
+            2>/dev/null || true)"
           echo "head_ref=${head_ref}" >> "$GITHUB_OUTPUT"
+          echo "is_cross_repository=${is_cross_repository}" >> "$GITHUB_OUTPUT"
 
       # Data-only checkout of the PR head: the hallucination guard,
       # round-2 file excerpts and ``load_spec`` read file contents
@@ -789,6 +795,7 @@ jobs:
     if: >-
       needs.review.outputs.verdict != 'ERROR'
       && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+      && needs.review.outputs.is_cross_repository == 'false'
     # SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF G4: the merge group is
     # shared with merge-on-ci.yml and never cancels a running job.
     # GitHub keeps one pending job per group, so a newer pending job may
@@ -1436,6 +1443,7 @@ jobs:
     # so a retry run never pushes.
     if: >-
       !failure() && !cancelled()
+      && needs.review.outputs.is_cross_repository == 'false'
       && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
           || (github.event_name == 'workflow_dispatch'
               && github.actor == 'github-actions[bot]'
@@ -1461,6 +1469,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref || 'develop' }}
 
       - name: Set up Python 3.13
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0

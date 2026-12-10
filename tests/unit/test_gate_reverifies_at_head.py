@@ -503,7 +503,14 @@ def _merge(
     pin_tree: bool,
 ) -> auto_merge.AutoMergeResult:
     base = auto_merge.get_settings().integration_branch
-    pr = PullRequest(number=7, state="open", head_sha=head, head_ref="feat/x", base_ref=base)
+    pr = PullRequest(
+        number=7,
+        state="open",
+        head_sha=head,
+        head_ref="feat/x",
+        base_ref=base,
+        is_cross_repository=False,
+    )
     monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: pr)
     monkeypatch.setattr(auto_merge, "resolve_verified_head", lambda *_a, **_k: (head, ""))
     monkeypatch.delenv("REPOACH_REFUTER_MAX_JUDGED", raising=False)
