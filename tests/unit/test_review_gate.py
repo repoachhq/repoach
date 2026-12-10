@@ -9,6 +9,7 @@ the local ``repoach review gate`` can never drift), the non-blocking
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ from repoach.review.auto_merge import (
     evaluate_merge_gate,
 )
 from repoach.review.findings import record_review_integrity
-from repoach.review.merge_gate import MergeDecision, MergeFacts
+from repoach.review.merge_gate import ForkContext, MergeDecision, MergeFacts
 from tests.forge_fakes import gh_fail, gh_ok, pr_view_stdout, scripted_github
 
 _HEAD = "head_abc123"
@@ -118,17 +119,71 @@ def test_evaluate_merge_gate_blocks_on_ci_red(tmp_path: Path) -> None:
 
 
 def test_evaluate_merge_gate_refuses_fork_github_path(tmp_path: Path) -> None:
-    db = tmp_path / "f.db"
-    _seed_complete(db)
-    gh = _gh(
-        cross_repository=True,
-        diff_text="diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n",
-    )
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "develop"], cwd=work, check=True)
+    subprocess.run(["git", "config", "user.email", "fixture@example.test"], cwd=work, check=True)
+    subprocess.run(["git", "config", "user.name", "fixture"], cwd=work, check=True)
+    (work / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "develop"], cwd=work, check=True)
+    workflow = work / ".github" / "workflows" / "ci.yml"
+    workflow.parent.mkdir(parents=True, exist_ok=True)
+    workflow.write_text("name: ci\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "touch workflow"], cwd=work, check=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    subprocess.run(["git", "push", "-q", "origin", "HEAD:refs/pull/1/head"], cwd=work, check=True)
 
-    evaluation = evaluate_merge_gate(1, forge=gh, db_path=db, repo_root=tmp_path)
+    db = tmp_path / "f.db"
+    record_review_integrity(db, pr_number=1, head_sha=head_sha, n_reviewers=4, n_unparsed=0)
+
+    def _run_side(args: list[str]) -> GhResult:
+        if args[:1] == ["api"] and "/check-runs" in args[1]:
+            nd = "\n".join(json.dumps(e) for e in _rollup(green=True))
+            return GhResult(returncode=0, stdout=nd, stderr="", argv=args)
+        if args[:1] == ["api"] and args[1].endswith("/protection"):
+            return gh_fail("gh: Branch not protected (HTTP 404)")
+        if args[:2] == ["pr", "view"] and args[-1] == "headRefOid":
+            return gh_ok(json.dumps({"headRefOid": head_sha}), argv=args)
+        if args[:2] == ["pr", "view"]:
+            return gh_ok(
+                pr_view_stdout(
+                    head_ref="fork-branch",
+                    base_ref="develop",
+                    head_sha=head_sha,
+                    is_cross_repository=True,
+                ),
+                argv=args,
+            )
+        return GhResult(returncode=0, stdout="", stderr="", argv=args)
+
+    def _git_side(args: list[str]) -> GhResult:
+        done = subprocess.run(["git", *args], cwd=work, capture_output=True, text=True, check=False)
+        return GhResult(
+            returncode=done.returncode,
+            stdout=done.stdout,
+            stderr=done.stderr,
+            argv=["git", *args],
+        )
+
+    gh = scripted_github(run=_run_side, git=_git_side)
+    evaluation = evaluate_merge_gate(1, forge=gh, db_path=db, repo_root=work)
 
     assert evaluation.decision.merge is False
-    assert any(".github/workflows/ci.yml" in r for r in evaluation.decision.reasons)
+    assert evaluation.facts.fork_context is ForkContext.FORK
+    assert evaluation.facts.fork_protected_paths_checked is True
+    assert evaluation.facts.fork_protected_paths_touched == [".github/workflows/ci.yml"]
+    assert evaluation.decision.reasons == ["fork freeze protected path touched"]
 
 
 def test_evaluate_merge_gate_reaches_shared_decide_at_head(tmp_path: Path) -> None:
@@ -136,7 +191,14 @@ def test_evaluate_merge_gate_reaches_shared_decide_at_head(tmp_path: Path) -> No
     _seed_complete(db)
     gh = _gh(green=True)
     evaluation = evaluate_merge_gate(1, forge=gh, db_path=db, repo_root=tmp_path)
-    _, _, direct = decide_at_head(1, forge=gh, db=db, ci_green=True, repo_root=tmp_path)
+    _, _, direct = decide_at_head(
+        1,
+        forge=gh,
+        db=db,
+        ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
+        repo_root=tmp_path,
+    )
     assert evaluation.decision == direct
 
 

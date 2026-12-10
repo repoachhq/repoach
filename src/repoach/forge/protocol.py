@@ -1032,12 +1032,15 @@ def diff_touched_paths(text: str) -> list[str]:
         if not line.startswith("diff --git "):
             continue
         found_header = True
-        fields = shlex.split(line)
+        try:
+            fields = shlex.split(line)
+        except ValueError as exc:
+            raise ValueError("malformed diff header") from exc
         if len(fields) != 4 or fields[:2] != ["diff", "--git"]:
-            raise ValueError(f"malformed diff header: {line[:200]}")
+            raise ValueError("malformed diff header")
         old_path, new_path = fields[2:]
         if not old_path.startswith("a/") or not new_path.startswith("b/"):
-            raise ValueError(f"diff header lacks a/ and b/ paths: {line[:200]}")
+            raise ValueError("diff header lacks a/ and b/ paths")
         paths.extend((old_path[2:], new_path[2:]))
     if not found_header:
         raise ValueError("diff contains no diff --git headers")

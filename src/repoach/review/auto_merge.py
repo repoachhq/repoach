@@ -80,7 +80,7 @@ from ..forge import (
     select_forge,
 )
 from ..forge.github import DEFAULT_REQUIRED_CHECK_NAMES, classify_required_checks
-from ..forge.protocol import WRITABLE_STATES, diff_files, diff_touched_paths
+from ..forge.protocol import WRITABLE_STATES, diff_files
 from ..gates.config import (
     GatesConfig,
     RefuterBudget,
@@ -88,11 +88,15 @@ from ..gates.config import (
     resolve_refuter_budget,
     resolve_refuter_max_judged,
 )
-from .base_ref import require_forge_pr_base
+from .base_ref import FULL_SHA, BaseRefUnresolvableError, require_forge_pr_base
+from .generated_git import resolve_commit
+from .git_run import run_git
 from .head_reverify import NO_HEAD_TREE, reverify_older_findings, skipped_reverification
 from .ledger_format import LedgerCheck, LedgerSkewError
 from .ledger_format import check as check_ledger
 from .merge_gate import (
+    ForkContext,
+    ForkFreezeError,
     MergeDecision,
     MergeFacts,
     compute_merge_decision,
@@ -541,36 +545,113 @@ def _pull_request_or_none(forge: Forge, pr_number: int) -> PullRequest | None:
         return None
 
 
+def _fork_context_of(pr: PullRequest | None) -> ForkContext:
+    """Derive the single explicit :class:`ForkContext` for a pull request."""
+    return ForkContext.from_cross_repository(None if pr is None else pr.is_cross_repository)
+
+
+def _resolve_trusted_fork_base(
+    repo_root: Path | None,
+    base_ref: str | None,
+    verified_head: str,
+    *,
+    forge: Forge,
+) -> str | None:
+    """Resolve an immutable merge-base SHA from a fresh ``origin/<base_ref>`` fetch.
+
+    Always refreshes ``refs/remotes/origin/<base_ref>`` via ``forge.git`` and
+    never falls back to a stale remote-tracking ref or a local
+    ``refs/heads/<base_ref>``. Binds the merge-base explicitly against
+    ``verified_head``.
+
+    Args:
+        repo_root: The local checkout pinned at ``verified_head``.
+        base_ref: The PR's bare target branch name on ``origin``.
+        verified_head: The full commit SHA already verified by the gate.
+        forge: The forge whose clone fetches ``origin/<base_ref>``.
+
+    Returns:
+        The full merge-base commit SHA, or ``None`` when any check or fetch
+        fails (callers fail closed).
+    """
+    if repo_root is None or not base_ref or not FULL_SHA.fullmatch(verified_head):
+        return None
+    if resolve_commit(repo_root, "HEAD") != verified_head:
+        return None
+    branch = base_ref.strip()
+    if not branch or branch.startswith(("-", "refs/")):
+        return None
+    if run_git(repo_root, "check-ref-format", f"refs/heads/{branch}").returncode != 0:
+        return None
+    remote_ref = f"refs/remotes/origin/{branch}"
+    fetched = forge.git(["fetch", "--quiet", "origin", f"+refs/heads/{branch}:{remote_ref}"])
+    if not fetched.ok:
+        return None
+    base_tip = resolve_commit(repo_root, remote_ref)
+    if base_tip is None or not FULL_SHA.fullmatch(base_tip):
+        return None
+    found = run_git(repo_root, "merge-base", base_tip, verified_head)
+    if found.returncode != 0:
+        return None
+    merge_base_sha = found.stdout.decode("utf-8", errors="replace").strip()
+    if not FULL_SHA.fullmatch(merge_base_sha):
+        return None
+    return merge_base_sha
+
+
 def _read_fork_protected_paths(
-    forge: Forge, pr_number: int, verified_head: str
-) -> tuple[bool, list[str], str]:
-    """Read a fork diff and verify it still describes ``verified_head``.
+    repo_root: Path | None, verified_head: str, trusted_base: str | None
+) -> tuple[bool, list[str], ForkFreezeError | None]:
+    """Read complete changed paths from an immutable verified head and base.
+
+    Args:
+        repo_root: The trusted local checkout materialised at ``verified_head``.
+        verified_head: The full SHA already verified by the gate.
+        trusted_base: The full merge-base SHA resolved from the trusted base.
 
     Returns:
         ``(checked, protected_paths, error)``. ``checked`` is true only when
-        the diff parsed successfully and the forge head still equals
-        ``verified_head``; ``protected_paths`` contains normalized protected
-        paths when the diff was trustworthy; ``error`` explains an unreadable
-        or head-mismatched diff and is empty when ``checked`` is true.
+        local git proved that ``repo_root`` is exactly ``verified_head``,
+        ``trusted_base`` is an ancestor commit of ``verified_head``, and
+        returned complete NUL-delimited paths from ``trusted_base`` to that
+        head with rename detection disabled.
     """
+    if repo_root is None or not FULL_SHA.fullmatch(verified_head):
+        return False, [], ForkFreezeError.HEAD_UNAVAILABLE
+    if resolve_commit(repo_root, "HEAD") != verified_head:
+        return False, [], ForkFreezeError.HEAD_UNAVAILABLE
+    if not trusted_base or not FULL_SHA.fullmatch(trusted_base):
+        return False, [], ForkFreezeError.BASE_UNAVAILABLE
+    if resolve_commit(repo_root, trusted_base) != trusted_base:
+        return False, [], ForkFreezeError.BASE_UNAVAILABLE
+    ancestor = run_git(repo_root, "merge-base", "--is-ancestor", trusted_base, verified_head)
+    if ancestor.returncode != 0:
+        return False, [], ForkFreezeError.BASE_UNAVAILABLE
+    result = run_git(
+        repo_root,
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        trusted_base,
+        verified_head,
+        "--",
+    )
+    if result.returncode != 0:
+        return False, [], ForkFreezeError.PATHS_UNAVAILABLE
+    if not result.stdout:
+        return True, [], None
+    if not result.stdout.endswith(b"\0"):
+        return False, [], ForkFreezeError.PATHS_INCOMPLETE
+    raw_paths = result.stdout[:-1].split(b"\0")
+    if any(not raw for raw in raw_paths):
+        return False, [], ForkFreezeError.PATHS_INCOMPLETE
     try:
-        diff = forge.diff(pr_number)
-        paths = diff_touched_paths(diff.text)
-        observed_head = forge.head_sha(pr_number)
-    except ForgeError as exc:
-        detail = str(exc).strip()[:200] or "forge returned no diagnostic"
-        return False, [], detail
-    except ValueError as exc:
-        detail = str(exc).strip()[:200] or "malformed diff"
-        return False, [], detail
-    if observed_head != verified_head:
-        return (
-            False,
-            [],
-            "head changed while reading fork diff: "
-            f"verified={verified_head[:12]}, observed={observed_head[:12]}",
-        )
-    return True, fork_forbidden_paths(paths), ""
+        paths = [path.decode("utf-8") for path in raw_paths]
+    except UnicodeDecodeError:
+        _log.warning("auto_merge.fork_paths_invalid_utf8", head_sha=verified_head[:12])
+        return False, [], ForkFreezeError.PATHS_INCOMPLETE
+    return True, fork_forbidden_paths(paths), None
 
 
 @dataclass
@@ -628,6 +709,47 @@ def _unknown_facts() -> MergeFacts:
     )
 
 
+_FORK_MISSING_REPO_ROOT_REASON: str = (
+    f"fork freeze evidence unavailable: {ForkFreezeError.HEAD_UNAVAILABLE.value}"
+)
+"""Fixed refusal reason when a known fork PR has no explicit ``repo_root``."""
+
+_UNKNOWN_REPO_CONTEXT_REASON: str = "fork context unknown"
+"""Fixed refusal reason when repository or fork context cannot be established."""
+
+
+def _unknown_repo_context_facts() -> MergeFacts:
+    """Return fail-closed facts when repository or fork context is unknown."""
+    return MergeFacts(
+        head_sha="",
+        ci_green=False,
+        open_blocking_findings=0,
+        spec_covered=False,
+        spec_coverage_known=False,
+        review_complete=False,
+        review_integrity_known=False,
+        fork_context=ForkContext.UNKNOWN,
+        fork_protected_paths_checked=False,
+        fork_diff_error=ForkFreezeError.CONTEXT_UNKNOWN,
+    )
+
+
+def _fork_missing_repo_root_facts(*, head_sha: str = "", ci_green: bool = False) -> MergeFacts:
+    """Return fail-closed facts for a known fork without an explicit ``repo_root``."""
+    return MergeFacts(
+        head_sha=head_sha,
+        ci_green=ci_green,
+        open_blocking_findings=0,
+        spec_covered=False,
+        spec_coverage_known=False,
+        review_complete=False,
+        review_integrity_known=False,
+        fork_context=ForkContext.FORK,
+        fork_protected_paths_checked=False,
+        fork_diff_error=ForkFreezeError.HEAD_UNAVAILABLE,
+    )
+
+
 UNEVALUATED_OUTCOMES: frozenset[str] = frozenset(
     {OUTCOME_ALREADY_MERGED, OUTCOME_SKIP_STALE_HEAD, OUTCOME_SKIP_LEDGER_SKEW}
 )
@@ -643,7 +765,7 @@ evaluated gate whose facts are real.
 
 
 def _ls_remote_tip(
-    forge: Forge, head_ref: str, *, pr_number: int, cross_repository: bool = False
+    forge: Forge, head_ref: str, *, pr_number: int, fork_context: ForkContext = ForkContext.UNKNOWN
 ) -> tuple[str | None, str]:
     """Resolve the PR's head tip via ``git ls-remote origin <ref>``.
 
@@ -653,7 +775,7 @@ def _ls_remote_tip(
     on any transport or parse failure).
 
     The ref is ``refs/heads/<head_ref>`` for a same-repository PR. A fork
-    (``cross_repository``) has no branch on ``origin``: its tip is read
+    (``ForkContext.FORK``) has no branch on ``origin``: its tip is read
     from :meth:`~Forge.head_ref_spec` (``refs/pull/<N>/head`` on GitHub,
     ``refs/merge-requests/<N>/head`` on GitLab), SP-FORK-GATE-HEAD-REF.
 
@@ -663,8 +785,9 @@ def _ls_remote_tip(
         head_ref: The branch name to resolve (``headRefName``).
         pr_number: The PR whose pull head ref a fork is read from.
             Required, so a fork can never be read at ``refs/pull/0/head``.
-        cross_repository: The PR's
-            :attr:`~repoach.forge.PullRequest.is_cross_repository`.
+        fork_context: The explicit PR fork classification. Unknown is read
+            conservatively through the fork head ref and never authorizes a
+            merge gate.
 
     Returns:
         ``(sha, "")`` on success, ``(None, reason)`` on failure.  The
@@ -674,7 +797,7 @@ def _ls_remote_tip(
         ``ls-remote`` exit code when git printed nothing — never an
         empty string after a colon.
     """
-    if cross_repository:
+    if fork_context is not ForkContext.SAME_REPO:
         ref = forge.head_ref_spec(pr_number)
         absent = f"pull head {ref!r} not found on origin"
     elif not head_ref:
@@ -702,7 +825,7 @@ def resolve_verified_head(
     pr_number: int,
     head_ref: str,
     *,
-    cross_repository: bool = False,
+    fork_context: ForkContext = ForkContext.UNKNOWN,
     repo_root: Path,
     attempts: int = 4,
     delay_s: float = 30.0,
@@ -730,7 +853,8 @@ def resolve_verified_head(
             :meth:`~Forge.git` are used.
         pr_number: PR whose head is under verification.
         head_ref: The PR's head branch name (``headRefName``).
-        cross_repository: The PR comes from a fork; its tip is read from
+        fork_context: The PR fork classification; a fork or unknown context
+            reads from
             :meth:`~Forge.head_ref_spec` instead of
             ``refs/heads/<head_ref>`` (SP-FORK-GATE-HEAD-REF).
         repo_root: The checkout the caller is verifying against; kept
@@ -754,7 +878,7 @@ def resolve_verified_head(
     remote_sha = ""
     for attempt in range(attempts):
         tip, reason = _ls_remote_tip(
-            forge, head_ref, pr_number=pr_number, cross_repository=cross_repository
+            forge, head_ref, pr_number=pr_number, fork_context=fork_context
         )
         if tip is None:
             return None, reason
@@ -784,8 +908,9 @@ def decide_at_head(
     judge_factory: Callable[[], Judge] | None = None,
     head_tree: bool = False,
     base_ref: str | None = None,
+    trusted_base: str | None = None,
     budget: RefuterBudget | None = None,
-    cross_repository: bool | None = False,
+    fork_context: ForkContext = ForkContext.UNKNOWN,
 ) -> tuple[str, MergeFacts, MergeDecision]:
     """Resolve the head, re-verify the ledger there, and decide.
 
@@ -832,13 +957,16 @@ def decide_at_head(
         db: The findings + coverage ledger.
         ci_green: Whether required checks are green at head (folded into
             the facts so the decision reasons include CI state).
-        cross_repository: Whether the pull request head is hosted in a fork.
-            ``None`` means the pull request metadata was unavailable; that
-            unknown context is treated as a fork and refuses closed without
-            reading an untrusted diff. Forks must pass the trusted
-            `.github/**` diff freeze.
+        trusted_base: The full merge-base SHA resolved from the trusted base
+            branch. Required for fork-freeze authorization.
+        fork_context: The explicit fork classification. ``UNKNOWN`` is the
+            secure default and refuses without reading a mutable diff.
         repo_root: The head checkout the mechanical verifiers resolve
-            against; defaults to the current working directory.
+            against; defaults to the current working directory for
+            same-repository pull requests. A known fork
+            (``ForkContext.FORK``) with ``repo_root=None`` fails closed
+            immediately (``ForkFreezeError.HEAD_UNAVAILABLE``) before head
+            resolution, ambient CWD use, or any git action.
         head_sha: An explicit head to decide at, overriding
             :meth:`Forge.head_sha`.  SP-AUTOMERGE-FRESH-HEAD:
             :func:`run_auto_merge` passes the ``resolve_verified_head``
@@ -870,6 +998,13 @@ def decide_at_head(
     Raises:
         ValueError: ``head_tree`` is True and ``budget`` is None.
     """
+    if fork_context is ForkContext.FORK and repo_root is None:
+        resolved_head = head_sha or ""
+        return (
+            resolved_head,
+            _fork_missing_repo_root_facts(head_sha=resolved_head, ci_green=ci_green),
+            MergeDecision(merge=False, reasons=[_FORK_MISSING_REPO_ROOT_REASON]),
+        )
     resolved_head = head_sha if head_sha is not None else _head_sha_or_empty(forge, pr_number)
     root = repo_root or Path.cwd()
     config = gates_config if gates_config is not None else load_gates_config(root)
@@ -912,21 +1047,19 @@ def decide_at_head(
         head_sha=resolved_head,
         ci_green=ci_green,
         gates_config=config,
+        fork_context=fork_context,
     ).model_copy(
         update={
             "reverified": reverified.counts(),
             "reverify_reasons": reverified.reasons(),
             "reverify_line": reverified.summary_line(),
             "spec_recompute_failure": recompute_failure,
-            "cross_repository": cross_repository is not False,
-            "fork_protected_paths_checked": cross_repository is False,
-            "fork_diff_error": (
-                "pull request metadata unavailable" if cross_repository is None else ""
-            ),
         }
     )
-    if cross_repository is True:
-        checked, touched, diff_error = _read_fork_protected_paths(forge, pr_number, resolved_head)
+    if fork_context is ForkContext.FORK:
+        checked, touched, diff_error = _read_fork_protected_paths(
+            repo_root, resolved_head, trusted_base
+        )
         facts = facts.model_copy(
             update={
                 "fork_protected_paths_checked": checked,
@@ -1032,20 +1165,70 @@ def evaluate_merge_gate(
     tree before any finding is re-verified
     (:func:`~repoach.review.base_ref.require_forge_pr_base`, Yoob B-221).
 
+    When neither ``forge`` nor ``repo_root`` is supplied, the gate refuses
+    fail-closed (``OUTCOME_SKIP_GATE``, ``ForkContext.UNKNOWN``,
+    ``ForkFreezeError.CONTEXT_UNKNOWN``) before forge discovery or ambient
+    working-directory use. With an explicit ``forge`` and ``repo_root=None``,
+    a known fork (``ForkContext.FORK``) refuses fail-closed
+    (``ForkFreezeError.HEAD_UNAVAILABLE``) and an unknown context
+    (``ForkContext.UNKNOWN``) refuses fail-closed
+    (``ForkFreezeError.CONTEXT_UNKNOWN``) before head resolution, ambient CWD
+    use, or any git action; only a supplied forge with explicit
+    same-repository metadata keeps the existing CWD fallback.
+
     Raises:
         BaseRefUnresolvableError: With ``pin_tree``, the base is absent,
             ambiguous, or beyond the depth of a shallow clone.
     """
+    if forge is None and repo_root is None:
+        _log.warning("auto_merge.gate_missing_forge_and_repo_root", pr_number=pr_number)
+        return GateEvaluation(
+            head_sha="",
+            ci_gate=CIGateOutcome(
+                green=False,
+                outcome_tag=OUTCOME_SKIP_GATE,
+                reason=_UNKNOWN_REPO_CONTEXT_REASON,
+            ),
+            facts=_unknown_repo_context_facts(),
+            decision=MergeDecision(merge=False, reasons=[_UNKNOWN_REPO_CONTEXT_REASON]),
+            pull_request=None,
+        )
     forge = forge or select_forge(cwd=repo_root)
+    pr = _pull_request_or_none(forge, pr_number)
+    head_ref = pr.head_ref if pr is not None else ""
+    fork_context = _fork_context_of(pr)
+
+    if fork_context is ForkContext.FORK and repo_root is None:
+        _log.warning("auto_merge.gate_fork_missing_repo_root", pr_number=pr_number)
+        return GateEvaluation(
+            head_sha="",
+            ci_gate=CIGateOutcome(
+                green=False,
+                outcome_tag=OUTCOME_SKIP_GATE,
+                reason=_FORK_MISSING_REPO_ROOT_REASON,
+            ),
+            facts=_fork_missing_repo_root_facts(),
+            decision=MergeDecision(merge=False, reasons=[_FORK_MISSING_REPO_ROOT_REASON]),
+            pull_request=pr,
+        )
+    if fork_context is ForkContext.UNKNOWN and repo_root is None:
+        _log.warning("auto_merge.gate_unknown_fork_missing_repo_root", pr_number=pr_number)
+        return GateEvaluation(
+            head_sha="",
+            ci_gate=CIGateOutcome(
+                green=False,
+                outcome_tag=OUTCOME_SKIP_GATE,
+                reason=_UNKNOWN_REPO_CONTEXT_REASON,
+            ),
+            facts=_unknown_repo_context_facts(),
+            decision=MergeDecision(merge=False, reasons=[_UNKNOWN_REPO_CONTEXT_REASON]),
+            pull_request=pr,
+        )
+
     wait_seconds, poll_interval = _resolve_wait_poll(wait_seconds, poll_interval)
     settings = get_settings()
     db = db_path or Path(settings.db_path)
     init_schema(db)
-
-    pr = _pull_request_or_none(forge, pr_number)
-    head_ref = pr.head_ref if pr is not None else ""
-    cross_repository = pr is None or pr.is_cross_repository
-    fork_context = None if pr is None else pr.is_cross_repository
 
     if pr is not None and pr.state == "merged":
         reason = f"{OUTCOME_ALREADY_MERGED}: #{pr_number} is already merged into {pr.base_ref!r}"
@@ -1076,7 +1259,7 @@ def evaluate_merge_gate(
         forge,
         pr_number,
         head_ref,
-        cross_repository=cross_repository,
+        fork_context=fork_context,
         repo_root=repo_root or Path.cwd(),
         sleep=sleep,
     )
@@ -1127,15 +1310,23 @@ def evaluate_merge_gate(
         ) as tree:
             if announce is not None:
                 announce(tree.announcement(pr_number))
-            if pr is not None and pr.base_ref:
-                require_forge_pr_base(tree.root, pr.base_ref, "HEAD", forge=forge)
+            trusted_base = None
+            if fork_context is ForkContext.FORK:
+                trusted_base = _resolve_trusted_fork_base(
+                    tree.root,
+                    pr.base_ref if pr is not None else None,
+                    verified_head,
+                    forge=forge,
+                )
+            elif pr is not None and pr.base_ref:
+                require_forge_pr_base(tree.root, pr.base_ref, verified_head, forge=forge)
             budget = resolve_refuter_budget(checkout)
             head_sha, facts, decision = decide_at_head(
                 pr_number,
                 forge=forge,
                 db=db,
                 ci_green=ci_gate.green,
-                cross_repository=fork_context,
+                fork_context=fork_context,
                 repo_root=tree.root,
                 head_sha=verified_head,
                 gates_config=load_gates_config(checkout),
@@ -1143,18 +1334,30 @@ def evaluate_merge_gate(
                 judge_factory=judge_factory,
                 head_tree=True,
                 base_ref=pr.base_ref if pr is not None else None,
+                trusted_base=trusted_base,
                 budget=budget,
             )
         tree_kind = tree.tree
     else:
+        trusted_base = (
+            _resolve_trusted_fork_base(
+                repo_root,
+                pr.base_ref if pr is not None else None,
+                verified_head,
+                forge=forge,
+            )
+            if fork_context is ForkContext.FORK
+            else None
+        )
         head_sha, facts, decision = decide_at_head(
             pr_number,
             forge=forge,
             db=db,
             ci_green=ci_gate.green,
-            cross_repository=fork_context,
+            fork_context=fork_context,
             repo_root=repo_root,
             head_sha=verified_head,
+            trusted_base=trusted_base,
             judge_factory=judge_factory,
         )
     _log.info(
@@ -1248,22 +1451,31 @@ def run_auto_merge(
     5) before the pre-squash re-read, so neither the merge nor a branch
     deletion is ever asked of the forge for a fork. Merging outside code
     is a maintainer's decision, taken by hand once ``review gate`` is
-    green at the pull head (SP-FORK-GATE-HEAD-REF G4).
+    green at the pull head (SP-FORK-GATE-HEAD-REF G4). When neither
+    ``forge`` nor ``repo_root`` is supplied, ``run_auto_merge`` fails closed
+    immediately with ``OUTCOME_SKIP_GATE`` (``fork context unknown``) before
+    forge discovery, merge-preference lookup, ambient CWD use, or any git
+    action. With an explicit ``forge`` and ``repo_root=None``, a known fork
+    fails closed immediately with ``OUTCOME_SKIP_GATE``
+    (``ForkFreezeError.HEAD_UNAVAILABLE``) and an unknown context fails closed
+    with ``OUTCOME_SKIP_GATE`` (``fork context unknown``) before
+    merge-preference lookup, head resolution, ambient CWD use, or any git
+    action; only a supplied forge with explicit same-repository metadata keeps
+    the existing CWD fallback.
 
     The function never raises on a "we should not merge" outcome —
     the caller (CLI) maps the outcome to an exit code.  An
     already-merged or closed PR is treated as idempotent success
     (``OUTCOME_ALREADY_MERGED``).
     """
+    if forge is None and repo_root is None:
+        _log.warning("auto_merge.missing_forge_and_repo_root", pr_number=pr_number)
+        return AutoMergeResult(
+            pr_number=pr_number,
+            outcome=OUTCOME_SKIP_GATE,
+            notes=f"pure gate refused: {_UNKNOWN_REPO_CONTEXT_REASON}",
+        )
     forge = forge or select_forge(cwd=repo_root)
-    if merge_method is None or delete_branch is None:
-        configured_method, configured_delete = merge_preferences(repo_root)
-        merge_method = merge_method if merge_method is not None else configured_method
-        delete_branch = delete_branch if delete_branch is not None else configured_delete
-    wait_seconds, poll_interval = _resolve_wait_poll(wait_seconds, poll_interval)
-    settings = get_settings()
-    db = db_path or Path(settings.db_path)
-    init_schema(db)
     now = clock or (lambda: datetime.now(UTC))
     attempt_trigger = trigger if trigger is not None else trigger_from_env(os.environ)
 
@@ -1272,18 +1484,9 @@ def run_auto_merge(
     head = pr.head_ref if pr is not None else ""
     state = pr.state.upper() if pr is not None else ""
     decided_head = pr.head_sha if pr is not None else ""
-    cross_repository = pr is not None and pr.is_cross_repository
+    fork_context = _fork_context_of(pr)
     pending_checks: list[str] = []
-
-    _log.info(
-        "auto_merge.run_started",
-        pr_number=pr_number,
-        base=base,
-        head=head,
-        state=state,
-        wait_seconds=wait_seconds,
-        poll_interval=poll_interval,
-    )
+    persist_db: Path | None = db_path
 
     def _attempt(outcome: str, notes: str, recorded_at: datetime) -> MergeAttempt:
         """The attempt record of one outcome at the decided head."""
@@ -1303,23 +1506,24 @@ def run_auto_merge(
     ) -> AutoMergeResult:
         """Record the attempt in ``pr_merges`` and the PR comment, then return it."""
         attempt = _attempt(result.outcome, result.notes, recorded_at or now())
-        try:
-            record_merge(
-                db,
-                pr_number=pr_number,
-                outcome=result.outcome,
-                base_ref=base,
-                head_ref=head,
-                merged_sha=result.merged_sha,
-                notes=result.notes,
-                recorded_at=attempt.recorded_at,
-                head_sha=attempt.head_sha,
-                pending_checks=attempt.pending_checks,
-                trigger=attempt.trigger,
-                rule_version=attempt.rule_version,
-            )
-        except Exception as exc:
-            _log.warning("auto_merge.persist_failed", pr_number=pr_number, exc=str(exc))
+        if persist_db is not None:
+            try:
+                record_merge(
+                    persist_db,
+                    pr_number=pr_number,
+                    outcome=result.outcome,
+                    base_ref=base,
+                    head_ref=head,
+                    merged_sha=result.merged_sha,
+                    notes=result.notes,
+                    recorded_at=attempt.recorded_at,
+                    head_sha=attempt.head_sha,
+                    pending_checks=attempt.pending_checks,
+                    trigger=attempt.trigger,
+                    rule_version=attempt.rule_version,
+                )
+            except Exception as exc:
+                _log.warning("auto_merge.persist_failed", pr_number=pr_number, exc=str(exc))
         if comment and state == "OPEN":
             upsert_attempt(forge, attempt, replace_last=recorded_at is not None)
         log_method = _log.info if result.outcome in SUCCESS_OUTCOMES else _log.warning
@@ -1333,6 +1537,49 @@ def run_auto_merge(
             notes_preview=result.notes[:200],
         )
         return result
+
+    if fork_context is ForkContext.FORK and repo_root is None:
+        if persist_db is not None:
+            init_schema(persist_db)
+        _log.warning("auto_merge.fork_missing_repo_root", pr_number=pr_number)
+        return _persist(
+            AutoMergeResult(
+                pr_number=pr_number,
+                outcome=OUTCOME_SKIP_GATE,
+                notes=f"pure gate refused: {_FORK_MISSING_REPO_ROOT_REASON}",
+            )
+        )
+    if fork_context is ForkContext.UNKNOWN and repo_root is None:
+        if persist_db is not None:
+            init_schema(persist_db)
+        _log.warning("auto_merge.unknown_fork_missing_repo_root", pr_number=pr_number)
+        return _persist(
+            AutoMergeResult(
+                pr_number=pr_number,
+                outcome=OUTCOME_SKIP_GATE,
+                notes=f"pure gate refused: {_UNKNOWN_REPO_CONTEXT_REASON}",
+            )
+        )
+
+    if merge_method is None or delete_branch is None:
+        configured_method, configured_delete = merge_preferences(repo_root)
+        merge_method = merge_method if merge_method is not None else configured_method
+        delete_branch = delete_branch if delete_branch is not None else configured_delete
+    wait_seconds, poll_interval = _resolve_wait_poll(wait_seconds, poll_interval)
+    settings = get_settings()
+    db = db_path or Path(settings.db_path)
+    persist_db = db
+    init_schema(db)
+
+    _log.info(
+        "auto_merge.run_started",
+        pr_number=pr_number,
+        base=base,
+        head=head,
+        state=state,
+        wait_seconds=wait_seconds,
+        poll_interval=poll_interval,
+    )
 
     integration_branch = settings.integration_branch
     if base != integration_branch:
@@ -1372,7 +1619,7 @@ def run_auto_merge(
         forge,
         pr_number,
         head,
-        cross_repository=cross_repository,
+        fork_context=fork_context,
         repo_root=repo_root or Path.cwd(),
         sleep=sleep,
     )
@@ -1430,13 +1677,21 @@ def run_auto_merge(
                 repo_root=checkout,
                 state_dir=db.parent,
             ) as tree:
+                trusted_base = None
+                if fork_context is ForkContext.FORK:
+                    trusted_base = _resolve_trusted_fork_base(
+                        tree.root,
+                        pr.base_ref if pr is not None else None,
+                        verified_head,
+                        forge=forge,
+                    )
                 budget = resolve_refuter_budget(checkout)
                 _, facts, decision = decide_at_head(
                     pr_number,
                     forge=forge,
                     db=db,
                     ci_green=ci_gate.green,
-                    cross_repository=cross_repository,
+                    fork_context=fork_context,
                     repo_root=tree.root,
                     head_sha=verified_head,
                     gates_config=load_gates_config(checkout),
@@ -1444,9 +1699,10 @@ def run_auto_merge(
                     judge_factory=judge_factory,
                     head_tree=True,
                     base_ref=base or None,
+                    trusted_base=trusted_base,
                     budget=budget,
                 )
-        except (HeadUnavailableError, HeadUnresolvedError) as exc:
+        except (HeadUnavailableError, HeadUnresolvedError, BaseRefUnresolvableError) as exc:
             _log.warning("auto_merge.head_tree_unavailable", pr_number=pr_number, error=str(exc))
             return _persist(
                 AutoMergeResult(
@@ -1456,14 +1712,25 @@ def run_auto_merge(
                 )
             )
     else:
+        trusted_base = (
+            _resolve_trusted_fork_base(
+                repo_root,
+                pr.base_ref if pr is not None else None,
+                verified_head,
+                forge=forge,
+            )
+            if fork_context is ForkContext.FORK
+            else None
+        )
         _, facts, decision = decide_at_head(
             pr_number,
             forge=forge,
             db=db,
             ci_green=ci_gate.green,
-            cross_repository=cross_repository,
+            fork_context=fork_context,
             repo_root=repo_root,
             head_sha=verified_head,
+            trusted_base=trusted_base,
             judge_factory=judge_factory,
         )
     _log.info(
@@ -1484,7 +1751,16 @@ def run_auto_merge(
             )
         )
 
-    if cross_repository:
+    if fork_context is ForkContext.UNKNOWN:
+        return _persist(
+            AutoMergeResult(
+                pr_number=pr_number,
+                outcome=OUTCOME_SKIP_GATE,
+                notes="pure gate refused: fork context unknown",
+            )
+        )
+
+    if fork_context is ForkContext.FORK:
         _log.info(
             "auto_merge.fork_left_to_manual_merge",
             pr_number=pr_number,
@@ -1503,7 +1779,9 @@ def run_auto_merge(
             )
         )
 
-    tip_sha, tip_err = _ls_remote_tip(forge, head, pr_number=pr_number)
+    tip_sha, tip_err = _ls_remote_tip(
+        forge, head, pr_number=pr_number, fork_context=ForkContext.SAME_REPO
+    )
     if tip_sha is None or tip_sha != verified_head:
         reason = (
             tip_err

@@ -38,7 +38,7 @@ from repoach.review.findings import (
     record_verification_attempt,
 )
 from repoach.review.head_reverify import REVERIFY_METHOD
-from repoach.review.merge_gate import MergeDecision, MergeFacts
+from repoach.review.merge_gate import ForkContext, MergeDecision, MergeFacts
 from tests.forge_fakes import NO_OPEN_THREADS
 
 _PLANTED = (
@@ -847,6 +847,7 @@ def test_head_tree_decision_refuses_to_size_the_refuter_itself(tmp_path: Path) -
             forge=MagicMock(),
             db=tmp_path / "review.db",
             ci_green=True,
+            fork_context=ForkContext.SAME_REPO,
             repo_root=tmp_path,
             head_sha="a" * 40,
             head_tree=True,
@@ -859,6 +860,7 @@ def test_decision_off_the_head_tree_needs_no_budget(tmp_path: Path) -> None:
         forge=MagicMock(),
         db=tmp_path / "review.db",
         ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=tmp_path,
         head_sha="a" * 40,
     )

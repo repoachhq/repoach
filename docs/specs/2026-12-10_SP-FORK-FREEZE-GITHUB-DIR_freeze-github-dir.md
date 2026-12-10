@@ -8,10 +8,10 @@ created: 2026-12-10
 updated: 2026-12-10
 
 owns:
-  code: [src/repoach/review/merge_gate.py, src/repoach/review/auto_merge.py, src/repoach/forge/protocol.py]
+  code: [src/repoach/review/merge_gate.py, src/repoach/review/auto_merge.py, src/repoach/forge/protocol.py, tests/unit/test_fork_github_freeze.py]
   resources: []
 
-depends_on: [SP-FORK-CI-HOSTED-RUNNER, SP-FORK-GATE-HEAD-REF]
+depends_on: [SP-FORK-CI-HOSTED-RUNNER, SP-FORK-GATE-HEAD-REF, SP-UNIVERSAL-FORGE, SP-FINDINGS-INIT-RACE, SP-DEDUP-CLASSIFICATION-CONSTANTS, SP-OPEN-THREADS-BLOCK-THE-MERGE]
 provides_to: []
 
 constraints: {}
@@ -23,9 +23,10 @@ constraints: {}
 
 A fork pull request must not be able to change the workflow, affected-job
 table, or another file under `.github/` and then reach the pure merge gate.
-The gate therefore verifies the diff from the trusted forge boundary and
-refuses the fork when it cannot prove that the protected directory was
-untouched at the verified head.
+The gate therefore verifies complete changed paths from a trusted local git
+checkout pinned to the verified head and refuses the fork when it cannot
+prove that the protected directory was untouched between a trusted base and
+that head.
 Same-repository pull requests keep the maintainer path: this rule does not
 block their `.github/**` changes.
 
@@ -35,26 +36,28 @@ block their `.github/**` changes.
   `.github/`.
 - Extract both the old `a/` path and the new `b/` path from every `diff --git`
   header, so deletions and renames cannot hide the protected old path.
-- Carry explicit, backwards-compatible fork-freeze facts in `MergeFacts`.
+- Carry one explicit `ForkContext` (`FORK`, `SAME_REPO`, or `UNKNOWN`)
+  through every gate caller (including sticky review report rendering).
+  `UNKNOWN` is fail-closed and represents missing or unreadable pull request
+  metadata.
 - Run the check from the shared `decide_at_head` path used by the read-only
   review gate and auto-merge evaluation.
-- After reading a fork diff, re-read `Forge.head_sha` and compare it with the
-  already verified head passed to `decide_at_head`. GitHub and GitLab both
-  implement these protocol methods, so this closes the diff/head race without
-  depending on forge-specific compare APIs. A mismatch, missing SHA, or read
-  error marks the freeze unchecked and the pure gate refuses closed. The
-  second read is deliberately after parsing the diff, so a fork push between
-  the diff read and the decision cannot make an old safe diff authorize the
-  new head.
-- Fail closed for a fork when `forge.diff` raises `ForgeError`, naming the
-  protected paths when a path is found and naming the unreadable-diff reason
-  when the diff cannot be read.
-- Treat unreadable pull request metadata as an unverified fork context so the
-  `.github/**` freeze cannot be skipped.
-- Fail closed when a fork diff has no `diff --git` header, including an empty
-  or truncated diff response.
-- Keep all `diff --git` shape validation in `diff_touched_paths`; callers only
-  translate its `ValueError` into the fork-freeze fact tuple.
+- Authorize a fork only from complete changed paths returned by trusted local
+  git primitives for the immutable verified head (explicitly supplied checkout,
+  never ambient CWD) and a freshly fetched `origin/<base_ref>` merge-base
+  full SHA verified as an ancestor of `verified_head` (never falling back to
+  a stale remote-tracking ref or local `refs/heads/<base_ref>`). A missing
+  head tree, missing base, failed path read, or incomplete result is unchecked
+  and refuses closed.
+- Never fall back to `Forge.diff` or another mutable current-diff read for the
+  fork-freeze decision. Forge adapters remain available to other callers.
+- Preserve both old and new paths for renames and deletions. The local git
+  path query uses rename-disabled name output so both sides are explicit.
+- Render only fixed fork-freeze categories in decision reasons and fixed
+  diagnostics in `diff_touched_paths` errors. Do not copy forge diagnostics,
+  diff headers, or attacker-controlled path text into a rendered refusal
+  reason or parser error; structured facts may retain normalized paths for
+  contract inspection.
 
 ## Non-goals
 
@@ -73,11 +76,26 @@ keeps both sides of `diff --git a/<old> b/<new>`; the existing post-image-only
 removes the `a/` and `b/` prefixes before `fork_forbidden_paths` normalizes
 paths, so a real first-level directory named `a` remains `a`.
 
-`MergeFacts` carries the fork context, whether the fork freeze was checked,
-which protected paths were found, and why the diff was unreadable. The default
-freeze state is unchecked; `compute_merge_decision` applies it to fork facts
-and refuses an unchecked fork freeze or any protected path, including facts
-constructed outside the auto-merge path.
+`MergeFacts` carries the `ForkContext`, whether the fork freeze was checked,
+which protected paths were found, and one fixed `ForkFreezeError` category
+when evidence is unavailable. The default freeze state is unchecked;
+`compute_merge_decision` refuses `UNKNOWN`, an unchecked fork, or any
+protected path, including facts constructed outside the auto-merge path.
+
+When a pull request is classified as `ForkContext.FORK` and `repo_root` is
+omitted (`None`), `decide_at_head`, `evaluate_merge_gate`, and `run_auto_merge`
+each return their typed fail-closed refusal (`ForkFreezeError.HEAD_UNAVAILABLE`,
+reason `fork freeze evidence unavailable: head_unavailable`, `OUTCOME_SKIP_GATE`
+for gate/auto-merge outcomes) before any head resolution, ambient CWD use, or
+git action. Same-repository pull requests (`ForkContext.SAME_REPO`) keep the
+existing ambient CWD fallback.
+
+## Round 3 decision
+
+The review identified four issues; all four findings are
+founded. Two reads around a mutable diff do not guarantee provenance. The
+implementation therefore uses one explicit fork classification and immutable
+head/base-bound local git evidence, with no mutable-diff fallback.
 
 ## Acceptance Criteria
 
@@ -91,6 +109,12 @@ constructed outside the auto-merge path.
 - [ ] `tests/unit/test_fork_github_freeze.py::test_pure_gate_refuses_unchecked_fork_facts`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_outside_github_is_admitted`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_same_repo_pr_touching_github_is_not_refused_by_fork_freeze`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_unknown_fork_context_is_refused_without_diff_read`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_freeze_uses_verified_head_and_trusted_base_paths`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_freeze_rejects_unavailable_local_path_evidence`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_decision_uses_fixed_fork_freeze_categories`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_known_fork_without_repo_root_refuses_before_head_cwd_or_git`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_same_repo_without_repo_root_keeps_cwd_behavior`
 
 ## Verification
 
@@ -100,6 +124,6 @@ The focused command is:
 pytest -q tests/unit/test_fork_github_freeze.py tests/unit/test_merge_gate.py tests/unit/test_review_gate.py
 ```
 
-The full unit suite, Ruff checks, formatting check, and repository lint
+The full unit and integration suites, Ruff checks, formatting check, and repository lint
 scripts must also pass. A mutation that disables the fork refusal must make
 the focused fork-freeze tests fail.

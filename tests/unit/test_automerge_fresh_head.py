@@ -34,7 +34,7 @@ from repoach.review.auto_merge import (
     resolve_verified_head,
     run_auto_merge,
 )
-from repoach.review.merge_gate import MergeDecision, MergeFacts
+from repoach.review.merge_gate import ForkContext, MergeDecision, MergeFacts
 from tests.forge_fakes import gh_fail, gh_ok, pr_view_stdout, scripted_github
 
 _FRESH_SHA = "abc123def456abc123def456abc123def456abc1"
@@ -77,6 +77,7 @@ def test_verified_head_match_first_try(tmp_path: Path) -> None:
         gh,
         1,
         "feat/x",
+        fork_context=ForkContext.SAME_REPO,
         repo_root=tmp_path,
         sleep=sleep,
     )
@@ -97,6 +98,7 @@ def test_verified_head_converges_after_repoll(tmp_path: Path) -> None:
         gh,
         1,
         "feat/x",
+        fork_context=ForkContext.SAME_REPO,
         repo_root=tmp_path,
         delay_s=5.0,
         sleep=sleep,
@@ -115,6 +117,7 @@ def test_verified_head_persistent_mismatch_fails_closed(tmp_path: Path) -> None:
         gh,
         1,
         "feat/x",
+        fork_context=ForkContext.SAME_REPO,
         repo_root=tmp_path,
         attempts=4,
         delay_s=1.0,
@@ -140,6 +143,7 @@ def test_verified_head_ls_remote_error_fails_closed(tmp_path: Path) -> None:
         gh,
         1,
         "feat/x",
+        fork_context=ForkContext.SAME_REPO,
         repo_root=tmp_path,
         sleep=sleep,
     )
@@ -421,7 +425,7 @@ def test_ls_remote_tip_requires_the_pull_number() -> None:
     gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers("x", _FRESH_SHA))
 
     with pytest.raises(TypeError, match="pr_number"):
-        _ls_remote_tip(gh, "feat/x", **{"cross_repository": True})
+        _ls_remote_tip(gh, "feat/x", **{"fork_context": ForkContext.FORK})
     assert _ls_remote_refs(gh) == []
 
 
@@ -435,7 +439,12 @@ def test_verified_head_fork_uses_pull_head_ref(tmp_path: Path) -> None:
     agree = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers(pull_ref, _FRESH_SHA))
 
     assert resolve_verified_head(
-        agree, 7, "feat/x", cross_repository=True, repo_root=tmp_path, sleep=MagicMock()
+        agree,
+        7,
+        "feat/x",
+        fork_context=ForkContext.FORK,
+        repo_root=tmp_path,
+        sleep=MagicMock(),
     ) == (_FRESH_SHA, "")
     assert _ls_remote_refs(agree) == [pull_ref]
 
@@ -444,7 +453,7 @@ def test_verified_head_fork_uses_pull_head_ref(tmp_path: Path) -> None:
         moved,
         7,
         "feat/x",
-        cross_repository=True,
+        fork_context=ForkContext.FORK,
         repo_root=tmp_path,
         attempts=2,
         sleep=MagicMock(),
@@ -458,7 +467,12 @@ def test_verified_head_fork_uses_pull_head_ref(tmp_path: Path) -> None:
         run=_head_run(_FRESH_SHA), git=_ls_remote_answers("refs/heads/feat/x", _FRESH_SHA)
     )
     sha, reason = resolve_verified_head(
-        absent, 7, "feat/x", cross_repository=True, repo_root=tmp_path, sleep=MagicMock()
+        absent,
+        7,
+        "feat/x",
+        fork_context=ForkContext.FORK,
+        repo_root=tmp_path,
+        sleep=MagicMock(),
     )
     assert sha is None
     assert f"{pull_ref!r} not found on origin" in reason
@@ -474,7 +488,12 @@ def test_verified_head_fork_with_empty_head_ref_uses_pull_ref(tmp_path: Path) ->
     gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers(pull_ref, _FRESH_SHA))
 
     assert resolve_verified_head(
-        gh, 7, "", cross_repository=True, repo_root=tmp_path, sleep=MagicMock()
+        gh,
+        7,
+        "",
+        fork_context=ForkContext.FORK,
+        repo_root=tmp_path,
+        sleep=MagicMock(),
     ) == (_FRESH_SHA, "")
     assert _ls_remote_refs(gh) == [pull_ref]
 
@@ -505,7 +524,12 @@ def test_verified_head_same_repo_keeps_branch_ref(tmp_path: Path) -> None:
     gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers(branch_ref, _FRESH_SHA))
 
     assert resolve_verified_head(
-        gh, 7, "feat/x", cross_repository=False, repo_root=tmp_path, sleep=MagicMock()
+        gh,
+        7,
+        "feat/x",
+        fork_context=ForkContext.SAME_REPO,
+        repo_root=tmp_path,
+        sleep=MagicMock(),
     ) == (_FRESH_SHA, "")
     assert _ls_remote_refs(gh) == [branch_ref]
 
@@ -563,6 +587,7 @@ def test_run_auto_merge_green_fork_is_left_to_a_manual_merge(tmp_path: Path) -> 
             1,
             forge=gh,
             db_path=db,
+            repo_root=tmp_path,
             sleep=MagicMock(),
             merge_method=MergeMethod.SQUASH,
             delete_branch=True,
@@ -591,7 +616,9 @@ def test_run_auto_merge_fork_with_a_refused_gate_keeps_the_gate_outcome(tmp_path
         "repoach.review.auto_merge.decide_at_head",
         return_value=(_FRESH_SHA, _stub_facts(_FRESH_SHA), refused),
     ):
-        res = run_auto_merge(1, forge=gh, db_path=tmp_path / "test.db", sleep=MagicMock())
+        res = run_auto_merge(
+            1, forge=gh, db_path=tmp_path / "test.db", repo_root=tmp_path, sleep=MagicMock()
+        )
 
     assert res.outcome == OUTCOME_SKIP_GATE
     assert "1 unresolved review thread(s)" in res.notes
@@ -607,8 +634,33 @@ def test_run_auto_merge_fork_with_a_stale_pull_head_is_refused_as_stale(tmp_path
         git=_ls_remote_answers(pull_ref, _OTHER_SHA),
     )
 
-    res = run_auto_merge(1, forge=gh, db_path=tmp_path / "test.db", sleep=MagicMock())
+    res = run_auto_merge(
+        1, forge=gh, db_path=tmp_path / "test.db", repo_root=tmp_path, sleep=MagicMock()
+    )
 
     assert res.outcome == OUTCOME_SKIP_STALE_HEAD
     assert set(_ls_remote_refs(gh)) == {pull_ref}
+    assert _forge_writes(gh) == []
+
+
+def test_run_auto_merge_unknown_fork_context_is_refused_even_if_decision_stubbed(
+    tmp_path: Path,
+) -> None:
+    """An unknown fork context can never reach merge even if decide_at_head is stubbed."""
+    gh = _make_gh(cross_repository=False)
+    with (
+        patch("repoach.review.auto_merge._fork_context_of", return_value=ForkContext.UNKNOWN),
+        patch(
+            "repoach.review.auto_merge.decide_at_head",
+            return_value=(
+                _FRESH_SHA,
+                _stub_facts(_FRESH_SHA),
+                MergeDecision(merge=True, reasons=[]),
+            ),
+        ),
+    ):
+        res = run_auto_merge(1, forge=gh, db_path=tmp_path / "test.db", sleep=MagicMock())
+
+    assert res.outcome == OUTCOME_SKIP_GATE
+    assert "fork context unknown" in res.notes
     assert _forge_writes(gh) == []

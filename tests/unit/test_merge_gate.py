@@ -28,6 +28,7 @@ from repoach.review.findings import (
 from repoach.review.findings_bridge import record_oversized_findings
 from repoach.review.merge_gate import (
     _JUDGED_TYPES,
+    ForkContext,
     MergeFacts,
     _normalize_fork_path,
     compute_merge_decision,
@@ -52,6 +53,8 @@ def _facts(**over: object) -> MergeFacts:
         "spec_coverage_known": True,
         "review_complete": True,
         "review_integrity_known": True,
+        "fork_context": ForkContext.SAME_REPO,
+        "fork_protected_paths_checked": True,
         "open_threads": OpenThreads(read=True),
     }
     base.update(over)
@@ -60,6 +63,7 @@ def _facts(**over: object) -> MergeFacts:
 
 def _gathered(*args: object, **kwargs: object) -> MergeFacts:
     """:func:`gather_merge_facts`, as read from a forge that reports no open review thread."""
+    kwargs.setdefault("fork_context", ForkContext.SAME_REPO)
     return no_open_threads(gather_merge_facts(*args, **kwargs))
 
 
@@ -81,12 +85,14 @@ def test_fork_forbidden_paths_normalizes_and_deduplicates_diff_paths() -> None:
 
 
 def test_diff_touched_paths_rejects_malformed_header() -> None:
-    with pytest.raises(ValueError, match="malformed diff header"):
+    with pytest.raises(ValueError, match=r"^malformed diff header$"):
         diff_touched_paths("diff --git a/x\n")
+    with pytest.raises(ValueError, match=r"^malformed diff header$"):
+        diff_touched_paths('diff --git "a/unclosed\n')
 
 
 def test_diff_touched_paths_rejects_headerless_text() -> None:
-    with pytest.raises(ValueError, match="no diff --git headers"):
+    with pytest.raises(ValueError, match=r"^diff contains no diff --git headers$"):
         diff_touched_paths("not a unified diff\n")
 
 
@@ -98,7 +104,7 @@ def test_diff_touched_paths_rejects_headerless_text() -> None:
     ],
 )
 def test_diff_touched_paths_requires_both_diff_prefixes(header: str) -> None:
-    with pytest.raises(ValueError, match="lacks a/ and b/"):
+    with pytest.raises(ValueError, match=r"^diff header lacks a/ and b/ paths$"):
         diff_touched_paths(header)
 
 

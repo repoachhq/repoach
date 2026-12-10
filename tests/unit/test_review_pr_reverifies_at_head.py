@@ -31,8 +31,11 @@ from repoach.review.findings import (
     fetch_findings,
     init_findings_schema,
     record_finding,
+    record_review_integrity,
 )
 from repoach.review.head_reverify import reverify_older_findings
+from repoach.review.merge_gate import ForkContext
+from repoach.review.open_threads import OpenThreads
 from repoach.review.orchestrator import ReviewTeamOrchestrator, TeamOutcome, run_review
 from repoach.review.refuter import JudgingReport
 from repoach.review.reviewer import BotRole, ReviewerOutcome, ReviewVerdict
@@ -501,3 +504,45 @@ def test_ledger_report_counts_and_names_the_carried_findings(tmp_path: Path) -> 
         in body
     )
     assert carried in body
+
+
+def test_ledger_report_renders_merge_ready_for_clean_same_repo_pr_and_blocks_unknown(
+    tmp_path: Path,
+) -> None:
+    db = _db(tmp_path)
+    head = "c" * 40
+    record_review_integrity(db, pr_number=7, head_sha=head, n_reviewers=4, n_unparsed=0)
+    orch = ReviewTeamOrchestrator(
+        forge=_HeadForge(tmp_path, head),
+        db_path=db,
+        post_to_github=False,
+        repo_root=tmp_path,
+    )
+    same_repo_team = TeamOutcome(
+        pr_number=7,
+        final_verdict=ReviewVerdict.APPROVE,
+        n_blockers=0,
+        n_majors=0,
+        head_sha=head,
+        fork_context=ForkContext.SAME_REPO,
+        open_threads=OpenThreads(read=True),
+    )
+
+    clean_body = orch._render_report_body(same_repo_team, archive_appendix="")
+
+    assert f"## Decision: MERGE-READY at `{head[:12]}`" in clean_body
+    assert "fork context unknown" not in clean_body
+
+    unknown_team = TeamOutcome(
+        pr_number=7,
+        final_verdict=ReviewVerdict.APPROVE,
+        n_blockers=0,
+        n_majors=0,
+        head_sha=head,
+        open_threads=OpenThreads(read=True),
+    )
+
+    unknown_body = orch._render_report_body(unknown_team, archive_appendix="")
+
+    assert f"## Decision: BLOCKED at `{head[:12]}`" in unknown_body
+    assert "fork context unknown" in unknown_body
