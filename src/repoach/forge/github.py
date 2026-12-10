@@ -501,16 +501,28 @@ def comment_from_github(payload: dict[str, object]) -> Comment:
     )
 
 
+def _cross_repository_from_github(payload: dict[str, object]) -> bool | None:
+    """Return strict boolean ``isCrossRepository``, or ``None`` when absent or malformed."""
+    raw = payload.get("isCrossRepository")
+    return raw if isinstance(raw, bool) else None
+
+
 def pull_request_from_github(payload: dict[str, object], *, number: int) -> PullRequest:
     """Normalise a ``gh pr view/list --json`` payload into a :class:`PullRequest`.
 
-    Missing fields default to empty values — the historical callers
+    Missing text fields default to empty values — the historical callers
     read every field with ``.get(...) or ""`` and keep doing so here.
+    ``isCrossRepository`` is never coerced with ``bool(...)``: only an
+    exact JSON boolean produces ``True`` or ``False``, while absent,
+    ``null``, or non-boolean values preserve uncertainty as
+    ``is_cross_repository=None`` and ``provenance_known=False`` so
+    fail-closed guards refuse them (SP-FORK-NO-AUTOFIX-OR-BOT-MERGE).
     """
     author = payload.get("author")
     login = author.get("login") if isinstance(author, dict) else None
     raw_state = str(payload.get("state") or "OPEN").upper()
     raw_number = _int_or_none(payload.get("number"))
+    cross_repo = _cross_repository_from_github(payload)
     return PullRequest(
         number=raw_number if raw_number is not None else number,
         title=str(payload.get("title") or ""),
@@ -522,7 +534,7 @@ def pull_request_from_github(payload: dict[str, object], *, number: int) -> Pull
         base_ref=str(payload.get("baseRefName") or ""),
         url=str(payload.get("url") or ""),
         draft=bool(payload.get("isDraft")),
-        is_cross_repository=bool(payload.get("isCrossRepository")),
+        is_cross_repository=cross_repo,
     )
 
 
@@ -2126,6 +2138,7 @@ class GitHubForge:
             base_ref=base,
             url=url,
             draft=draft,
+            is_cross_repository=False,
         )
 
     def fetch_head(self, number: int) -> str:

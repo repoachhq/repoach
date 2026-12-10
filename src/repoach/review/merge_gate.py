@@ -113,9 +113,32 @@ class ForkContext(StrEnum):
         Returns:
             The explicit :class:`ForkContext`.
         """
-        if is_cross_repository is None:
+        if not isinstance(is_cross_repository, bool):
             return cls.UNKNOWN
         return cls.FORK if is_cross_repository else cls.SAME_REPO
+
+    @classmethod
+    def from_pull_request(cls, pr: object | None) -> ForkContext:
+        """Classify a PR fail-closed from its verified provenance.
+
+        Args:
+            pr: A :class:`~repoach.forge.protocol.PullRequest` (or compatible
+                object), or ``None`` when PR metadata could not be read.
+
+        Returns:
+            ``FORK`` or ``SAME_REPO`` only when provenance is positively
+            verified as a strict boolean; ``UNKNOWN`` whenever ``pr`` is
+            ``None``, provenance is missing or unverified, or the flag is
+            non-boolean.
+        """
+        if pr is None:
+            return cls.UNKNOWN
+        if getattr(pr, "provenance_known", False) is not True:
+            return cls.UNKNOWN
+        raw: object = getattr(pr, "is_cross_repository", None)
+        if not isinstance(raw, bool):
+            return cls.UNKNOWN
+        return cls.FORK if raw else cls.SAME_REPO
 
 
 class ForkFreezeError(StrEnum):

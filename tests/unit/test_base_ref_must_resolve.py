@@ -314,7 +314,13 @@ def test_review_gate_refuses_a_shallow_base_before_any_finding_is_reverified(
 ) -> None:
     hist = history(tmp_path)
     clone = shallow_clone(tmp_path, hist, fetch_develop=True)
-    pr = PullRequest(number=7, head_sha=hist.feat, head_ref="feat", base_ref="develop")
+    pr = PullRequest(
+        number=7,
+        head_sha=hist.feat,
+        head_ref="feat",
+        base_ref="develop",
+        is_cross_repository=False,
+    )
     monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: pr)
     monkeypatch.setattr(auto_merge, "resolve_verified_head", lambda *_a, **_k: (hist.feat, ""))
     monkeypatch.setattr(auto_merge, "resolve_required_checks", lambda *_a, **_k: ([], {}))
@@ -425,7 +431,13 @@ def test_the_coder_loop_refuses_an_absent_base_before_any_finding_is_recorded(
     monkeypatch.setattr(
         coder_findings, "record_ci_failures_as_findings", lambda *_a, **_k: pytest.fail("recorded")
     )
-    pr = PullRequest(number=7, head_sha=hist.feat, head_ref="feat", base_ref="develop")
+    pr = PullRequest(
+        number=7,
+        head_sha=hist.feat,
+        head_ref="feat",
+        base_ref="develop",
+        is_cross_repository=False,
+    )
     forge = _CoderForge(clone, pr)
 
     with pytest.raises(BaseRefUnresolvableError) as refused:
@@ -673,7 +685,13 @@ def test_review_gate_without_a_pr_base_goes_to_the_decision(
     """A PR the forge reports without a base branch is not refused for it: there is no base to read."""
     hist = history(tmp_path)
     clone = shallow_clone(tmp_path, hist, fetch_develop=False)
-    pr = PullRequest(number=7, head_sha=hist.feat, head_ref="feat", base_ref="")
+    pr = PullRequest(
+        number=7,
+        head_sha=hist.feat,
+        head_ref="feat",
+        base_ref="",
+        is_cross_repository=False,
+    )
     monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: pr)
     monkeypatch.setattr(auto_merge, "resolve_verified_head", lambda *_a, **_k: (hist.feat, ""))
     monkeypatch.setattr(auto_merge, "resolve_required_checks", lambda *_a, **_k: ([], {}))

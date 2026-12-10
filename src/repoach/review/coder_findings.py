@@ -50,6 +50,7 @@ from .findings import (
     record_finding,
     update_finding_status,
 )
+from .merge_gate import ForkContext
 from .notifier import RoutineFireResult, fire_review_routine
 from .refuter import JUDGED_CLAIM_TYPES, Judge, make_refuter_judge, refute_finding
 from .reviewer import Coder
@@ -351,6 +352,7 @@ class ReasonCode(StrEnum):
     RUFF_RED = "ruff_red"
     PYTEST_RED = "pytest_red"
     PUSH_FAILED = "push_failed"
+    FORK_PR_REFUSED = "fork_pr_refused"
 
 
 @dataclass
@@ -502,10 +504,6 @@ def run_coder_fix_from_findings(
 
     repo = (repo_root or Path.cwd()).resolve()
     forge = forge or select_forge(cwd=repo)
-    settings = get_settings()
-    db = db_path or Path(settings.db_path)
-    init_schema(db)
-    init_findings_schema(db)
 
     pr: PullRequest | None
     try:
@@ -513,6 +511,25 @@ def run_coder_fix_from_findings(
     except ForgeError as exc:
         _log.warning("coder_findings.pr_view_failed", pr_number=pr_number, error=exc.message[:200])
         pr = None
+
+    fork_context = ForkContext.from_pull_request(pr)
+    if fork_context is not ForkContext.SAME_REPO:
+        reason = (
+            "cross-repository pull request refused"
+            if fork_context is ForkContext.FORK
+            else "same-repository provenance missing or unreadable; refusing"
+        )
+        _log.warning("coder_findings.provenance_refused", pr_number=pr_number, reason=reason)
+        return CoderFindingsResult(
+            pr_number=pr_number,
+            no_op_reason=reason,
+            reason_code=ReasonCode.FORK_PR_REFUSED,
+        )
+
+    settings = get_settings()
+    db = db_path or Path(settings.db_path)
+    init_schema(db)
+    init_findings_schema(db)
     base = pr.base_ref if pr is not None else ""
     head = pr.head_ref if pr is not None else ""
     integration_branch = settings.integration_branch

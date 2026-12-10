@@ -38,7 +38,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from ..core.logging import get_logger
 from .runner import CommandResult
@@ -487,7 +487,19 @@ class PullRequest(_Model):
         draft: True for a draft / work-in-progress change.
         is_cross_repository: True when the head lives in another
             repository (a fork): ``origin`` has no ``refs/heads/<head_ref>``
-            for it, only :meth:`Forge.head_ref_spec` (SP-FORK-GATE-HEAD-REF).
+            for it, only :meth:`Forge.head_ref_spec` (SP-FORK-GATE-HEAD-REF);
+            False when the head is positively identified as same-repository
+            (or for legacy GitLab payloads without project ids, where
+            ``provenance_known`` stays ``False``); ``None`` when omitted or
+            when the forge payload omitted or malformed the provenance field
+            so security-sensitive callers fail closed.
+        provenance_known: Whether provenance was positively established as
+            same-repository or cross-repository. Excluded from JSON
+            serialisation so recorded GitLab conformance fixtures keep their
+            exact shape; defaults to ``False`` when ``is_cross_repository``
+            is omitted and is reconciled to ``True`` whenever a strict
+            boolean ``is_cross_repository`` is explicitly supplied without
+            ``provenance_known=False``.
     """
 
     number: int
@@ -500,7 +512,35 @@ class PullRequest(_Model):
     base_ref: str = ""
     url: str = ""
     draft: bool = False
-    is_cross_repository: bool = False
+    is_cross_repository: StrictBool | None = None
+    provenance_known: StrictBool = Field(default=False, exclude=True)
+
+    @model_validator(mode="after")
+    def _reconcile_provenance(self) -> PullRequest:
+        """Keep provenance fail-closed and reject contradictory known states."""
+        if self.is_cross_repository is None:
+            if "provenance_known" in self.model_fields_set and self.provenance_known:
+                raise ValueError("provenance_known cannot be True when is_cross_repository is None")
+            object.__setattr__(self, "provenance_known", False)
+        elif self.is_cross_repository is True:
+            if "provenance_known" in self.model_fields_set and not self.provenance_known:
+                raise ValueError(
+                    "provenance_known cannot be False when is_cross_repository is True"
+                )
+            object.__setattr__(self, "provenance_known", True)
+        elif (
+            "is_cross_repository" in self.model_fields_set
+            and "provenance_known" not in self.model_fields_set
+        ):
+            object.__setattr__(self, "provenance_known", True)
+        return self
+
+    @property
+    def verified_cross_repository(self) -> bool | None:
+        """Strict cross-repository flag when provenance is verified, else ``None``."""
+        if not self.provenance_known:
+            return None
+        return self.is_cross_repository
 
 
 class Diff(_Model):

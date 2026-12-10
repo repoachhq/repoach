@@ -1014,7 +1014,12 @@ def _forge_at(head: str) -> MagicMock:
     forge = MagicMock()
     forge.name = "github"
     forge.pull_request.return_value = PullRequest(
-        number=_PR, base_ref="develop", head_ref="feat/x", state="open", head_sha=head
+        number=_PR,
+        base_ref="develop",
+        head_ref="feat/x",
+        state="open",
+        head_sha=head,
+        is_cross_repository=False,
     )
     forge.diff.return_value = Diff(text="diff")
     forge.find_marked_comment.return_value = None
