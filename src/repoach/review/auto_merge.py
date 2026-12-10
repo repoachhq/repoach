@@ -80,7 +80,7 @@ from ..forge import (
     select_forge,
 )
 from ..forge.github import DEFAULT_REQUIRED_CHECK_NAMES, classify_required_checks
-from ..forge.protocol import WRITABLE_STATES, diff_files
+from ..forge.protocol import WRITABLE_STATES, diff_files, diff_touched_paths
 from ..gates.config import (
     GatesConfig,
     RefuterBudget,
@@ -96,6 +96,7 @@ from .merge_gate import (
     MergeDecision,
     MergeFacts,
     compute_merge_decision,
+    fork_forbidden_paths,
     gather_merge_facts,
 )
 from .merge_wait import (
@@ -540,6 +541,20 @@ def _pull_request_or_none(forge: Forge, pr_number: int) -> PullRequest | None:
         return None
 
 
+def _read_fork_protected_paths(forge: Forge, pr_number: int) -> tuple[bool, list[str], str]:
+    """Read and inspect a fork diff from the trusted forge boundary."""
+    try:
+        diff = forge.diff(pr_number)
+        paths = diff_touched_paths(diff.text)
+    except ForgeError as exc:
+        detail = str(exc).strip()[:200] or "forge returned no diagnostic"
+        return False, [], detail
+    except ValueError as exc:
+        detail = str(exc).strip()[:200] or "malformed diff"
+        return False, [], detail
+    return True, fork_forbidden_paths(paths), ""
+
+
 @dataclass
 class GateEvaluation:
     """The pure-gate evaluation shared by auto-merge and the gate CLI.
@@ -744,6 +759,7 @@ def decide_at_head(
     forge: Forge,
     db: Path,
     ci_green: bool,
+    cross_repository: bool = False,
     repo_root: Path | None = None,
     head_sha: str | None = None,
     gates_config: GatesConfig | None = None,
@@ -798,6 +814,8 @@ def decide_at_head(
         db: The findings + coverage ledger.
         ci_green: Whether required checks are green at head (folded into
             the facts so the decision reasons include CI state).
+        cross_repository: Whether the pull request head is hosted in a fork.
+            Forks must pass the trusted `.github/**` diff freeze.
         repo_root: The head checkout the mechanical verifiers resolve
             against; defaults to the current working directory.
         head_sha: An explicit head to decide at, overriding
@@ -881,6 +899,15 @@ def decide_at_head(
             "spec_recompute_failure": recompute_failure,
         }
     )
+    if cross_repository:
+        checked, touched, diff_error = _read_fork_protected_paths(forge, pr_number)
+        facts = facts.model_copy(
+            update={
+                "fork_protected_paths_checked": checked,
+                "fork_protected_paths_touched": touched,
+                "fork_diff_error": diff_error,
+            }
+        )
     facts = facts.with_threads(read_open_threads(forge, pr_number))
     return resolved_head, facts, compute_merge_decision(facts)
 
@@ -1080,6 +1107,7 @@ def evaluate_merge_gate(
                 forge=forge,
                 db=db,
                 ci_green=ci_gate.green,
+                cross_repository=pr is not None and pr.is_cross_repository,
                 repo_root=tree.root,
                 head_sha=verified_head,
                 gates_config=load_gates_config(checkout),
@@ -1096,6 +1124,7 @@ def evaluate_merge_gate(
             forge=forge,
             db=db,
             ci_green=ci_gate.green,
+            cross_repository=pr is not None and pr.is_cross_repository,
             repo_root=repo_root,
             head_sha=verified_head,
             judge_factory=judge_factory,
@@ -1377,6 +1406,7 @@ def run_auto_merge(
                     forge=forge,
                     db=db,
                     ci_green=ci_gate.green,
+                    cross_repository=cross_repository,
                     repo_root=tree.root,
                     head_sha=verified_head,
                     gates_config=load_gates_config(checkout),
@@ -1401,6 +1431,7 @@ def run_auto_merge(
             forge=forge,
             db=db,
             ci_green=ci_gate.green,
+            cross_repository=cross_repository,
             repo_root=repo_root,
             head_sha=verified_head,
             judge_factory=judge_factory,

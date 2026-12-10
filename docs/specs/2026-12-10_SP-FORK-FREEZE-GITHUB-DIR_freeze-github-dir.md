@@ -1,0 +1,83 @@
+---
+id: SP-FORK-FREEZE-GITHUB-DIR
+title: Freeze .github paths for fork pull requests at the pure merge gate
+version: 0.1
+status: approved
+author: agent
+created: 2026-12-10
+updated: 2026-12-10
+
+owns:
+  code: [src/repoach/review/merge_gate.py, src/repoach/review/auto_merge.py, src/repoach/forge/protocol.py]
+  resources: []
+
+depends_on: [SP-FORK-CI-HOSTED-RUNNER, SP-FORK-GATE-HEAD-REF]
+provides_to: []
+
+constraints: {}
+---
+
+# SP-FORK-FREEZE-GITHUB-DIR — freeze `.github/**` for fork pull requests
+
+## Intent
+
+A fork pull request must not be able to change the workflow, affected-job
+table, or another file under `.github/` and then reach the pure merge gate.
+The gate therefore verifies the diff from the trusted checkout and refuses
+the fork when it cannot prove that the protected directory was untouched.
+Same-repository pull requests keep the maintainer path: this rule does not
+block their `.github/**` changes.
+
+## Scope
+
+- Add a pure `fork_forbidden_paths` check for normalized POSIX paths under
+  `.github/`.
+- Extract both the old `a/` path and the new `b/` path from every `diff --git`
+  header, so deletions and renames cannot hide the protected old path.
+- Carry explicit, backwards-compatible fork-freeze facts in `MergeFacts`.
+- Run the check from the shared `decide_at_head` path used by the read-only
+  review gate and auto-merge evaluation.
+- Fail closed for a fork when `forge.diff` raises `ForgeError`, naming the
+  protected paths when a path is found and naming the unreadable-diff reason
+  when the diff cannot be read.
+
+## Non-goals
+
+- Do not block a fork pull request from being opened on the forge.
+- Do not block same-repository pull requests because they touch `.github/`.
+- Do not alter CI workflow routing or fork approval on the forge.
+- Do not merge a fork automatically; that policy belongs to
+  `SP-FORK-GATE-HEAD-REF`.
+
+## Interface and behavior
+
+`fork_forbidden_paths(files: Sequence[str]) -> list[str]` returns the unique,
+normalized paths that touch `.github/`, in input order. Diff path extraction
+keeps both sides of `diff --git a/<old> b/<new>`; the existing post-image-only
+`diff_files` contract remains unchanged for its other callers.
+
+`MergeFacts` carries defaulted fields for whether the fork freeze was checked,
+which protected paths were found, and why the diff was unreadable. Existing
+fact constructors remain valid. `compute_merge_decision` refuses an unchecked
+fork freeze or any protected path and includes the relevant file names in its
+reasons.
+
+## Acceptance Criteria
+
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_touching_github_workflow_or_affected_table_is_refused`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_renaming_or_deleting_under_github_is_refused`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_with_unreadable_diff_fails_closed`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_outside_github_is_admitted`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_same_repo_pr_touching_github_is_not_refused_by_fork_freeze`
+
+## Verification
+
+The focused command is:
+
+```bash
+pytest -q tests/unit/test_fork_github_freeze.py tests/unit/test_merge_gate.py tests/unit/test_review_gate.py
+```
+
+The full unit suite, Ruff checks, formatting check, and repository lint
+scripts must also pass. A mutation that disables the fork refusal must make
+the focused fork-freeze tests fail.

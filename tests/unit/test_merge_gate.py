@@ -29,6 +29,7 @@ from repoach.review.merge_gate import (
     _JUDGED_TYPES,
     MergeFacts,
     compute_merge_decision,
+    fork_forbidden_paths,
     gather_merge_facts,
     summarise_ledger_facts,
     verdict_from_facts,
@@ -64,6 +65,17 @@ def test_decision_merges_when_all_green() -> None:
     decision = compute_merge_decision(_facts())
     assert decision.merge is True
     assert decision.reasons == []
+
+
+def test_fork_forbidden_paths_normalizes_and_deduplicates_diff_paths() -> None:
+    assert fork_forbidden_paths(
+        [
+            "a/.github/./workflows/ci.yml",
+            "b/.github/workflows/ci.yml",
+            ".github/../.github/affected-jobs.toml",
+            "docs/readme.md",
+        ]
+    ) == [".github/workflows/ci.yml", ".github/affected-jobs.toml"]
 
 
 def test_decision_blocks_on_each_condition() -> None:

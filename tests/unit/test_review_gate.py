@@ -41,7 +41,13 @@ def _rollup(*, green: bool) -> list[dict]:
     return rows
 
 
-def _gh(*, green: bool = True, head: str = "feat/x") -> GitHubForge:
+def _gh(
+    *,
+    green: bool = True,
+    head: str = "feat/x",
+    cross_repository: bool = False,
+    diff_text: str = "",
+) -> GitHubForge:
     """Build a truthful scripted GitHub forge — ``ls-remote`` agrees with the API head.
 
     SP-AUTOMERGE-FRESH-HEAD (operator rule: no stubs) —
@@ -68,17 +74,21 @@ def _gh(*, green: bool = True, head: str = "feat/x") -> GitHubForge:
             )
         if args[:2] == ["pr", "view"] and args[-1] == "headRefOid":
             return gh_ok(json.dumps({"headRefOid": _HEAD}), argv=args)
+        if args[:2] == ["pr", "diff"]:
+            return gh_ok(diff_text, argv=args)
         if args[:2] == ["pr", "view"]:
-            return gh_ok(pr_view_stdout(head_ref=head), argv=args)
+            return gh_ok(
+                pr_view_stdout(head_ref=head, is_cross_repository=cross_repository), argv=args
+            )
         return GhResult(returncode=0, stdout="", stderr="", argv=args)
 
     return scripted_github(
         run=_run_side,
-        git=lambda _a: GhResult(
+        git=lambda args: GhResult(
             returncode=0,
-            stdout=f"{_HEAD}\trefs/heads/{head}\n",
+            stdout=f"{_HEAD}\t{args[-1]}\n",
             stderr="",
-            argv=["git", "ls-remote", "origin", f"refs/heads/{head}"],
+            argv=["git", "ls-remote", "origin", args[-1]],
         ),
     )
 
@@ -105,6 +115,20 @@ def test_evaluate_merge_gate_blocks_on_ci_red(tmp_path: Path) -> None:
     assert evaluation.ci_gate.green is False
     assert evaluation.decision.merge is False
     assert any("CI not green" in r for r in evaluation.decision.reasons)
+
+
+def test_evaluate_merge_gate_refuses_fork_github_path(tmp_path: Path) -> None:
+    db = tmp_path / "f.db"
+    _seed_complete(db)
+    gh = _gh(
+        cross_repository=True,
+        diff_text="diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n",
+    )
+
+    evaluation = evaluate_merge_gate(1, forge=gh, db_path=db, repo_root=tmp_path)
+
+    assert evaluation.decision.merge is False
+    assert any(".github/workflows/ci.yml" in r for r in evaluation.decision.reasons)
 
 
 def test_evaluate_merge_gate_reaches_shared_decide_at_head(tmp_path: Path) -> None:

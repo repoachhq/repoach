@@ -18,6 +18,7 @@ flip (slice 7b drops the archive gate and decides on this).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -193,6 +194,9 @@ class MergeFacts(BaseModel):
     spec_recompute_failure: str = ""
     spec_rows: list[SpecCoverage] = []
     open_threads: OpenThreads = Field(default_factory=lambda: OpenThreads(read=False))
+    fork_protected_paths_checked: bool = True
+    fork_protected_paths_touched: list[str] = Field(default_factory=list)
+    fork_diff_error: str = ""
 
     def with_threads(self, threads: OpenThreads) -> MergeFacts:
         """Return these facts with the open review threads read from the forge."""
@@ -268,6 +272,49 @@ class MergeDecision(BaseModel):
     reasons: list[str]
 
 
+def fork_forbidden_paths(files: Sequence[str]) -> list[str]:
+    """Return unique normalized paths that touch the protected `.github/` tree.
+
+    Args:
+        files: Repository-relative paths, optionally still carrying one
+            ``a/`` or ``b/`` diff prefix.
+
+    Returns:
+        Protected paths in first-seen order, with POSIX separators and
+        normalized ``.`` / ``..`` components.
+    """
+    forbidden: list[str] = []
+    seen: set[str] = set()
+    for raw_path in files:
+        normalized = _normalize_fork_path(raw_path)
+        components = normalized.split("/") if normalized else []
+        if not components or components[0] != ".github":
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            forbidden.append(normalized)
+    return forbidden
+
+
+def _normalize_fork_path(raw_path: str) -> str:
+    """Normalize a diff path as a repository-relative POSIX path."""
+    path = raw_path.replace("\\", "/")
+    if path.startswith("a/") or path.startswith("b/"):
+        path = path[2:]
+    components: list[str] = []
+    for component in path.split("/"):
+        if component in {"", "."}:
+            continue
+        if component == "..":
+            if components and components[-1] != "..":
+                components.pop()
+            else:
+                components.append(component)
+            continue
+        components.append(component)
+    return "/".join(components)
+
+
 def compute_merge_decision(facts: MergeFacts) -> MergeDecision:
     """Decide whether to merge, purely from re-verified *facts*.
 
@@ -306,6 +353,14 @@ def compute_merge_decision(facts: MergeFacts) -> MergeDecision:
         reasons.append(
             f"{len(facts.blocking_unverified)} unverified blocking finding(s): "
             f"{'; '.join(facts.blocking_unverified)}"
+        )
+    if not facts.fork_protected_paths_checked:
+        detail = facts.fork_diff_error or "cannot verify .github/** freeze"
+        reasons.append(f"fork pull request diff unreadable: {detail}")
+    if facts.fork_protected_paths_touched:
+        reasons.append(
+            "fork pull request modifies protected path(s): "
+            + ", ".join(facts.fork_protected_paths_touched)
         )
     threads_refusal = facts.open_threads.refusal()
     if threads_refusal is not None:
