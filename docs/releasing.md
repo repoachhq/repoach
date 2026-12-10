@@ -136,7 +136,8 @@ These steps need the owner's accounts; no agent can do them.
 
 The release pull request's `CI` and `ShellCheck` run on their own: the
 head is `develop`, pushed by the merge identity of step 6, and the jobs
-admit that identity on this repository's `develop` → `main` pull request
+admit that identity to the configured runner on this repository's
+`develop` → `main` pull request
 (`SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR` D1). There is no manual toggle
 to obtain the run.
 
@@ -159,11 +160,18 @@ gh api repos/repoachhq/repoach/actions/runs/<id> --jq '{actor: .actor.login, tri
 
 - `actor` is not the value of `REPOACH_MERGE_ACTOR`: the head was pushed
   by another identity (a merge outside the two lanes, or the variable is
-  unset or stale). Fix the variable or the lane; the jobs admit nobody
-  else.
-- `conclusion: skipped` with `actor` equal to `REPOACH_MERGE_ACTOR`: the
-  clause of D1 was false; check that the head is this repository's
+  unset or stale). Fix the variable or the lane; the configured runner
+  admits nobody else. Since SP-FORK-CI-HOSTED-RUNNER such a run is not
+  `skipped`: the jobs of `ci.yml` and `shellcheck.yml` carry no `if`, and
+  a pull request the trust predicate does not admit runs them on
+  `ubuntu-latest` ([security_posture.md](security_posture.md)).
+- The jobs ran on `ubuntu-latest` with `actor` equal to
+  `REPOACH_MERGE_ACTOR`
+  (`gh api repos/repoachhq/repoach/actions/runs/<id>/jobs --jq '.jobs[] | {name, labels}'`):
+  the clause of D1 was false; check that the head is this repository's
   `develop` and the base `main`.
+- `conclusion: skipped`: a job of another workflow, or a job whose `needs`
+  failed; `ci.yml` and `shellcheck.yml` no longer skip on the actor.
 - `conclusion: action_required`: GitHub classes the identity as external.
   Do not loosen `fork-pr-contributor-approval`; the fallback is spec D7's
   (the owner's fine-grained token), measured the same way.
@@ -179,7 +187,9 @@ the identity is trusted: open a throwaway same-repo pull request into
 `develop` (a one-line change under `docs/`, branch
 `tmp/identity-oracle-<date>`) whose head is pushed by the App. Its runs
 must not be `action_required`; for the App, which is not on
-`REPOACH_ALLOWED_ACTORS`, they are expected `skipped`. No approval was
+`REPOACH_ALLOWED_ACTORS`, they are expected to run on `ubuntu-latest`
+(SP-FORK-CI-HOSTED-RUNNER, [security_posture.md](security_posture.md);
+before it they were `skipped`). No approval was
 given when `run_attempt` is `1` and `/approvals` answers an empty list.
 Write the identity, the sha, the run ids and the three fields in the
 spec's C1, then delete the throwaway pull request's branch.

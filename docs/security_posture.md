@@ -1,25 +1,35 @@
 # Security posture — CI supply chain & branch protection
 
 Closes **SP-CI-SUPPLY-CHAIN-HARDEN** G3 (documentation goal). G1 (pin every
-third-party action to an immutable commit SHA) and G2 (gate `ci.yml`'s
-PR-triggered job to the maintainer allowlist) are already implemented in the
+third-party action to an immutable commit SHA) and G2 (keep untrusted
+pull-request code off the self-hosted runner) are already implemented in the
 workflows themselves; this document records the residual-trust design, the
 compensating controls, and how the branch-protection gap the original spec
 described was closed server-side by GitHub rulesets.
 
-## Residual-trust design (unchanged — SP-CI-SUPPLY-CHAIN-HARDEN NG1)
+## Residual-trust design (SP-CI-SUPPLY-CHAIN-HARDEN NG1, amended by SP-FORK-CI-HOSTED-RUNNER)
 
-Pull-request CI runs on a **self-hosted runner**, chosen so the review-bot team
-could work without burning Anthropic quota (since #321 its chains lead with
-the metered Anthropic API). Untrusted PR code therefore executes on
-the maintainer's machine. Two controls contain that trust:
+Pull-request CI for a same-repository head uses the configured **self-hosted
+runner**, chosen so the review-bot team could work without burning Anthropic
+quota (since #321 its chains lead with the metered Anthropic API). A fork head
+is routed to GitHub-hosted `ubuntu-latest` even when a maintainer triggers the
+event, so the committed workflows send no fork code to the maintainer's machine
+(G2 states what that routing does not cover). NG1 kept
+every pull request on the self-hosted runner behind the actor gate;
+SP-FORK-CI-HOSTED-RUNNER amends it: an untrusted pull request is no longer
+skipped, it runs on a GitHub-hosted runner. Three controls contain the
+remaining trust:
 
-1. **Actor allowlist.** Every job that runs PR code — the `ci.yml` `test`
-   matrix and the `auto-review.yml` review / `auto_fix` jobs — is gated by
-   `contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)` on `pull_request`
-   events. A PR from any other actor does not execute code on the runner.
-   (`push` / `workflow_dispatch` on protected branches are already trusted.)
-2. **Environment-scoped secrets.** Provider keys live in the `bots`
+1. **Provenance routing.** The `ci.yml` and `shellcheck.yml` jobs select the
+   configured runner only when a `pull_request` head belongs to
+   `github.repository` and the actor is allowlisted, or is the configured
+   release identity for the same-repository `develop` to `main` PR. Every
+   other pull-request head selects `ubuntu-latest`. (`push` /
+   `workflow_dispatch` on protected branches are already trusted.)
+2. **Actor allowlist.** The self-hosted `auto-review.yml` jobs that retain
+   provider access remain gated by `REPOACH_ALLOWED_ACTORS`; later fork-path
+   slices separately close auto-fix and auto-merge surfaces.
+3. **Environment-scoped secrets.** Provider keys live in the `bots`
    GitHub Environment, not in repo-wide secrets, so they are only exposed to
    the jobs that declare `environment: bots`.
 
@@ -38,22 +48,39 @@ no mutable major tag remains. A tag-move supply-chain attack (repointing `@v4`
 upstream) therefore cannot alter what runs on the self-hosted runner — the SHA
 is immutable.
 
-## G2 — `ci.yml` actor gate (done)
+## G2 — `ci.yml` and `shellcheck.yml` provenance routing (done)
 
-`ci.yml`'s `test` job carries the same actor gate as the review workflow:
+Every CI job in `ci.yml` and the shellcheck job carry the provenance predicate
+directly in `runs-on`:
 
 ```yaml
-if: >-
-  github.event_name != 'pull_request'
-  || contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+runs-on: >-
+  ${{ (github.event_name != 'pull_request'
+      || (github.event.pull_request.head.repo.full_name == github.repository
+          && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+              || (github.actor == vars.REPOACH_MERGE_ACTOR
+                  && github.event.pull_request.head.ref == 'develop'
+                  && github.event.pull_request.base.ref == 'main'))))
+      && (vars.REPOACH_RUNNER || 'self-hosted')
+      || 'ubuntu-latest' }}
 ```
 
-so an untrusted actor cannot run PR code on the self-hosted runner through CI,
-matching `auto-review.yml`. The allowlist is sourced from the
-`REPOACH_ALLOWED_ACTORS` repository variable (see *Fork portability* below);
-the `'[]'` fallback is empty, so the workflows run no pull-request job
-until it is set. `tests/unit/test_ci_portability.py` locks the
-wiring so no workflow regresses to a hardcoded actor or runner.
+so the committed workflows never send a fork head to the self-hosted runner,
+even when the event actor is allowlisted. That is a property of these two files,
+not the boundary: a `pull_request` run reads its workflow from the pull request's
+merge ref, so a fork can edit `ci.yml` to `runs-on: self-hosted` and drop the
+predicate. Such a run starts only once a maintainer approves it: the repository
+holds every fork workflow run of an external contributor for approval
+(`gh api repos/repoachhq/repoach/actions/permissions/fork-pr-contributor-approval`
+answers `all_external_contributors`, read 2026-12-10). The routing therefore
+keeps a fork off the self-hosted runner only while that setting stands and no
+run carrying a workflow edit is approved. Nothing in this slice enforces
+either; S5 of the fork CI plan (no approval of a fork's workflow changes) is the
+slice that closes it. The allowlist is sourced from the
+`REPOACH_ALLOWED_ACTORS` repository variable (see *Fork portability* below),
+and the `'[]'` fallback remains fail-closed for self-hosted pull-request
+execution. `tests/unit/test_ci_portability.py` locks the wiring and simulates
+fork, same-repository, and release events.
 
 The maintainer's deny-list secret (`REPOACH_PERSONAL_DENYLIST`) reaches one step of
 `ci.yml`, `Pytest — fixture deny-list`, and that step runs on a `push` alone (the merged
@@ -64,26 +91,56 @@ masking misses (base64, reversed). Before a merge, `scripts/ci_local.sh` and
 deny-list file, and a pull request's own CI skips it.
 `test_no_pull_request_step_receives_the_denylist_secret` locks the guard.
 
+### Untrusted pull requests run, so they read no secret
+
+Owner decision (SP-FORK-CI-HOSTED-RUNNER): an untrusted pull request runs on a
+GitHub-hosted runner instead of being skipped. That covers a fork head and a
+same-repository head whose actor is outside `REPOACH_ALLOWED_ACTORS` (another
+write collaborator, a bot app). GitHub withholds repository secrets from a fork
+head and hands them to a same-repository head, so the rule is stated on the
+workflows, not on the provenance:
+
+- no step of `ci.yml` or `shellcheck.yml` that can run on a `pull_request` event
+  names the `secrets` context; a step may name it only behind an `if` that is, or
+  ends in `&&`, `github.event_name == 'push'`, with no `||`, and no workflow or
+  job `env` may carry one
+  (`tests/unit/test_ci_portability.py::test_no_step_reachable_from_a_pull_request_reads_a_secret`,
+  refusals in `test_a_secret_reachable_from_a_pull_request_is_named`);
+- both workflows grant `permissions: contents: read` and no job widens it
+  (`test_ci_and_shellcheck_declare_read_only_permissions`), so the run's token
+  writes nothing;
+- the five `runs-on` copies are one expression, the one quoted above
+  (`test_ci_and_shellcheck_runs_on_expressions_are_identical`,
+  `test_security_posture_quotes_the_trust_predicate_of_the_workflows`).
+
+Residual, unchanged by the routing: on a `pull_request` event GitHub reads the
+workflow file from the pull request, so a collaborator with write access can edit
+`ci.yml` on their own branch and name a repository secret there. Write access is
+therefore trust in the repository secrets, which is why the provider keys live in
+the `bots` Environment and these two workflows name one repository secret.
+The rule above keeps the committed workflows from handing a secret to the code a
+pull request brings (its tests, its `conftest.py`, its build backend).
+
 ## Fork portability — `REPOACH_RUNNER` and `REPOACH_ALLOWED_ACTORS`
 
 `.github/workflows/*` is bot-forbidden, so its trust boundary must be
 reconfigurable without editing the files. Two GitHub **repository variables**
 (Settings → Secrets and variables → Actions → Variables) carry the
 deployment-specific values. `REPOACH_RUNNER` falls back to `self-hosted`;
-`REPOACH_ALLOWED_ACTORS` is required: the workflows run no pull-request job
-until it is set:
+`REPOACH_ALLOWED_ACTORS` is required before any same-repository pull-request
+job may use the self-hosted runner:
 
 | Variable | Default when unset | Purpose |
 | --- | --- | --- |
-| `REPOACH_RUNNER` | `self-hosted` | Runner label every job targets. A fork on GitHub-hosted runners sets `ubuntu-latest`. |
+| `REPOACH_RUNNER` | `self-hosted` | Runner label for trusted same-repository pull-request jobs and protected-branch jobs. Fork pull requests are routed to `ubuntu-latest`. |
 | `REPOACH_REVIEW_RUNNER` | `REPOACH_RUNNER` | Runner label for the `review` and `auto_merge` jobs of `auto-review.yml` only, so reviews do not queue behind CI. `auto_fix` stays on `REPOACH_RUNNER`: it executes PR code. The review runner receives the `bots` provider keys and a `contents: write` token, so register it with only its own label (`--no-default-labels`) and never let it serve a job that runs PR code. |
-| `REPOACH_ALLOWED_ACTORS` | `[]` (required: the workflows run no pull-request job until it is set) | JSON array of logins allowed to run PR code on the runner. Each repository sets its own maintainers, e.g. `["alice","bob"]`. |
+| `REPOACH_ALLOWED_ACTORS` | `[]` (required for self-hosted pull-request execution) | JSON array of logins allowed to run same-repository PR code on the configured runner. Each repository sets its own maintainers, e.g. `["alice","bob"]`. |
 
 A forker's entire trust setup is therefore two variables in the GitHub UI — no
 workflow edits, which keeps the bot-forbidden files pristine. Set both together
-before enabling PR CI: an empty or wrong `REPOACH_ALLOWED_ACTORS` on a
-self-hosted runner would either lock the maintainer out or admit untrusted PR
-execution.
+before enabling trusted same-repository PR CI: an empty or wrong
+`REPOACH_ALLOWED_ACTORS` on a self-hosted runner locks out same-repository
+maintainer jobs, while fork pull requests remain on `ubuntu-latest`.
 
 ## H2 — branch protection: the gap, and how it was closed
 

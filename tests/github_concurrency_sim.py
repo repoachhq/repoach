@@ -3,8 +3,11 @@
 SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF (A1, AC5). It replays a list of
 events against one workflow and reports what each job did: ``completed``,
 ``skipped`` or ``cancelled`` (and whether it was cancelled while running).
-It implements only the semantics the spec assumes, and nothing about
-runners or steps:
+It implements only the semantics the spec assumes and nothing about
+steps. Of runners it knows one thing (SP-FORK-CI-HOSTED-RUNNER): the
+``runs-on`` of a job whose ``if`` held is rendered against the event and
+kept as the record's ``runner``; no runner is modelled beyond that label.
+The semantics:
 
 * a concurrency group holds at most one running and one pending item; a
   new item replaces the pending one (which is cancelled); with
@@ -30,7 +33,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -295,6 +298,7 @@ class JobRecord:
     run: int
     job: str
     result: str = "waiting"
+    runner: str | None = None
     started: float | None = None
     ended: float | None = None
     cancelled_running: bool = False
@@ -506,6 +510,8 @@ class Simulator:
                     record.result = "skipped"
                     progressed = True
                     continue
+                runner = render(job.get("runs-on"), ctx)
+                record.runner = None if runner is None else str(runner)
                 record.result = "queued"
                 concurrency = job.get("concurrency")
                 if concurrency is None:
@@ -593,16 +599,52 @@ def review_comment_event(
 
 
 def pull_request_event(
-    at: float, pr: int, *, action: str = "synchronize", actor: str = MAINTAINER
+    at: float,
+    pr: int,
+    *,
+    action: str = "synchronize",
+    actor: str = MAINTAINER,
+    head_repo: str | None = "repoachhq/repoach",
+    head_ref: str | None = None,
+    base_ref: str = "develop",
+    head_repo_object: Literal["present", "null", "absent"] = "present",
 ) -> SimEvent:
-    """A ``pull_request`` event on ``pr`` (a push is ``synchronize``)."""
+    """A ``pull_request`` event on ``pr`` (a push is ``synchronize``).
+
+    Args:
+        at: Time of the event, in seconds.
+        pr: Pull request number.
+        action: The ``pull_request`` action.
+        actor: Login that triggered the event.
+        head_repo: ``full_name`` of the head repository object.
+        head_ref: Head branch; ``feat/pr-<pr>`` when omitted.
+        base_ref: Base branch.
+        head_repo_object: ``present`` puts ``{"full_name": head_repo}`` under
+            ``head.repo``; ``null`` sets ``head.repo`` to ``None``, the event
+            of a deleted fork; ``absent`` leaves the ``repo`` key out of
+            ``head``. ``head_repo`` is unused in the last two.
+
+    Returns:
+        The event.
+    """
+    resolved_head_ref = head_ref or f"feat/pr-{pr}"
+    head: dict[str, Any] = {"ref": resolved_head_ref}
+    if head_repo_object == "present":
+        head["repo"] = {"full_name": head_repo}
+    elif head_repo_object == "null":
+        head["repo"] = None
     return SimEvent(
         at=at,
         event_name="pull_request",
         actor=actor,
         payload={
             "action": action,
-            "pull_request": {"number": pr, "draft": False, "head": {"ref": f"feat/pr-{pr}"}},
+            "pull_request": {
+                "number": pr,
+                "draft": False,
+                "head": head,
+                "base": {"ref": base_ref},
+            },
         },
     )
 

@@ -390,7 +390,7 @@ credential and the variables of the chosen identity, D8) and the oracle's comman
 
 ```python
 # tests/unit/test_ci_admits_the_release_head.py (tree judge: reads the YAML from the repository root)
-def test_every_pull_request_job_admits_the_configured_identity_on_the_same_repo_develop_head_into_main() -> None: ...
+def test_runs_on_names_every_alternative_of_d1() -> None: ...  # renamed by SP-FORK-CI-HOSTED-RUNNER from test_every_pull_request_job_admits_the_configured_identity_on_the_same_repo_develop_head_into_main: it checks presence in `runs-on`, not grouping
 def test_no_other_actor_is_admitted() -> None: ...          # exactly three `||` alternatives; no literal `[bot]` login anywhere in an `if`
 def test_the_branch_literals_match_the_config() -> None: ...  # 'develop' == [repoach].integration_branch; 'main' == the release branch named in docs/releasing.md
 def test_only_the_two_merge_steps_use_the_merge_token() -> None: ...  # the merge token appears as GH_TOKEN of exactly those steps; every other GH_TOKEN is secrets.GITHUB_TOKEN

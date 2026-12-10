@@ -17,6 +17,7 @@ pytest = [
   "tests/unit/test_arch_graph.py",
   "tests/unit/test_child_pytest_basetemp.py",
   "tests/unit/test_ci_admits_the_release_head.py",
+  "tests/unit/test_ci_portability.py",
   "tests/unit/test_ci_review.py",
   "tests/unit/test_claude_hooks.py",
   "tests/unit/test_claude_md_integration_flag.py",

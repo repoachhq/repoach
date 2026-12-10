@@ -17,27 +17,21 @@ concurrency:
   group: shellcheck-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   shellcheck:
     name: ShellCheck (warning-level)
-    # Untrusted PR code is checked out on a self-hosted runner: gate
-    # pull_request events to the maintainer allowlist (push /
-    # workflow_dispatch on the protected branches are already
-    # trusted). ShellCheck only parses the scripts — nothing from the
-    # PR executes — so this is consistency + defence in depth, the
-    # same guard ci.yml and auto-review.yml carry. Extend the
-    # fromJSON list as collaborators are added. The third alternative
-    # admits the configured merge identity on this repository's
-    # develop → main pull request only, as in ci.yml
-    # (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D1).
-    if: >-
-      github.event_name != 'pull_request'
-      || contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-      || (github.actor == vars.REPOACH_MERGE_ACTOR
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && github.event.pull_request.head.ref == 'develop'
-          && github.event.pull_request.base.ref == 'main')
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request'
+          || (github.event.pull_request.head.repo.full_name == github.repository
+              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+                  || (github.actor == vars.REPOACH_MERGE_ACTOR
+                      && github.event.pull_request.head.ref == 'develop'
+                      && github.event.pull_request.base.ref == 'main'))))
+          && (vars.REPOACH_RUNNER || 'self-hosted')
+          || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 

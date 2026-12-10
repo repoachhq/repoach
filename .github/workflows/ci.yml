@@ -15,6 +15,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 # SP-CONFIG-ENV-ANCHOR made llm_proxy_base_url fail-loud: Settings now
 # refuses to default to a wrong proxy, so every environment must anchor
 # the value. CI checks out no .env, so it is anchored here for the whole
@@ -32,16 +35,26 @@ jobs:
   # and reason; every step of the other jobs but Selection is gated on
   # its own job_<id>, so an unaffected job still runs, still expands its
   # matrix and concludes success under the name repoach requires.
+  #
+  # SP-FORK-CI-HOSTED-RUNNER: the runs-on of gate, test, wheel-build and
+  # wheel-smoke is one trust predicate. A pull request reaches the
+  # configured runner only from this repository and from an allowlisted
+  # actor, or from the merge identity on the develop to main release pull
+  # request; every other pull request runs on ubuntu-latest. This holds
+  # for the workflow as committed: a pull request run reads this file
+  # from its own merge ref. Rationale and that limit in
+  # docs/security_posture.md, G2.
   gate:
     name: gate
-    if: >-
-      github.event_name != 'pull_request'
-      || contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-      || (github.actor == vars.REPOACH_MERGE_ACTOR
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && github.event.pull_request.head.ref == 'develop'
-          && github.event.pull_request.base.ref == 'main')
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request'
+          || (github.event.pull_request.head.repo.full_name == github.repository
+              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+                  || (github.actor == vars.REPOACH_MERGE_ACTOR
+                      && github.event.pull_request.head.ref == 'develop'
+                      && github.event.pull_request.base.ref == 'main'))))
+          && (vars.REPOACH_RUNNER || 'self-hosted')
+          || 'ubuntu-latest' }}
     env:
       CI_BASE_BRANCH: ${{ github.base_ref || github.ref_name }}
     outputs:
@@ -110,23 +123,16 @@ jobs:
 
   test:
     name: Test suite (Python ${{ matrix.python-version }})
-    # Untrusted PR code runs on a self-hosted runner: gate pull_request
-    # events to the maintainer allowlist (push / workflow_dispatch on the
-    # protected branches are already trusted). Extend the fromJSON list
-    # as collaborators are added — mirrors auto-review.yml. The third
-    # alternative, the same on gate, test and wheel-build, admits the
-    # configured merge identity on this repository's develop → main pull
-    # request only: that head is develop, already run here as a push
-    # (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D1).
-    if: >-
-      github.event_name != 'pull_request'
-      || contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-      || (github.actor == vars.REPOACH_MERGE_ACTOR
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && github.event.pull_request.head.ref == 'develop'
-          && github.event.pull_request.base.ref == 'main')
     needs: gate
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request'
+          || (github.event.pull_request.head.repo.full_name == github.repository
+              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+                  || (github.actor == vars.REPOACH_MERGE_ACTOR
+                      && github.event.pull_request.head.ref == 'develop'
+                      && github.event.pull_request.base.ref == 'main'))))
+          && (vars.REPOACH_RUNNER || 'self-hosted')
+          || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -268,15 +274,16 @@ jobs:
 
   wheel-build:
     name: wheel-build
-    if: >-
-      github.event_name != 'pull_request'
-      || contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-      || (github.actor == vars.REPOACH_MERGE_ACTOR
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && github.event.pull_request.head.ref == 'develop'
-          && github.event.pull_request.base.ref == 'main')
     needs: gate
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request'
+          || (github.event.pull_request.head.repo.full_name == github.repository
+              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+                  || (github.actor == vars.REPOACH_MERGE_ACTOR
+                      && github.event.pull_request.head.ref == 'develop'
+                      && github.event.pull_request.base.ref == 'main'))))
+          && (vars.REPOACH_RUNNER || 'self-hosted')
+          || 'ubuntu-latest' }}
     steps:
       - name: Selection
         env:
@@ -329,7 +336,15 @@ jobs:
   wheel-smoke:
     name: wheel-smoke (${{ matrix.python-version }})
     needs: [gate, wheel-build]
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request'
+          || (github.event.pull_request.head.repo.full_name == github.repository
+              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+                  || (github.actor == vars.REPOACH_MERGE_ACTOR
+                      && github.event.pull_request.head.ref == 'develop'
+                      && github.event.pull_request.base.ref == 'main'))))
+          && (vars.REPOACH_RUNNER || 'self-hosted')
+          || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
