@@ -151,6 +151,9 @@ class MergeFacts(BaseModel):
             default: facts nobody read the threads for refuse the merge
             (fail closed), and :func:`decide_at_head
             <repoach.review.auto_merge.decide_at_head>` always reads them.
+        cross_repository: Whether the pull request head is hosted in a fork.
+        fork_protected_paths_checked: Whether a fork diff was read and checked
+            for protected `.github/**` paths.
 
     Read-only properties derived from ``spec_rows`` (the one source; the
     gate JSON prints them, its documented ``spec_acceptance`` shape, and
@@ -194,7 +197,8 @@ class MergeFacts(BaseModel):
     spec_recompute_failure: str = ""
     spec_rows: list[SpecCoverage] = []
     open_threads: OpenThreads = Field(default_factory=lambda: OpenThreads(read=False))
-    fork_protected_paths_checked: bool = True
+    cross_repository: bool = False
+    fork_protected_paths_checked: bool = False
     fork_protected_paths_touched: list[str] = Field(default_factory=list)
     fork_diff_error: str = ""
 
@@ -354,14 +358,15 @@ def compute_merge_decision(facts: MergeFacts) -> MergeDecision:
             f"{len(facts.blocking_unverified)} unverified blocking finding(s): "
             f"{'; '.join(facts.blocking_unverified)}"
         )
-    if not facts.fork_protected_paths_checked:
-        detail = facts.fork_diff_error or "cannot verify .github/** freeze"
-        reasons.append(f"fork pull request diff unreadable: {detail}")
-    if facts.fork_protected_paths_touched:
-        reasons.append(
-            "fork pull request modifies protected path(s): "
-            + ", ".join(facts.fork_protected_paths_touched)
-        )
+    if facts.cross_repository:
+        if not facts.fork_protected_paths_checked:
+            detail = facts.fork_diff_error or "cannot verify .github/** freeze"
+            reasons.append(f"fork pull request diff unreadable: {detail}")
+        if facts.fork_protected_paths_touched:
+            reasons.append(
+                "fork pull request modifies protected path(s): "
+                + ", ".join(facts.fork_protected_paths_touched)
+            )
     threads_refusal = facts.open_threads.refusal()
     if threads_refusal is not None:
         reasons.append(threads_refusal)

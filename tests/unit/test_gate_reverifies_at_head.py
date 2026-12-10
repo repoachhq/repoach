@@ -154,7 +154,15 @@ def _ci(monkeypatch: pytest.MonkeyPatch, *, green: bool) -> None:
 @pytest.fixture
 def gate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[..., GateEvaluation]:
     """Return a runner of the real gate at a head, with CI green and the head verified."""
-    monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: None)
+    pull_request = PullRequest(
+        number=7,
+        state="open",
+        head_sha="head-from-metadata",
+        head_ref="feat/x",
+        base_ref="main",
+        is_cross_repository=False,
+    )
+    monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: pull_request)
     monkeypatch.delenv("REPOACH_REFUTER_MAX_JUDGED", raising=False)
 
     def _run(

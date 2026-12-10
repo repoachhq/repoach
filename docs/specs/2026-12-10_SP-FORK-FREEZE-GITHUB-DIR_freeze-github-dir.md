@@ -40,6 +40,10 @@ block their `.github/**` changes.
 - Fail closed for a fork when `forge.diff` raises `ForgeError`, naming the
   protected paths when a path is found and naming the unreadable-diff reason
   when the diff cannot be read.
+- Treat unreadable pull request metadata as an unverified fork context so the
+  `.github/**` freeze cannot be skipped.
+- Fail closed when a fork diff has no `diff --git` header, including an empty
+  or truncated diff response.
 
 ## Non-goals
 
@@ -56,17 +60,20 @@ normalized paths that touch `.github/`, in input order. Diff path extraction
 keeps both sides of `diff --git a/<old> b/<new>`; the existing post-image-only
 `diff_files` contract remains unchanged for its other callers.
 
-`MergeFacts` carries defaulted fields for whether the fork freeze was checked,
-which protected paths were found, and why the diff was unreadable. Existing
-fact constructors remain valid. `compute_merge_decision` refuses an unchecked
-fork freeze or any protected path and includes the relevant file names in its
-reasons.
+`MergeFacts` carries the fork context, whether the fork freeze was checked,
+which protected paths were found, and why the diff was unreadable. The default
+freeze state is unchecked; `compute_merge_decision` applies it to fork facts
+and refuses an unchecked fork freeze or any protected path, including facts
+constructed outside the auto-merge path.
 
 ## Acceptance Criteria
 
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_touching_github_workflow_or_affected_table_is_refused`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_renaming_or_deleting_under_github_is_refused`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_with_unreadable_diff_fails_closed`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_missing_pr_metadata_fails_closed_for_fork_freeze`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_with_headerless_diff_fails_closed`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_pure_gate_refuses_unchecked_fork_facts`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_outside_github_is_admitted`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_same_repo_pr_touching_github_is_not_refused_by_fork_freeze`
 

@@ -545,6 +545,8 @@ def _read_fork_protected_paths(forge: Forge, pr_number: int) -> tuple[bool, list
     """Read and inspect a fork diff from the trusted forge boundary."""
     try:
         diff = forge.diff(pr_number)
+        if not any(line.startswith("diff --git ") for line in diff.text.splitlines()):
+            return False, [], "diff contains no diff --git headers"
         paths = diff_touched_paths(diff.text)
     except ForgeError as exc:
         detail = str(exc).strip()[:200] or "forge returned no diagnostic"
@@ -759,7 +761,6 @@ def decide_at_head(
     forge: Forge,
     db: Path,
     ci_green: bool,
-    cross_repository: bool = False,
     repo_root: Path | None = None,
     head_sha: str | None = None,
     gates_config: GatesConfig | None = None,
@@ -768,6 +769,7 @@ def decide_at_head(
     head_tree: bool = False,
     base_ref: str | None = None,
     budget: RefuterBudget | None = None,
+    cross_repository: bool = False,
 ) -> tuple[str, MergeFacts, MergeDecision]:
     """Resolve the head, re-verify the ledger there, and decide.
 
@@ -897,6 +899,8 @@ def decide_at_head(
             "reverify_reasons": reverified.reasons(),
             "reverify_line": reverified.summary_line(),
             "spec_recompute_failure": recompute_failure,
+            "cross_repository": cross_repository,
+            "fork_protected_paths_checked": not cross_repository,
         }
     )
     if cross_repository:
@@ -1018,6 +1022,8 @@ def evaluate_merge_gate(
 
     pr = _pull_request_or_none(forge, pr_number)
     head_ref = pr.head_ref if pr is not None else ""
+    cross_repository = pr is None or pr.is_cross_repository
+    fork_freeze_context_known = pr is not None
 
     if pr is not None and pr.state == "merged":
         reason = f"{OUTCOME_ALREADY_MERGED}: #{pr_number} is already merged into {pr.base_ref!r}"
@@ -1048,7 +1054,7 @@ def evaluate_merge_gate(
         forge,
         pr_number,
         head_ref,
-        cross_repository=pr is not None and pr.is_cross_repository,
+        cross_repository=cross_repository,
         repo_root=repo_root or Path.cwd(),
         sleep=sleep,
     )
@@ -1107,7 +1113,7 @@ def evaluate_merge_gate(
                 forge=forge,
                 db=db,
                 ci_green=ci_gate.green,
-                cross_repository=pr is not None and pr.is_cross_repository,
+                cross_repository=cross_repository and fork_freeze_context_known,
                 repo_root=tree.root,
                 head_sha=verified_head,
                 gates_config=load_gates_config(checkout),
@@ -1124,11 +1130,20 @@ def evaluate_merge_gate(
             forge=forge,
             db=db,
             ci_green=ci_gate.green,
-            cross_repository=pr is not None and pr.is_cross_repository,
+            cross_repository=cross_repository and fork_freeze_context_known,
             repo_root=repo_root,
             head_sha=verified_head,
             judge_factory=judge_factory,
         )
+    if pr is None:
+        facts = facts.model_copy(
+            update={
+                "cross_repository": True,
+                "fork_protected_paths_checked": False,
+                "fork_diff_error": "pull request metadata unavailable",
+            }
+        )
+        decision = compute_merge_decision(facts)
     _log.info(
         "auto_merge.gate_evaluated",
         pr_number=pr_number,
@@ -1145,7 +1160,9 @@ def evaluate_merge_gate(
         decision=decision,
         pull_request=pr,
         tree=tree_kind,
-        read_changed_files=lambda: diff_files(forge.diff(pr_number).text),
+        read_changed_files=(
+            (lambda: diff_files(forge.diff(pr_number).text)) if pr is not None else None
+        ),
         open_threads=facts.open_threads,
         ledger=ledger,
     )
