@@ -54,6 +54,13 @@ def _workflow_files() -> list[Path]:
 def test_every_runs_on_is_the_configurable_runner(path: Path) -> None:
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     for job_id, job in workflow["jobs"].items():
+        if path.name in {"ci.yml", "shellcheck.yml"}:
+            assert (
+                "github.event.pull_request.head.repo.full_name == github.repository"
+                in job["runs-on"]
+            )
+            assert "ubuntu-latest" in job["runs-on"]
+            continue
         if (path.name, job_id) in _GITHUB_HOSTED:
             assert job["runs-on"] == "ubuntu-latest"
             continue
@@ -97,31 +104,76 @@ def test_actor_gates_source_the_allowlist_variable() -> None:
 
 
 _CI_JOBS = {"gate", "test", "wheel-build", "wheel-smoke"}
+_REPOSITORY = "repoachhq/repoach"
+_FORK = "outside/repoach"
 _NOT_ALLOWED = "outside-contributor"
+_RUNNER_VARIABLES = {
+    "REPOACH_ALLOWED_ACTORS": f'["{MAINTAINER}"]',
+    "REPOACH_MERGE_ACTOR": "repoach-merge[bot]",
+    "REPOACH_RUNNER": "trusted-self-hosted",
+}
 
 
 def _ci_results(event: SimEvent) -> dict[str, str]:
-    records = Simulator.from_file(_WORKFLOW_DIR / "ci.yml").run([event])
+    records = Simulator.from_file(
+        _WORKFLOW_DIR / "ci.yml", variables=_RUNNER_VARIABLES, repository=_REPOSITORY
+    ).run([event])
     return {r.job: r.result for r in records}
 
 
-def test_ci_runs_an_allowed_actors_pull_request() -> None:
-    """SP-SCRUB-PERSONAL-DATA-AT-HEAD D2: the allow-list admits its actor; every gated job runs."""
-    results = _ci_results(pull_request_event(0, 1, actor=MAINTAINER))
-    assert set(results) == _CI_JOBS
-    assert set(results.values()) == {"success"}
+def _runners(path: str, event: SimEvent) -> dict[str, str | None]:
+    records = Simulator.from_file(
+        _WORKFLOW_DIR / path, variables=_RUNNER_VARIABLES, repository=_REPOSITORY
+    ).run([event])
+    return {record.job: record.runner for record in records}
 
 
-def test_ci_skips_a_non_allowed_actors_pull_request_from_the_gate_on() -> None:
-    """The actor clause of ``gate`` itself skips an actor outside the allow-list, not only its dependants."""
-    results = _ci_results(pull_request_event(0, 1, actor=_NOT_ALLOWED))
-    assert results == dict.fromkeys(_CI_JOBS, "skipped")
+def test_fork_pr_routes_every_ci_and_shellcheck_job_to_ubuntu_latest() -> None:
+    event = pull_request_event(0, 1, actor=_NOT_ALLOWED, head_repo=_FORK)
+    assert _runners("ci.yml", event) == dict.fromkeys(_CI_JOBS, "ubuntu-latest")
+    assert _runners("shellcheck.yml", event) == {"shellcheck": "ubuntu-latest"}
 
 
-def test_ci_runs_a_push_whoever_pushed() -> None:
-    """A push is trusted by its branch protection: the allow-list does not apply to it."""
+def test_maintainer_event_on_fork_pr_routes_to_ubuntu_latest() -> None:
+    event = pull_request_event(0, 1, actor=MAINTAINER, head_repo=_FORK)
+    assert _runners("ci.yml", event) == dict.fromkeys(_CI_JOBS, "ubuntu-latest")
+    assert _runners("shellcheck.yml", event) == {"shellcheck": "ubuntu-latest"}
+
+
+def test_same_repo_allowed_pr_and_release_pr_and_push_route_to_configured_runner() -> None:
+    allowed_pr = pull_request_event(0, 1, actor=MAINTAINER)
+    release_pr = pull_request_event(
+        0,
+        2,
+        actor="repoach-merge[bot]",
+        head_ref="develop",
+        base_ref="main",
+    )
     push = SimEvent(
         at=0, event_name="push", actor=_NOT_ALLOWED, payload={"ref": "refs/heads/develop"}
     )
-    results = _ci_results(push)
+    expected_ci = dict.fromkeys(_CI_JOBS, "trusted-self-hosted")
+    assert _runners("ci.yml", allowed_pr) == expected_ci
+    assert _runners("shellcheck.yml", allowed_pr) == {"shellcheck": "trusted-self-hosted"}
+    assert _runners("ci.yml", release_pr) == expected_ci
+    assert _runners("shellcheck.yml", release_pr) == {"shellcheck": "trusted-self-hosted"}
+    assert _runners("ci.yml", push) == expected_ci
+    assert _runners("shellcheck.yml", push) == {"shellcheck": "trusted-self-hosted"}
+
+
+def test_no_job_runs_on_reads_needs_outputs() -> None:
+    for path in ("ci.yml", "shellcheck.yml"):
+        workflow = yaml.safe_load((_WORKFLOW_DIR / path).read_text(encoding="utf-8"))
+        for job in workflow["jobs"].values():
+            assert "needs." not in str(job["runs-on"])
+
+
+def test_ci_and_shellcheck_declare_read_only_permissions() -> None:
+    for path in ("ci.yml", "shellcheck.yml"):
+        workflow = yaml.safe_load((_WORKFLOW_DIR / path).read_text(encoding="utf-8"))
+        assert workflow["permissions"] == {"contents": "read"}
+
+
+def test_fork_event_still_runs_every_ci_job() -> None:
+    results = _ci_results(pull_request_event(0, 1, actor=_NOT_ALLOWED, head_repo=_FORK))
     assert results == dict.fromkeys(_CI_JOBS, "success")

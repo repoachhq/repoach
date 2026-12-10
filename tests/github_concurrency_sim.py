@@ -295,6 +295,7 @@ class JobRecord:
     run: int
     job: str
     result: str = "waiting"
+    runner: str | None = None
     started: float | None = None
     ended: float | None = None
     cancelled_running: bool = False
@@ -506,6 +507,8 @@ class Simulator:
                     record.result = "skipped"
                     progressed = True
                     continue
+                runner = render(job.get("runs-on"), ctx)
+                record.runner = None if runner is None else str(runner)
                 record.result = "queued"
                 concurrency = job.get("concurrency")
                 if concurrency is None:
@@ -593,16 +596,29 @@ def review_comment_event(
 
 
 def pull_request_event(
-    at: float, pr: int, *, action: str = "synchronize", actor: str = MAINTAINER
+    at: float,
+    pr: int,
+    *,
+    action: str = "synchronize",
+    actor: str = MAINTAINER,
+    head_repo: str | None = "repoachhq/repoach",
+    head_ref: str | None = None,
+    base_ref: str = "develop",
 ) -> SimEvent:
     """A ``pull_request`` event on ``pr`` (a push is ``synchronize``)."""
+    resolved_head_ref = head_ref or f"feat/pr-{pr}"
     return SimEvent(
         at=at,
         event_name="pull_request",
         actor=actor,
         payload={
             "action": action,
-            "pull_request": {"number": pr, "draft": False, "head": {"ref": f"feat/pr-{pr}"}},
+            "pull_request": {
+                "number": pr,
+                "draft": False,
+                "head": {"ref": resolved_head_ref, "repo": {"full_name": head_repo}},
+                "base": {"ref": base_ref},
+            },
         },
     )
 

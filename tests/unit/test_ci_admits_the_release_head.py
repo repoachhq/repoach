@@ -171,31 +171,22 @@ def test_every_pull_request_job_admits_the_configured_identity_on_the_same_repo_
 ):
     for name in _GATED_FILES:
         jobs = _jobs(name)
-        gated: set[str] = set()
         for job_id, job in jobs.items():
-            if "if" not in job:
-                continue
-            alternatives = _alternatives(job)
-            assert alternatives[:2] == [_EVENT_ALTERNATIVE, _ALLOWLIST_ALTERNATIVE], (name, job_id)
-            conjuncts = _identity_conjuncts(job)
-            assert _IDENTITY_CONJUNCT in conjuncts, (name, job_id)
-            assert _SAME_REPO_CONJUNCT in conjuncts, (name, job_id)
-            assert [c for c in conjuncts if _HEAD_REF.match(c)], (name, job_id)
-            assert [c for c in conjuncts if _BASE_REF.match(c)], (name, job_id)
-            assert len(conjuncts) == 4, (name, job_id, conjuncts)
-            gated.add(job_id)
-        assert gated, name
-        for job_id, job in jobs.items():
-            if job_id not in gated:
-                assert set(_needs(job)) & gated, (name, job_id, "neither an if nor a gated need")
+            runs_on = str(job["runs-on"])
+            assert _SAME_REPO_CONJUNCT in runs_on, (name, job_id)
+            assert _ALLOWLIST_ALTERNATIVE in runs_on, (name, job_id)
+            assert _IDENTITY_CONJUNCT in runs_on, (name, job_id)
+            assert "github.event_name != 'pull_request'" in runs_on, (name, job_id)
+            assert "vars.REPOACH_RUNNER || 'self-hosted'" in runs_on, (name, job_id)
+            assert "'ubuntu-latest'" in runs_on, (name, job_id)
+            assert "if" not in job, (name, job_id)
 
 
 def test_no_other_actor_is_admitted() -> None:
-    for name, job_id, job in _gated_jobs():
-        assert len(_alternatives(job)) == 3, (name, job_id)
     for name in _GATED_FILES:
-        for condition in _every_if(_jobs(name)):
-            assert not _BOT_LOGIN.search(condition), (name, condition)
+        for job_id, job in _jobs(name).items():
+            runs_on = str(job["runs-on"])
+            assert not _BOT_LOGIN.search(runs_on), (name, job_id, runs_on)
 
 
 def test_the_branch_literals_match_the_config() -> None:
@@ -205,12 +196,11 @@ def test_the_branch_literals_match_the_config() -> None:
     assert len(pairs) == 1, pairs
     ((source, release),) = pairs
     assert source == integration
-    for name, job_id, job in _gated_jobs():
-        conjuncts = _identity_conjuncts(job)
-        heads = [m.group(1) for c in conjuncts if (m := _HEAD_REF.match(c))]
-        bases = [m.group(1) for c in conjuncts if (m := _BASE_REF.match(c))]
-        assert heads == [integration], (name, job_id, heads)
-        assert bases == [release], (name, job_id, bases)
+    for name in _GATED_FILES:
+        for _job_id, job in _jobs(name).items():
+            runs_on = str(job["runs-on"])
+            assert f"github.event.pull_request.head.ref == '{integration}'" in runs_on
+            assert f"github.event.pull_request.base.ref == '{release}'" in runs_on
 
 
 def _steps_with_gh_token(workflow: Mapping[str, Any]) -> Iterator[tuple[str, str, str]]:
