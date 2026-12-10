@@ -207,6 +207,24 @@ def _runners(
     return {record.job: record.runner for record in records}
 
 
+def test_sim_records_none_runner_when_runs_on_is_absent() -> None:
+    workflow = {"jobs": {"probe": {}}}
+
+    (record,) = Simulator(workflow).run([pull_request_event(0, 1)])
+
+    assert record.result == "success"
+    assert record.runner is None
+
+
+def test_sim_records_literal_runs_on() -> None:
+    workflow = {"jobs": {"probe": {"runs-on": "ubuntu-latest"}}}
+
+    (record,) = Simulator(workflow).run([pull_request_event(0, 1)])
+
+    assert record.result == "success"
+    assert record.runner == "ubuntu-latest"
+
+
 def _assert_every_job_runs_on(
     runner: str, event: SimEvent, variables: dict[str, str] | None = None
 ) -> None:
