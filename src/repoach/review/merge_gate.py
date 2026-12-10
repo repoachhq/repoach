@@ -154,6 +154,10 @@ class MergeFacts(BaseModel):
         cross_repository: Whether the pull request head is hosted in a fork.
         fork_protected_paths_checked: Whether a fork diff was read and checked
             for protected `.github/**` paths.
+        fork_protected_paths_touched: Protected paths found in the fork diff,
+            in first-seen order.
+        fork_diff_error: Why the fork diff could not be trusted, empty when
+            it was read and matched the verified head.
 
     Read-only properties derived from ``spec_rows`` (the one source; the
     gate JSON prints them, its documented ``spec_acceptance`` shape, and
@@ -280,8 +284,8 @@ def fork_forbidden_paths(files: Sequence[str]) -> list[str]:
     """Return unique normalized paths that touch the protected `.github/` tree.
 
     Args:
-        files: Repository-relative paths, optionally still carrying one
-            ``a/`` or ``b/`` diff prefix.
+        files: Repository-relative paths. ``diff_touched_paths`` has already
+            removed the ``a/`` and ``b/`` diff prefixes.
 
     Returns:
         Protected paths in first-seen order, with POSIX separators and
@@ -303,8 +307,6 @@ def fork_forbidden_paths(files: Sequence[str]) -> list[str]:
 def _normalize_fork_path(raw_path: str) -> str:
     """Normalize a diff path as a repository-relative POSIX path."""
     path = raw_path.replace("\\", "/")
-    if path.startswith("a/") or path.startswith("b/"):
-        path = path[2:]
     components: list[str] = []
     for component in path.split("/"):
         if component in {"", "."}:

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from repoach.forge.protocol import diff_touched_paths
 from repoach.review.diff_scoper import ScopedDiff
 from repoach.review.findings import (
     ClaimType,
@@ -28,6 +29,7 @@ from repoach.review.findings_bridge import record_oversized_findings
 from repoach.review.merge_gate import (
     _JUDGED_TYPES,
     MergeFacts,
+    _normalize_fork_path,
     compute_merge_decision,
     fork_forbidden_paths,
     gather_merge_facts,
@@ -70,12 +72,52 @@ def test_decision_merges_when_all_green() -> None:
 def test_fork_forbidden_paths_normalizes_and_deduplicates_diff_paths() -> None:
     assert fork_forbidden_paths(
         [
-            "a/.github/./workflows/ci.yml",
-            "b/.github/workflows/ci.yml",
+            ".github/./workflows/ci.yml",
+            ".github/workflows/ci.yml",
             ".github/../.github/affected-jobs.toml",
             "docs/readme.md",
         ]
     ) == [".github/workflows/ci.yml", ".github/affected-jobs.toml"]
+
+
+def test_diff_touched_paths_rejects_malformed_header() -> None:
+    with pytest.raises(ValueError, match="malformed diff header"):
+        diff_touched_paths("diff --git a/x\n")
+
+
+def test_diff_touched_paths_rejects_headerless_text() -> None:
+    with pytest.raises(ValueError, match="no diff --git headers"):
+        diff_touched_paths("not a unified diff\n")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "diff --git old/path b/new/path",
+        "diff --git a/old/path new/path",
+    ],
+)
+def test_diff_touched_paths_requires_both_diff_prefixes(header: str) -> None:
+    with pytest.raises(ValueError, match="lacks a/ and b/"):
+        diff_touched_paths(header)
+
+
+def test_diff_touched_paths_parses_quoted_paths_with_spaces() -> None:
+    assert diff_touched_paths('diff --git "a/old name.txt" "b/new name.txt"\n') == [
+        "old name.txt",
+        "new name.txt",
+    ]
+
+
+def test_diff_touched_paths_returns_both_sides_of_rename() -> None:
+    assert diff_touched_paths("diff --git a/old.txt b/new.txt\n") == [
+        "old.txt",
+        "new.txt",
+    ]
+
+
+def test_normalize_fork_path_keeps_a_as_a_real_first_level_directory() -> None:
+    assert _normalize_fork_path("a/.github/workflows/ci.yml") == "a/.github/workflows/ci.yml"
 
 
 def test_decision_blocks_on_each_condition() -> None:

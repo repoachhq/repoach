@@ -1023,12 +1023,15 @@ def diff_touched_paths(text: str) -> list[str]:
 
     Raises:
         ValueError: A ``diff --git`` header is not complete or does not carry
-            the expected ``a/`` and ``b/`` prefixes.
+            the expected ``a/`` and ``b/`` prefixes, or the text has no
+            ``diff --git`` header.
     """
     paths: list[str] = []
+    found_header = False
     for line in text.splitlines():
         if not line.startswith("diff --git "):
             continue
+        found_header = True
         fields = shlex.split(line)
         if len(fields) != 4 or fields[:2] != ["diff", "--git"]:
             raise ValueError(f"malformed diff header: {line[:200]}")
@@ -1036,6 +1039,8 @@ def diff_touched_paths(text: str) -> list[str]:
         if not old_path.startswith("a/") or not new_path.startswith("b/"):
             raise ValueError(f"diff header lacks a/ and b/ paths: {line[:200]}")
         paths.extend((old_path[2:], new_path[2:]))
+    if not found_header:
+        raise ValueError("diff contains no diff --git headers")
     return paths
 
 

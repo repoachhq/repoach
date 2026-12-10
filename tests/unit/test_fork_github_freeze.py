@@ -20,6 +20,7 @@ class _DiffForge:
     def __init__(self, diff: str | ForgeError) -> None:
         self._diff = diff
         self.diff_calls = 0
+        self.head_calls = 0
 
     def diff(self, number: int) -> Diff:
         """Return the configured diff or raise its configured forge error."""
@@ -27,6 +28,11 @@ class _DiffForge:
         if isinstance(self._diff, ForgeError):
             raise self._diff
         return Diff(text=self._diff)
+
+    def head_sha(self, number: int) -> str:
+        """Return the head the diff is expected to describe."""
+        self.head_calls += 1
+        return _HEAD
 
     def unresolved_threads(self, number: int) -> list[object]:
         """Report no open review threads."""
@@ -150,6 +156,35 @@ def test_fork_pr_with_headerless_diff_fails_closed(tmp_path: Path) -> None:
     assert decision.merge is False
     assert facts.fork_protected_paths_checked is False
     assert any("no diff --git headers" in reason for reason in decision.reasons)
+
+
+def test_fork_pr_with_malformed_diff_header_fails_closed(tmp_path: Path) -> None:
+    forge = _DiffForge("diff --git a/x\n")
+
+    _, facts, decision = _decide(tmp_path, forge, cross_repository=True)
+
+    assert decision.merge is False
+    assert facts.fork_protected_paths_checked is False
+    assert any("malformed diff header" in reason for reason in decision.reasons)
+
+
+class _HeadChangesAfterDiffForge(_DiffForge):
+    """Forge whose head changes between the diff read and the decision."""
+
+    def head_sha(self, number: int) -> str:
+        """Expose a new head when the protected-path reader re-checks it."""
+        self.head_calls += 1
+        return "new_head_sha"
+
+
+def test_fork_pr_head_change_between_diff_and_decision_is_refused(tmp_path: Path) -> None:
+    forge = _HeadChangesAfterDiffForge(_diff("diff --git a/src/feature.py b/src/feature.py"))
+
+    _, facts, decision = _decide(tmp_path, forge, cross_repository=True)
+
+    assert decision.merge is False
+    assert facts.fork_protected_paths_checked is False
+    assert any("head changed while reading fork diff" in reason for reason in decision.reasons)
 
 
 def test_pure_gate_refuses_unchecked_fork_facts() -> None:

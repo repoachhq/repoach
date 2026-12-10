@@ -23,8 +23,9 @@ constraints: {}
 
 A fork pull request must not be able to change the workflow, affected-job
 table, or another file under `.github/` and then reach the pure merge gate.
-The gate therefore verifies the diff from the trusted checkout and refuses
-the fork when it cannot prove that the protected directory was untouched.
+The gate therefore verifies the diff from the trusted forge boundary and
+refuses the fork when it cannot prove that the protected directory was
+untouched at the verified head.
 Same-repository pull requests keep the maintainer path: this rule does not
 block their `.github/**` changes.
 
@@ -37,6 +38,14 @@ block their `.github/**` changes.
 - Carry explicit, backwards-compatible fork-freeze facts in `MergeFacts`.
 - Run the check from the shared `decide_at_head` path used by the read-only
   review gate and auto-merge evaluation.
+- After reading a fork diff, re-read `Forge.head_sha` and compare it with the
+  already verified head passed to `decide_at_head`. GitHub and GitLab both
+  implement these protocol methods, so this closes the diff/head race without
+  depending on forge-specific compare APIs. A mismatch, missing SHA, or read
+  error marks the freeze unchecked and the pure gate refuses closed. The
+  second read is deliberately after parsing the diff, so a fork push between
+  the diff read and the decision cannot make an old safe diff authorize the
+  new head.
 - Fail closed for a fork when `forge.diff` raises `ForgeError`, naming the
   protected paths when a path is found and naming the unreadable-diff reason
   when the diff cannot be read.
@@ -44,6 +53,8 @@ block their `.github/**` changes.
   `.github/**` freeze cannot be skipped.
 - Fail closed when a fork diff has no `diff --git` header, including an empty
   or truncated diff response.
+- Keep all `diff --git` shape validation in `diff_touched_paths`; callers only
+  translate its `ValueError` into the fork-freeze fact tuple.
 
 ## Non-goals
 
@@ -58,7 +69,9 @@ block their `.github/**` changes.
 `fork_forbidden_paths(files: Sequence[str]) -> list[str]` returns the unique,
 normalized paths that touch `.github/`, in input order. Diff path extraction
 keeps both sides of `diff --git a/<old> b/<new>`; the existing post-image-only
-`diff_files` contract remains unchanged for its other callers.
+`diff_files` contract remains unchanged for its other callers. The parser
+removes the `a/` and `b/` prefixes before `fork_forbidden_paths` normalizes
+paths, so a real first-level directory named `a` remains `a`.
 
 `MergeFacts` carries the fork context, whether the fork freeze was checked,
 which protected paths were found, and why the diff was unreadable. The default
@@ -73,6 +86,8 @@ constructed outside the auto-merge path.
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_with_unreadable_diff_fails_closed`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_missing_pr_metadata_fails_closed_for_fork_freeze`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_with_headerless_diff_fails_closed`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_with_malformed_diff_header_fails_closed`
+- [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_head_change_between_diff_and_decision_is_refused`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_pure_gate_refuses_unchecked_fork_facts`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_fork_pr_outside_github_is_admitted`
 - [ ] `tests/unit/test_fork_github_freeze.py::test_same_repo_pr_touching_github_is_not_refused_by_fork_freeze`
