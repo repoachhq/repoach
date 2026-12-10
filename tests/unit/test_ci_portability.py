@@ -454,6 +454,12 @@ def test_a_secret_reachable_from_a_pull_request_is_named(
     assert _secret_readers_reachable_from_a_pull_request(workflow) == named
 
 
-def test_fork_event_still_runs_every_ci_job() -> None:
+def test_fork_pr_jobs_conclude_success_not_skipped() -> None:
+    """A fork pull request from a non-allowlisted actor concludes every CI job ``success``.
+
+    The invariant is the conclusion, not the runner: no job is ``skipped``,
+    so the required checks report. The runner is pinned by
+    ``test_fork_pr_routes_every_ci_and_shellcheck_job_to_ubuntu_latest``.
+    """
     results = _ci_results(pull_request_event(0, 1, actor=_NOT_ALLOWED, head_repo=_FORK))
     assert results == dict.fromkeys(_CI_JOBS, "success")

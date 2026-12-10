@@ -3,8 +3,7 @@
 Tree judges: they read the workflows and ``docs/releasing.md`` from the
 repository root. SP-FORK-CI-HOSTED-RUNNER moved the clause of D1 from the
 job ``if`` to the job ``runs-on`` of ``ci.yml`` and ``shellcheck.yml``, and
-T1 to T3 read it there as substrings: T1
-(``test_every_pull_request_job_admits_the_configured_identity_on_the_same_repo_develop_head_into_main``)
+T1 to T3 read it there as substrings: T1 (``test_runs_on_names_every_alternative_of_d1``)
 checks that every job's ``runs-on`` names each operand (the event-name
 test, the same-repository conjunct, the allowlist alternative, the merge
 identity, both runners) and that no job keeps an ``if``; T2
@@ -97,9 +96,14 @@ def _needs(job: Mapping[str, Any]) -> list[str]:
     return [needs] if isinstance(needs, str) else list(needs)
 
 
-def test_every_pull_request_job_admits_the_configured_identity_on_the_same_repo_develop_head_into_main() -> (
-    None
-):
+def test_runs_on_names_every_alternative_of_d1() -> None:
+    """Presence only: every ``runs-on`` names each operand of D1 and no job keeps an ``if``.
+
+    The asserts are substring checks, so a regrouped predicate would pass
+    here; the two simulated tests of this module and
+    ``test_ci_and_shellcheck_runs_on_expressions_are_identical`` pin the
+    grouping.
+    """
     for name in _GATED_FILES:
         jobs = _jobs(name)
         for job_id, job in jobs.items():
