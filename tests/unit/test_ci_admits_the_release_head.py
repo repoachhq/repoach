@@ -1,8 +1,9 @@
 """The release pull request's CI admits the configured merge identity (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR).
 
 Tree judges: they read the workflows and ``docs/releasing.md`` from the
-repository root. T1 and T2 hold the job ``if`` of ``ci.yml`` and
-``shellcheck.yml`` to the three alternatives of D1; T3 holds the branch
+repository root. T1 and T2 hold the job ``runs-on`` of ``ci.yml`` and
+``shellcheck.yml`` to the three alternatives of D1, which
+SP-FORK-CI-HOSTED-RUNNER moved there from the job ``if``; T3 holds the branch
 literals of that clause to ``repoach.toml`` and the release procedure;
 T4 holds the two merge lanes to one of the two shapes of D8 (a pinned
 mint step whose token is the ``GH_TOKEN`` of exactly the two merge
@@ -28,12 +29,9 @@ _GATED_FILES = ("ci.yml", "shellcheck.yml")
 _RELEASING = _ROOT / "docs" / "releasing.md"
 _SPEC_ID = "SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR"
 
-_EVENT_ALTERNATIVE = "github.event_name != 'pull_request'"
 _ALLOWLIST_ALTERNATIVE = "contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)"
 _IDENTITY_CONJUNCT = "github.actor == vars.REPOACH_MERGE_ACTOR"
 _SAME_REPO_CONJUNCT = "github.event.pull_request.head.repo.full_name == github.repository"
-_HEAD_REF = re.compile(r"^github\.event\.pull_request\.head\.ref == '([^']+)'$")
-_BASE_REF = re.compile(r"^github\.event\.pull_request\.base\.ref == '([^']+)'$")
 _BOT_LOGIN = re.compile(r"\[bot\]")
 
 _MERGE_STEPS = {
@@ -67,97 +65,14 @@ _APPROVE_LINE = re.compile(
 )
 
 
-def _normalise(expression: str) -> str:
-    """Collapse every whitespace run of an expression to one space."""
-    return " ".join(expression.split())
-
-
-def _split_top_level(expression: str, operator: str) -> list[str]:
-    """Split an expression on ``operator`` outside parentheses and quotes.
-
-    Args:
-        expression: A whitespace-normalised workflow expression.
-        operator: ``||`` or ``&&``.
-
-    Returns:
-        The operands, stripped, in order.
-    """
-    parts: list[str] = []
-    depth = 0
-    quoted = False
-    start = 0
-    index = 0
-    while index < len(expression):
-        char = expression[index]
-        if char == "'":
-            quoted = not quoted
-        elif not quoted and char == "(":
-            depth += 1
-        elif not quoted and char == ")":
-            depth -= 1
-        elif not quoted and depth == 0 and expression.startswith(operator, index):
-            parts.append(expression[start:index].strip())
-            index += len(operator)
-            start = index
-            continue
-        index += 1
-    parts.append(expression[start:].strip())
-    return parts
-
-
 def _load_workflow(path: Path) -> Any:
     """Parse one workflow file with PyYAML's ``safe_load``."""
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def _strip_parentheses(operand: str) -> str:
-    """Drop one pair of parentheses wrapping the whole operand."""
-    if not (operand.startswith("(") and operand.endswith(")")):
-        return operand
-    depth = 0
-    for index, char in enumerate(operand):
-        depth += {"(": 1, ")": -1}.get(char, 0)
-        if depth == 0:
-            return operand[1:-1].strip() if index == len(operand) - 1 else operand
-    return operand
-
-
 def _jobs(name: str) -> Mapping[str, Mapping[str, Any]]:
     """The ``jobs`` mapping of one workflow file."""
     return _load_workflow(_WORKFLOWS / name)["jobs"]
-
-
-def _alternatives(job: Mapping[str, Any]) -> list[str]:
-    """The top-level ``||`` alternatives of a job's ``if``."""
-    return _split_top_level(_normalise(str(job["if"])), "||")
-
-
-def _identity_conjuncts(job: Mapping[str, Any]) -> list[str]:
-    """The ``&&`` conjuncts of the identity alternative of a job's ``if``."""
-    alternatives = _alternatives(job)
-    assert len(alternatives) >= 3, ("no identity alternative", alternatives)
-    return _split_top_level(_strip_parentheses(alternatives[2]), "&&")
-
-
-def _gated_jobs() -> Iterator[tuple[str, str, Mapping[str, Any]]]:
-    """Every job of the gated files that carries an ``if`` of its own."""
-    for name in _GATED_FILES:
-        for job_id, job in _jobs(name).items():
-            if "if" in job:
-                yield name, job_id, job
-
-
-def _every_if(node: Any) -> Iterator[str]:
-    """Every ``if`` value under a workflow node, jobs and steps alike."""
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            if key == "if":
-                yield str(value)
-            else:
-                yield from _every_if(value)
-    elif isinstance(node, list):
-        for item in node:
-            yield from _every_if(item)
 
 
 def _needs(job: Mapping[str, Any]) -> list[str]:

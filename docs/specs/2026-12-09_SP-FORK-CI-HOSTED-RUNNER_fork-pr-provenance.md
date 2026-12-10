@@ -71,6 +71,10 @@ not derived from a `gate` output or any value written by PR-authored code.
   `vars.REPOACH_MERGE_ACTOR` routes to the configured runner.
 - Pushes and workflow dispatches retain the configured runner.
 - No affected `runs-on` expression references `needs.*`.
+- `gate`, `test`, `wheel-build` and `wheel-smoke` carry one identical
+  `runs-on` expression and no job-level `if`, so no job routes differently
+  and none is skipped again
+  (`tests/unit/test_wheel_smoke_ci.py::test_ci_wheel_jobs_share_the_trust_routing_of_gate_and_test`).
 - Workflow permissions are exactly `contents: read`.
 - The derived required-check names remain unchanged, and skipped jobs remain
   subject to the existing merge gate.

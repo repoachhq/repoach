@@ -57,9 +57,21 @@ def test_ci_smokes_the_built_wheel_on_both_pythons() -> None:
     assert "dist/repoach-*.whl" in run
 
 
-def test_ci_wheel_jobs_keep_the_untrusted_pr_gate() -> None:
+def test_ci_wheel_jobs_share_the_trust_routing_of_gate_and_test() -> None:
+    """SP-FORK-CI-HOSTED-RUNNER: the wheel jobs route exactly like ``gate`` and ``test``.
+
+    The trust predicate lives in ``runs-on``, so an untrusted pull request runs
+    on ``ubuntu-latest`` instead of being skipped. One job with a different
+    expression would send that pull request's code to the self-hosted runner,
+    and a job-level ``if`` would skip a required check again.
+    """
     jobs = _jobs()
-    assert jobs["wheel-build"]["if"] == jobs["test"]["if"]
+    routing = jobs["test"]["runs-on"]
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in routing
+    assert "'ubuntu-latest'" in routing
+    for job_id in ("gate", "test", "wheel-build", "wheel-smoke"):
+        assert jobs[job_id]["runs-on"] == routing, job_id
+        assert "if" not in jobs[job_id], job_id
 
 
 def test_ci_actions_are_pinned_to_a_commit_sha() -> None:
