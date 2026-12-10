@@ -40,6 +40,7 @@
     "draft": false,
     "head_ref": "feat/x",
     "head_sha": "",
+    "is_cross_repository": false,
     "number": 8,
     "state": "open",
     "title": "feat: x",

@@ -220,6 +220,11 @@ class LocalDiffForge:
         """Return False: the local bench has no repository members."""
         return False
 
+    def head_ref_spec(self, number: int) -> str:
+        """Return the head commit: the bench has no remote, the commit is its own ref."""
+        self._check(number)
+        return self._head
+
     def fetch_head(self, number: int) -> str:
         """Return the head commit, already present."""
         self._check(number)

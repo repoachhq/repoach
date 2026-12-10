@@ -13,17 +13,24 @@ failure) that must never return a best-guess SHA.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from sqlalchemy import create_engine, text
 
-from repoach.forge.github import GhResult, GitHubForge
+from repoach.forge.github import MERGEABILITY_FIELDS, GhResult, GitHubForge
+from repoach.forge.protocol import MergeMethod
 from repoach.review.auto_merge import (
     DEFAULT_REQUIRED_CHECK_NAMES,
+    OUTCOME_MERGED,
+    OUTCOME_SKIP_FORK_MANUAL_MERGE,
     OUTCOME_SKIP_GATE,
     OUTCOME_SKIP_STALE_HEAD,
+    _ls_remote_tip,
     evaluate_merge_gate,
+    merge_exit_code,
     resolve_verified_head,
     run_auto_merge,
 )
@@ -155,13 +162,18 @@ def _make_gh(
     checks_ok: bool = True,
     api_shas: tuple[str, ...] = (_FRESH_SHA,),
     ls_remote: list[GhResult] | None = None,
+    cross_repository: bool = False,
+    git: Callable[[list[str]], GhResult] | None = None,
 ) -> GitHubForge:
     """Build a scripted GitHub forge covering the PR view, CI check-runs and merge calls.
 
     ``api_shas`` (what ``gh pr view --json headRefOid`` serves, in turn)
     and ``ls_remote`` (what ``git ls-remote`` answers, in turn; the last
     one repeats) are exactly the surface :func:`resolve_verified_head`
-    and the pre-squash re-read exercise.
+    and the pre-squash re-read exercise. ``cross_repository`` is the
+    ``isCrossRepository`` the PR view reports; the merge preflight view
+    reports a clean, open PR at the last API head. ``git``, when given,
+    answers every ``git`` argv instead of ``ls_remote``.
     """
     head_side = _head_run(*api_shas)
     remotes = list(ls_remote or [_ls_remote_result(api_shas[-1], head_ref=head)])
@@ -182,8 +194,27 @@ def _make_gh(
             return gh_fail("gh: Branch not protected (HTTP 404)")
         if args[:2] == ["pr", "view"] and args[-1] == "headRefOid":
             return head_side(args)
+        if args[:2] == ["pr", "view"] and args[-1] == MERGEABILITY_FIELDS:
+            view = {
+                "state": state,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": api_shas[-1],
+                "statusCheckRollup": [],
+                "commits": [],
+            }
+            return gh_ok(json.dumps(view), argv=args)
         if args[:2] == ["pr", "view"]:
-            return gh_ok(pr_view_stdout(base_ref=base, head_ref=head, state=state), argv=args)
+            return gh_ok(
+                pr_view_stdout(
+                    base_ref=base,
+                    head_ref=head,
+                    state=state,
+                    is_cross_repository=cross_repository,
+                ),
+                argv=args,
+            )
         if args[:2] == ["pr", "merge"]:
             return GhResult(
                 returncode=0,
@@ -196,7 +227,7 @@ def _make_gh(
     def _git_side(_args: list[str]) -> GhResult:
         return remotes.pop(0) if len(remotes) > 1 else remotes[0]
 
-    return scripted_github(run=_run_side, git=_git_side)
+    return scripted_github(run=_run_side, git=git or _git_side)
 
 
 def _last_row(db_path: Path) -> dict[str, object]:
@@ -361,3 +392,223 @@ def test_auto_merge_refuses_when_head_moves_mid_gate(tmp_path: Path) -> None:
 
     merge_calls = [call for call in gh._run.call_args_list if call.args[0][:2] == ["pr", "merge"]]
     assert merge_calls == []
+
+
+def _ls_remote_answers(ref: str, sha: str) -> Callable[[list[str]], GhResult]:
+    """A ``git`` side effect where only ``ls-remote origin <ref>`` names ``sha``.
+
+    Any other ref is absent from ``origin`` (empty output, exit 0), so a
+    caller asking the wrong ref fails closed instead of converging.
+    """
+
+    def _side(args: list[str]) -> GhResult:
+        stdout = f"{sha}\t{ref}\n" if args == ["ls-remote", "origin", ref] else ""
+        return GhResult(returncode=0, stdout=stdout, stderr="", argv=["git", *args])
+
+    return _side
+
+
+def _ls_remote_refs(gh: GitHubForge) -> list[str]:
+    return [c.args[0][2] for c in gh._run_git.call_args_list if c.args[0][:1] == ["ls-remote"]]
+
+
+def _merge_argv(gh: GitHubForge) -> list[list[str]]:
+    return [c.args[0] for c in gh._run.call_args_list if c.args[0][:2] == ["pr", "merge"]]
+
+
+def test_ls_remote_tip_requires_the_pull_number() -> None:
+    """A fork head read cannot default to ``refs/pull/0/head``: the number is mandatory."""
+    gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers("x", _FRESH_SHA))
+
+    with pytest.raises(TypeError, match="pr_number"):
+        _ls_remote_tip(gh, "feat/x", **{"cross_repository": True})
+    assert _ls_remote_refs(gh) == []
+
+
+def test_verified_head_fork_uses_pull_head_ref(tmp_path: Path) -> None:
+    """A fork's tip is read from ``refs/pull/<N>/head``, with the same fail-closed contract.
+
+    The fork's branch name also exists on ``origin`` at the API head in the
+    absent case: only the pull head ref may answer for a fork.
+    """
+    pull_ref = "refs/pull/7/head"
+    agree = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+
+    assert resolve_verified_head(
+        agree, 7, "feat/x", cross_repository=True, repo_root=tmp_path, sleep=MagicMock()
+    ) == (_FRESH_SHA, "")
+    assert _ls_remote_refs(agree) == [pull_ref]
+
+    moved = scripted_github(run=_head_run(_STALE_SHA), git=_ls_remote_answers(pull_ref, _OTHER_SHA))
+    sha, reason = resolve_verified_head(
+        moved,
+        7,
+        "feat/x",
+        cross_repository=True,
+        repo_root=tmp_path,
+        attempts=2,
+        sleep=MagicMock(),
+    )
+    assert sha is None
+    assert f"api={_STALE_SHA[:12]}" in reason
+    assert f"ls_remote={_OTHER_SHA[:12]}" in reason
+    assert _ls_remote_refs(moved) == [pull_ref, pull_ref]
+
+    absent = scripted_github(
+        run=_head_run(_FRESH_SHA), git=_ls_remote_answers("refs/heads/feat/x", _FRESH_SHA)
+    )
+    sha, reason = resolve_verified_head(
+        absent, 7, "feat/x", cross_repository=True, repo_root=tmp_path, sleep=MagicMock()
+    )
+    assert sha is None
+    assert f"{pull_ref!r} not found on origin" in reason
+
+
+def test_verified_head_fork_with_empty_head_ref_uses_pull_ref(tmp_path: Path) -> None:
+    """A fork whose ``head_ref`` is empty is still resolved through ``refs/pull/<N>/head``.
+
+    The fork check precedes the empty-branch check: an empty ``head_ref``
+    must not short-circuit a fork into an unverifiable head.
+    """
+    pull_ref = "refs/pull/7/head"
+    gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+
+    assert resolve_verified_head(
+        gh, 7, "", cross_repository=True, repo_root=tmp_path, sleep=MagicMock()
+    ) == (_FRESH_SHA, "")
+    assert _ls_remote_refs(gh) == [pull_ref]
+
+
+def test_evaluate_merge_gate_fork_reads_pull_head_ref(tmp_path: Path) -> None:
+    """The gate verifies a fork PR at its pull head ref, never at its branch name.
+
+    ``origin`` answers only ``refs/pull/1/head``: were the gate to ask
+    ``refs/heads/feat/x`` for this ``isCrossRepository`` PR, the head
+    would be unverifiable and the decision would carry a stale-head reason.
+    """
+    pull_ref = "refs/pull/1/head"
+    gh = _make_gh(cross_repository=True, git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+
+    evaluation = evaluate_merge_gate(
+        1, forge=gh, db_path=tmp_path / "test.db", repo_root=tmp_path, sleep=MagicMock()
+    )
+
+    assert _ls_remote_refs(gh)[0] == pull_ref
+    assert set(_ls_remote_refs(gh)) == {pull_ref}
+    assert evaluation.head_sha == _FRESH_SHA
+    assert not any("stale head" in reason for reason in evaluation.decision.reasons)
+
+
+def test_verified_head_same_repo_keeps_branch_ref(tmp_path: Path) -> None:
+    """A same-repository PR still reads ``refs/heads/<head_ref>`` and still deletes its branch."""
+    branch_ref = "refs/heads/feat/x"
+    gh = scripted_github(run=_head_run(_FRESH_SHA), git=_ls_remote_answers(branch_ref, _FRESH_SHA))
+
+    assert resolve_verified_head(
+        gh, 7, "feat/x", cross_repository=False, repo_root=tmp_path, sleep=MagicMock()
+    ) == (_FRESH_SHA, "")
+    assert _ls_remote_refs(gh) == [branch_ref]
+
+    same_repo = _make_gh(git=_ls_remote_answers(branch_ref, _FRESH_SHA))
+    with patch(
+        "repoach.review.auto_merge.decide_at_head",
+        return_value=(_FRESH_SHA, _stub_facts(_FRESH_SHA), MergeDecision(merge=True, reasons=[])),
+    ):
+        res = run_auto_merge(
+            1,
+            forge=same_repo,
+            db_path=tmp_path / "test.db",
+            sleep=MagicMock(),
+            merge_method=MergeMethod.SQUASH,
+            delete_branch=True,
+        )
+
+    assert res.outcome == OUTCOME_MERGED, res.notes
+    assert _ls_remote_refs(same_repo) == [branch_ref, branch_ref]
+    assert "--delete-branch" in _merge_argv(same_repo)[0]
+
+
+def _forge_writes(gh: GitHubForge) -> list[list[str]]:
+    """Every ``gh`` argv that merges or deletes, and every ``git`` argv that is not a read."""
+    gh_writes = [
+        c.args[0]
+        for c in gh._run.call_args_list
+        if c.args[0][:2] == ["pr", "merge"]
+        or "--delete-branch" in c.args[0]
+        or "DELETE" in c.args[0]
+    ]
+    git_writes = [c.args[0] for c in gh._run_git.call_args_list if c.args[0][:1] != ["ls-remote"]]
+    return gh_writes + git_writes
+
+
+def test_run_auto_merge_green_fork_is_left_to_a_manual_merge(tmp_path: Path) -> None:
+    """A fork green on every gate is not merged and its branch is not deleted.
+
+    The head is verified at the pull head ref and the gate is decided at
+    that head, exactly as for a same-repository pull request; only the
+    merge is withheld. ``delete_branch=True`` and a squash method are what
+    the project configured: neither reaches the forge. The single
+    ``ls-remote`` is the fresh-head check, the pre-squash re-read never
+    runs since nothing is squashed.
+    """
+    pull_ref = "refs/pull/1/head"
+    db = tmp_path / "test.db"
+    gh = _make_gh(cross_repository=True, git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+
+    with patch(
+        "repoach.review.auto_merge.decide_at_head",
+        return_value=(_FRESH_SHA, _stub_facts(_FRESH_SHA), MergeDecision(merge=True, reasons=[])),
+    ) as mocked_decide:
+        res = run_auto_merge(
+            1,
+            forge=gh,
+            db_path=db,
+            sleep=MagicMock(),
+            merge_method=MergeMethod.SQUASH,
+            delete_branch=True,
+        )
+
+    assert res.outcome == OUTCOME_SKIP_FORK_MANUAL_MERGE, res.notes
+    assert res.merged_sha is None
+    assert merge_exit_code(res.outcome) == 5
+    assert _forge_writes(gh) == []
+    assert _ls_remote_refs(gh) == [pull_ref]
+    mocked_decide.assert_called_once()
+    assert mocked_decide.call_args.kwargs["head_sha"] == _FRESH_SHA
+    row = _last_row(db)
+    assert row["outcome"] == OUTCOME_SKIP_FORK_MANUAL_MERGE
+    assert "fork pull request" in str(row["notes"])
+    assert _FRESH_SHA[:7] in str(row["notes"])
+
+
+def test_run_auto_merge_fork_with_a_refused_gate_keeps_the_gate_outcome(tmp_path: Path) -> None:
+    """A fork the gate refuses reports the gate's reasons, not the fork rule."""
+    pull_ref = "refs/pull/1/head"
+    gh = _make_gh(cross_repository=True, git=_ls_remote_answers(pull_ref, _FRESH_SHA))
+    refused = MergeDecision(merge=False, reasons=["1 unresolved review thread(s)"])
+
+    with patch(
+        "repoach.review.auto_merge.decide_at_head",
+        return_value=(_FRESH_SHA, _stub_facts(_FRESH_SHA), refused),
+    ):
+        res = run_auto_merge(1, forge=gh, db_path=tmp_path / "test.db", sleep=MagicMock())
+
+    assert res.outcome == OUTCOME_SKIP_GATE
+    assert "1 unresolved review thread(s)" in res.notes
+    assert _forge_writes(gh) == []
+
+
+def test_run_auto_merge_fork_with_a_stale_pull_head_is_refused_as_stale(tmp_path: Path) -> None:
+    """A fork whose pull head ref disagrees with the API head stops at the fresh-head check."""
+    pull_ref = "refs/pull/1/head"
+    gh = _make_gh(
+        cross_repository=True,
+        api_shas=(_STALE_SHA,),
+        git=_ls_remote_answers(pull_ref, _OTHER_SHA),
+    )
+
+    res = run_auto_merge(1, forge=gh, db_path=tmp_path / "test.db", sleep=MagicMock())
+
+    assert res.outcome == OUTCOME_SKIP_STALE_HEAD
+    assert set(_ls_remote_refs(gh)) == {pull_ref}
+    assert _forge_writes(gh) == []

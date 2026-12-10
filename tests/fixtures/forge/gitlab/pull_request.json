@@ -28,6 +28,7 @@
     "draft": false,
     "head_ref": "feat/wire-spi-gpio-i2c-into-the-soc",
     "head_sha": "a9f7001cd82170b482a534d94b7bc0fede20f272",
+    "is_cross_repository": false,
     "number": 283,
     "state": "merged",
     "title": "feat(soc): wire spi, i2c and gpio into the generated soc",
