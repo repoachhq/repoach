@@ -2,9 +2,17 @@
 
 `.github/workflows/*` is bot-forbidden and hand-maintained. These parse every
 committed workflow and assert the runner and the actor allowlist stay sourced
-from repository variables (`REPOACH_RUNNER`, `REPOACH_ALLOWED_ACTORS`) with the
-maintainer defaults as fallbacks, so a fork configures both in one place each
-instead of editing hardcoded literals across four files.
+from repository variables (`REPOACH_RUNNER`, falling back to `self-hosted`, and
+`REPOACH_ALLOWED_ACTORS`, falling back to an empty list), so a fork configures
+both in one place each instead of editing hardcoded literals across the
+workflow files.
+
+SP-FORK-CI-HOSTED-RUNNER: for `ci.yml` and `shellcheck.yml` they also compare
+the five `runs-on` copies of the trust predicate to one reference, replay
+pull-request, push and dispatch events through the simulator to read the runner
+each job selects, and refuse a secret in any step a pull request can reach.
+They judge the committed files: a pull request that edits its own workflow is
+outside what they see.
 """
 
 from __future__ import annotations
@@ -219,12 +227,38 @@ def test_maintainer_event_on_fork_pr_routes_to_ubuntu_latest() -> None:
 
 
 def test_pr_with_null_head_repo_routes_to_ubuntu_latest() -> None:
-    """A head repository that no longer exists is not this repository.
+    """A head repository object whose ``full_name`` is null is not this repository.
 
     The allowlisted actor is the case that would reach the configured runner
-    if a missing head repository compared equal to ``github.repository``.
+    if a null name compared equal to ``github.repository``. The object itself
+    is present here; its absence is the next test.
     """
     event = pull_request_event(0, 1, actor=MAINTAINER, head_repo=None)
+    assert event.payload["pull_request"]["head"]["repo"] == {"full_name": None}
+    _assert_every_job_runs_on("ubuntu-latest", event)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(
+            pull_request_event(0, 1, actor=MAINTAINER, head_repo_object="absent"), id="absent"
+        ),
+        pytest.param(
+            pull_request_event(0, 1, actor=MAINTAINER, head_repo_object="null"), id="null"
+        ),
+    ],
+)
+def test_pr_with_missing_head_repo_routes_to_ubuntu_latest(event: SimEvent) -> None:
+    """A pull request with no head repository object is not from this repository.
+
+    ``absent`` is an event whose ``head`` has no ``repo`` key, ``null`` the
+    one GitHub sends once the fork is deleted (``"repo": null``). The actor is
+    allowlisted, so only the same-repository conjunct can route the jobs away
+    from the configured runner.
+    """
+    head = event.payload["pull_request"]["head"]
+    assert head.get("repo") is None
     _assert_every_job_runs_on("ubuntu-latest", event)
 
 
@@ -246,6 +280,10 @@ def test_pr_with_null_head_repo_routes_to_ubuntu_latest() -> None:
                 payload={"ref": "refs/heads/develop"},
             ),
             id="push",
+        ),
+        pytest.param(
+            SimEvent(at=0, event_name="workflow_dispatch", actor=_NOT_ALLOWED, payload={}),
+            id="workflow-dispatch",
         ),
     ],
 )

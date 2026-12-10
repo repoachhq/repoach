@@ -1,10 +1,23 @@
 """The release pull request's CI admits the configured merge identity (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR).
 
 Tree judges: they read the workflows and ``docs/releasing.md`` from the
-repository root. T1 and T2 hold the job ``runs-on`` of ``ci.yml`` and
-``shellcheck.yml`` to the three alternatives of D1, which
-SP-FORK-CI-HOSTED-RUNNER moved there from the job ``if``; T3 holds the branch
-literals of that clause to ``repoach.toml`` and the release procedure;
+repository root. SP-FORK-CI-HOSTED-RUNNER moved the clause of D1 from the
+job ``if`` to the job ``runs-on`` of ``ci.yml`` and ``shellcheck.yml``, and
+T1 to T3 read it there as substrings: T1
+(``test_every_pull_request_job_admits_the_configured_identity_on_the_same_repo_develop_head_into_main``)
+checks that every job's ``runs-on`` names each operand (the event-name
+test, the same-repository conjunct, the allowlist alternative, the merge
+identity, both runners) and that no job keeps an ``if``; T2
+(``test_no_other_actor_is_admitted``) checks that no ``runs-on`` names a
+bot login literal; T3 (``test_the_branch_literals_match_the_config``)
+holds the two branch literals to ``repoach.toml`` and the release
+procedure. None of the three reads how the operands are grouped. The
+grouping is pinned by the two simulated tests of this module
+(``test_the_merge_identity_reaches_the_configured_runner_on_the_release_pair``,
+``test_the_merge_identity_off_the_release_pair_routes_to_ubuntu_latest``)
+and by ``test_ci_and_shellcheck_runs_on_expressions_are_identical`` in
+``test_ci_portability.py``, which compares the whole expression to one
+reference;
 T4 holds the two merge lanes to one of the two shapes of D8 (a pinned
 mint step whose token is the ``GH_TOKEN`` of exactly the two merge
 steps, or the fallback secret in the same two steps); T5 holds the
