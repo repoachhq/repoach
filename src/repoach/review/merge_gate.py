@@ -18,6 +18,8 @@ flip (slice 7b drops the archive gate and decides on this).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -93,6 +95,39 @@ actually fixes re-verifies green / falls stale and merges normally).
 """
 
 
+class ForkContext(StrEnum):
+    """The single classification used by every merge-gate caller."""
+
+    FORK = "fork"
+    SAME_REPO = "same_repo"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def from_cross_repository(cls, is_cross_repository: bool | None) -> ForkContext:
+        """Classify a PR from its forge cross-repository flag.
+
+        Args:
+            is_cross_repository: ``True`` for a fork, ``False`` for a
+                same-repository PR, or ``None`` when PR metadata is unavailable.
+
+        Returns:
+            The explicit :class:`ForkContext`.
+        """
+        if is_cross_repository is None:
+            return cls.UNKNOWN
+        return cls.FORK if is_cross_repository else cls.SAME_REPO
+
+
+class ForkFreezeError(StrEnum):
+    """Fixed categories for unavailable fork-freeze evidence."""
+
+    CONTEXT_UNKNOWN = "context_unknown"
+    HEAD_UNAVAILABLE = "head_unavailable"
+    BASE_UNAVAILABLE = "base_unavailable"
+    PATHS_UNAVAILABLE = "paths_unavailable"
+    PATHS_INCOMPLETE = "paths_incomplete"
+
+
 class MergeFacts(BaseModel):
     """The re-verified facts the pure gate decides on.
 
@@ -150,6 +185,13 @@ class MergeFacts(BaseModel):
             default: facts nobody read the threads for refuse the merge
             (fail closed), and :func:`decide_at_head
             <repoach.review.auto_merge.decide_at_head>` always reads them.
+        fork_context: The explicit pull request fork classification.
+        fork_protected_paths_checked: Whether a fork diff was read and checked
+            for protected `.github/**` paths.
+        fork_protected_paths_touched: Protected paths found in the fork diff,
+            in first-seen order.
+        fork_diff_error: A fixed category explaining unavailable fork-freeze
+            evidence, or ``None`` when it was checked.
 
     Read-only properties derived from ``spec_rows`` (the one source; the
     gate JSON prints them, its documented ``spec_acceptance`` shape, and
@@ -193,6 +235,10 @@ class MergeFacts(BaseModel):
     spec_recompute_failure: str = ""
     spec_rows: list[SpecCoverage] = []
     open_threads: OpenThreads = Field(default_factory=lambda: OpenThreads(read=False))
+    fork_context: ForkContext = ForkContext.UNKNOWN
+    fork_protected_paths_checked: bool = False
+    fork_protected_paths_touched: list[str] = Field(default_factory=list)
+    fork_diff_error: ForkFreezeError | None = None
 
     def with_threads(self, threads: OpenThreads) -> MergeFacts:
         """Return these facts with the open review threads read from the forge."""
@@ -268,6 +314,47 @@ class MergeDecision(BaseModel):
     reasons: list[str]
 
 
+def fork_forbidden_paths(files: Sequence[str]) -> list[str]:
+    """Return unique normalized paths that touch the protected `.github/` tree.
+
+    Args:
+        files: Repository-relative paths. ``diff_touched_paths`` has already
+            removed the ``a/`` and ``b/`` diff prefixes.
+
+    Returns:
+        Protected paths in first-seen order, with POSIX separators and
+        normalized ``.`` / ``..`` components.
+    """
+    forbidden: list[str] = []
+    seen: set[str] = set()
+    for raw_path in files:
+        normalized = _normalize_fork_path(raw_path)
+        components = normalized.split("/") if normalized else []
+        if not components or components[0] != ".github":
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            forbidden.append(normalized)
+    return forbidden
+
+
+def _normalize_fork_path(raw_path: str) -> str:
+    """Normalize a diff path as a repository-relative POSIX path."""
+    path = raw_path.replace("\\", "/")
+    components: list[str] = []
+    for component in path.split("/"):
+        if component in {"", "."}:
+            continue
+        if component == "..":
+            if components and components[-1] != "..":
+                components.pop()
+            else:
+                components.append(component)
+            continue
+        components.append(component)
+    return "/".join(components)
+
+
 def compute_merge_decision(facts: MergeFacts) -> MergeDecision:
     """Decide whether to merge, purely from re-verified *facts*.
 
@@ -307,6 +394,14 @@ def compute_merge_decision(facts: MergeFacts) -> MergeDecision:
             f"{len(facts.blocking_unverified)} unverified blocking finding(s): "
             f"{'; '.join(facts.blocking_unverified)}"
         )
+    if facts.fork_context is ForkContext.UNKNOWN:
+        reasons.append("fork context unknown")
+    elif facts.fork_context is ForkContext.FORK:
+        if not facts.fork_protected_paths_checked:
+            category = facts.fork_diff_error or ForkFreezeError.PATHS_UNAVAILABLE
+            reasons.append(f"fork freeze evidence unavailable: {category.value}")
+        if facts.fork_protected_paths_touched:
+            reasons.append("fork freeze protected path touched")
     threads_refusal = facts.open_threads.refusal()
     if threads_refusal is not None:
         reasons.append(threads_refusal)
@@ -369,6 +464,7 @@ def gather_merge_facts(
     head_sha: str,
     ci_green: bool,
     gates_config: GatesConfig | None = None,
+    fork_context: ForkContext = ForkContext.UNKNOWN,
 ) -> MergeFacts:
     """Re-verify the ledger at *head_sha* and assemble :class:`MergeFacts`.
 
@@ -390,6 +486,8 @@ def gather_merge_facts(
         ci_green: Whether required checks are green at head.
         gates_config: The trusted gate configuration (the checkout's,
             never the PR head tree's); read from ``repo_root`` when omitted.
+        fork_context: The explicit PR fork classification; defaults to
+            ``ForkContext.UNKNOWN`` (fail closed).
 
     Returns:
         The assembled :class:`MergeFacts`.
@@ -425,6 +523,7 @@ def gather_merge_facts(
         ci_green=ci_green,
         open_blocking=open_blocking,
         blocking_unverified=blocking_unverified,
+        fork_context=fork_context,
     )
 
 
@@ -433,6 +532,7 @@ def summarise_ledger_facts(
     *,
     pr_number: int,
     head_sha: str,
+    fork_context: ForkContext = ForkContext.UNKNOWN,
 ) -> MergeFacts:
     """Assemble :class:`MergeFacts` from RECORDED ledger state only.
 
@@ -459,6 +559,8 @@ def summarise_ledger_facts(
         db_path: The findings + coverage ledger.
         pr_number: The PR being reported on.
         head_sha: The head the report is rendered against.
+        fork_context: The explicit PR fork classification; defaults to
+            ``ForkContext.UNKNOWN`` (fail closed).
 
     Returns:
         The assembled :class:`MergeFacts` from recorded state.
@@ -488,6 +590,7 @@ def summarise_ledger_facts(
         head_sha=head_sha,
         ci_green=not ci_red,
         open_blocking=open_blocking,
+        fork_context=fork_context,
     )
 
 
@@ -504,6 +607,7 @@ def _assemble_facts(
     ci_green: bool,
     open_blocking: list[int],
     blocking_unverified: list[str] | None = None,
+    fork_context: ForkContext = ForkContext.UNKNOWN,
 ) -> MergeFacts:
     """Fold the spec-coverage and review-integrity records into facts.
 
@@ -540,4 +644,9 @@ def _assemble_facts(
         review_integrity_any=bool(integrity),
         blocking_unverified=blocking_unverified or [],
         spec_rows=rows,
+        fork_context=fork_context,
+        fork_protected_paths_checked=fork_context is ForkContext.SAME_REPO,
+        fork_diff_error=(
+            ForkFreezeError.CONTEXT_UNKNOWN if fork_context is ForkContext.UNKNOWN else None
+        ),
     )

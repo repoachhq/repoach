@@ -38,7 +38,7 @@ from repoach.review.findings import (
     record_verification_attempt,
 )
 from repoach.review.head_reverify import REVERIFY_METHOD
-from repoach.review.merge_gate import MergeDecision, MergeFacts
+from repoach.review.merge_gate import ForkContext, MergeDecision, MergeFacts
 from tests.forge_fakes import NO_OPEN_THREADS
 
 _PLANTED = (
@@ -154,7 +154,15 @@ def _ci(monkeypatch: pytest.MonkeyPatch, *, green: bool) -> None:
 @pytest.fixture
 def gate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[..., GateEvaluation]:
     """Return a runner of the real gate at a head, with CI green and the head verified."""
-    monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: None)
+    pull_request = PullRequest(
+        number=7,
+        state="open",
+        head_sha="head-from-metadata",
+        head_ref="feat/x",
+        base_ref="main",
+        is_cross_repository=False,
+    )
+    monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: pull_request)
     monkeypatch.delenv("REPOACH_REFUTER_MAX_JUDGED", raising=False)
 
     def _run(
@@ -839,6 +847,7 @@ def test_head_tree_decision_refuses_to_size_the_refuter_itself(tmp_path: Path) -
             forge=MagicMock(),
             db=tmp_path / "review.db",
             ci_green=True,
+            fork_context=ForkContext.SAME_REPO,
             repo_root=tmp_path,
             head_sha="a" * 40,
             head_tree=True,
@@ -851,6 +860,7 @@ def test_decision_off_the_head_tree_needs_no_budget(tmp_path: Path) -> None:
         forge=MagicMock(),
         db=tmp_path / "review.db",
         ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=tmp_path,
         head_sha="a" * 40,
     )

@@ -200,7 +200,7 @@ def _require_spec(spec: str | None, root: Path) -> None:
     raise typer.Exit(code=2)
 
 
-def _forge_kwargs(forge_name: object) -> dict[str, Forge]:
+def _forge_kwargs(forge_name: object, *, cwd: Path | None = None) -> dict[str, Forge]:
     """Select the forge named by ``--forge``; ``{}`` lets the command select its own.
 
     Anything but a non-empty string — ``None``, or typer's ``OptionInfo``
@@ -213,6 +213,8 @@ def _forge_kwargs(forge_name: object) -> dict[str, Forge]:
     if not isinstance(forge_name, str) or not forge_name:
         return {}
     try:
+        if cwd is not None:
+            return {"forge": select_forge(override=forge_name, cwd=cwd)}
         return {"forge": select_forge(override=forge_name)}
     except ForgeError as exc:
         typer.echo(f"forge unavailable: {exc.message}", err=True)
@@ -888,9 +890,14 @@ def review_merge(
     verified head, never on the checkout's branch; the findings of older
     heads are re-checked there (SP-GATE-REVERIFIES-AT-HEAD).
     """
-    project_root_or_exit()
+    root = project_root_or_exit()
     try:
-        result = run_auto_merge(pr_number, pin_tree=True, **_forge_kwargs(forge_name))
+        result = run_auto_merge(
+            pr_number,
+            repo_root=root,
+            pin_tree=True,
+            **_forge_kwargs(forge_name, cwd=root),
+        )
     except ForgeError as exc:
         raise _forge_failure(exc) from exc
     typer.echo(
@@ -1286,13 +1293,15 @@ def review_gate(
     apply_provider_flag(provider)
     spec_flag = _spec_flag(spec)
     _require_spec(spec_flag, root)
+    forge_kwargs = _forge_kwargs(forge_name, cwd=root)
     try:
         evaluation = evaluate_merge_gate(
             pr_number,
+            repo_root=root,
             pin_tree=True,
             keep_tree=keep_tree,
             announce=lambda line: typer.echo(line, err=True),
-            **_forge_kwargs(forge_name),
+            **forge_kwargs,
         )
     except BaseRefUnresolvableError as exc:
         raise base_ref_refusal(exc, prints_json=True, pr_number=pr_number) from exc

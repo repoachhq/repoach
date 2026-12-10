@@ -33,7 +33,7 @@ from repoach.review.auto_merge import (
     run_auto_merge,
 )
 from repoach.review.findings import init_findings_schema
-from repoach.review.merge_gate import MergeFacts, compute_merge_decision
+from repoach.review.merge_gate import ForkContext, MergeFacts, compute_merge_decision
 from repoach.review.merge_wait import StrandedPR
 from repoach.review.open_threads import (
     OpenThreads,
@@ -83,6 +83,8 @@ def _facts(**update: object) -> MergeFacts:
         "spec_coverage_known": False,
         "review_complete": True,
         "review_integrity_known": True,
+        "fork_context": ForkContext.SAME_REPO,
+        "fork_protected_paths_checked": True,
         "open_threads": OpenThreads(read=True),
     }
     return MergeFacts(**{**base, **update})
@@ -113,6 +115,8 @@ def test_unread_threads_fail_closed() -> None:
         spec_coverage_known=False,
         review_complete=True,
         review_integrity_known=True,
+        fork_context=ForkContext.SAME_REPO,
+        fork_protected_paths_checked=True,
     )
     assert compute_merge_decision(unread).reasons == ["review threads unreadable: not read"]
     failed = compute_merge_decision(_facts(open_threads=OpenThreads(read=False, error="HTTP 502")))

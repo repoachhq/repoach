@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 from repoach.review.findings import init_findings_schema, record_review_integrity
 from repoach.review.governed_spec import load_governed_spec_at_ref
-from repoach.review.merge_gate import compute_merge_decision, summarise_ledger_facts
+from repoach.review.merge_gate import ForkContext, compute_merge_decision, summarise_ledger_facts
 from repoach.review.orchestrator import ReviewTeamOrchestrator
 from repoach.review.spec_gate import (
     coverage_of_selectors,
@@ -109,7 +109,9 @@ def _gate(repo: Path, tmp_path: Path, changed: list[str]) -> tuple[object, objec
     init_findings_schema(db)
     record_review_integrity(db, pr_number=7, head_sha=_HEAD, n_reviewers=4, n_unparsed=0)
     record_spec_coverage(db, pr_number=7, head_sha=_HEAD, coverage=coverage)
-    facts = no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=_HEAD))
+    facts = no_open_threads(
+        summarise_ledger_facts(db, pr_number=7, head_sha=_HEAD, fork_context=ForkContext.SAME_REPO)
+    )
     return facts, compute_merge_decision(facts)
 
 

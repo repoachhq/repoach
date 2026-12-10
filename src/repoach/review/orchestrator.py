@@ -66,6 +66,7 @@ from ..forge import (
     ForgeError,
     ForgeStateRefusedError,
     InlineCommentDraft,
+    PullRequest,
     Review,
     ReviewDraft,
     WriteRefusal,
@@ -146,6 +147,7 @@ from .head_reverify import (
 )
 from .merge_gate import (
     NO_REVERIFICATION,
+    ForkContext,
     MergeFacts,
     compute_merge_decision,
     summarise_ledger_facts,
@@ -547,6 +549,7 @@ class TeamOutcome:
     repost_skipped: list[dict[str, object]] = field(default_factory=list)
     repost_lines: list[str] = field(default_factory=list)
     open_threads: OpenThreads = field(default_factory=lambda: OpenThreads(read=False))
+    fork_context: ForkContext = ForkContext.UNKNOWN
     nit_digest: NitDigest | None = None
     round_budget: RoundBudget | None = None
 
@@ -797,8 +800,10 @@ class ReviewTeamOrchestrator:
         arch_edges_block = ""
         anchored = False
         base_ref: str | None = None
+        fork_context = ForkContext.UNKNOWN
         try:
             pr = self._forge.pull_request(pr_number)
+            fork_context = ForkContext.from_cross_repository(pr.is_cross_repository)
             pr_title = pr.title
             head_ref = pr.head_ref
             base_ref = pr.base_ref or None
@@ -1204,6 +1209,7 @@ class ReviewTeamOrchestrator:
             findings_line=recorded.summary_line() if recorded is not None else "",
             generated=report_json(generated_checks),
             generated_lines=report_lines(generated_checks, generated_timing),
+            fork_context=fork_context,
         )
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
@@ -1381,7 +1387,20 @@ class ReviewTeamOrchestrator:
             blocking=blocking,
         )
 
-    def _replayed_base_tip(self, pr_number: int) -> str | None:
+    def _replayed_pull_request(self, pr_number: int) -> PullRequest | None:
+        """Read the PR metadata once for a replayed run, logging any forge failure."""
+        try:
+            return self._forge.pull_request(pr_number)
+        except ForgeError as exc:
+            _log.warning(
+                "review_team.replay_base_unread",
+                pr_number=pr_number,
+                stderr=exc.message[:200],
+                consequence="the round budget count is unknown",
+            )
+            return None
+
+    def _replayed_base_tip(self, pr_number: int, *, pr: PullRequest | None = None) -> str | None:
         """Resolve the base tip of a replayed run from the clone's refs, for the round budget only.
 
         A replay fetches nothing (the fresh run at this head already
@@ -1393,16 +1412,8 @@ class ReviewTeamOrchestrator:
         Returns:
             The base tip, or None.
         """
-        try:
-            base_ref = self._forge.pull_request(pr_number).base_ref
-        except ForgeError as exc:
-            _log.warning(
-                "review_team.replay_base_unread",
-                pr_number=pr_number,
-                stderr=exc.message[:200],
-                consequence="the round budget count is unknown",
-            )
-            return None
+        loaded = pr if pr is not None else self._replayed_pull_request(pr_number)
+        base_ref = loaded.base_ref if loaded is not None else ""
         if not base_ref:
             return None
         try:
@@ -1516,10 +1527,16 @@ class ReviewTeamOrchestrator:
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha)
+        replayed_pr = self._replayed_pull_request(pr_number)
+        team.fork_context = ForkContext.from_cross_repository(
+            None if replayed_pr is None else replayed_pr.is_cross_repository
+        )
         team.round_budget = self._read_round_budget(
             pr_number,
             head_sha=head_sha,
-            base=self._replayed_base_tip(pr_number),
+            base=self._replayed_base_tip(pr_number, pr=replayed_pr)
+            if replayed_pr is not None
+            else None,
             blocking=bool(facts.open_blocking_ids),
         )
         if self._post:
@@ -2982,6 +2999,7 @@ class ReviewTeamOrchestrator:
                 self._db_path,
                 pr_number=team.pr_number,
                 head_sha=team.head_sha or "",
+                fork_context=team.fork_context,
             )
             .model_copy(
                 update={
