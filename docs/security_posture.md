@@ -13,7 +13,8 @@ Pull-request CI for a same-repository head uses the configured **self-hosted
 runner**, chosen so the review-bot team could work without burning Anthropic
 quota (since #321 its chains lead with the metered Anthropic API). A fork head
 is routed to GitHub-hosted `ubuntu-latest` even when a maintainer triggers the
-event, so fork code does not execute on the maintainer's machine. NG1 kept
+event, so the committed workflows send no fork code to the maintainer's machine
+(G2 states what that routing does not cover). NG1 kept
 every pull request on the self-hosted runner behind the actor gate;
 SP-FORK-CI-HOSTED-RUNNER amends it: an untrusted pull request is no longer
 skipped, it runs on a GitHub-hosted runner. Three controls contain the
@@ -47,7 +48,7 @@ no mutable major tag remains. A tag-move supply-chain attack (repointing `@v4`
 upstream) therefore cannot alter what runs on the self-hosted runner — the SHA
 is immutable.
 
-## G2 — `ci.yml` provenance routing (done)
+## G2 — `ci.yml` and `shellcheck.yml` provenance routing (done)
 
 Every CI job in `ci.yml` and the shellcheck job carry the provenance predicate
 directly in `runs-on`:
@@ -64,8 +65,18 @@ runs-on: >-
       || 'ubuntu-latest' }}
 ```
 
-so a fork cannot reach the self-hosted runner through these workflows, even
-when the event actor is allowlisted. The allowlist is sourced from the
+so the committed workflows never send a fork head to the self-hosted runner,
+even when the event actor is allowlisted. That is a property of these two files,
+not the boundary: a `pull_request` run reads its workflow from the pull request's
+merge ref, so a fork can edit `ci.yml` to `runs-on: self-hosted` and drop the
+predicate. Such a run starts only once a maintainer approves it: the repository
+holds every fork workflow run of an external contributor for approval
+(`gh api repos/repoachhq/repoach/actions/permissions/fork-pr-contributor-approval`
+answers `all_external_contributors`, read 2026-12-10). The routing therefore
+keeps a fork off the self-hosted runner only while that setting stands and no
+run carrying a workflow edit is approved. Nothing in this slice enforces
+either; S5 of the fork CI plan (no approval of a fork's workflow changes) is the
+slice that closes it. The allowlist is sourced from the
 `REPOACH_ALLOWED_ACTORS` repository variable (see *Fork portability* below),
 and the `'[]'` fallback remains fail-closed for self-hosted pull-request
 execution. `tests/unit/test_ci_portability.py` locks the wiring and simulates

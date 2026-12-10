@@ -40,7 +40,9 @@ jobs:
   # wheel-smoke is one trust predicate. A pull request reaches the
   # configured runner only from this repository and from an allowlisted
   # actor, or from the merge identity on the develop to main release pull
-  # request; every other pull request runs on ubuntu-latest. Rationale in
+  # request; every other pull request runs on ubuntu-latest. This holds
+  # for the workflow as committed: a pull request run reads this file
+  # from its own merge ref. Rationale and that limit in
   # docs/security_posture.md, G2.
   gate:
     name: gate

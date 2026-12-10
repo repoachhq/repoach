@@ -48,7 +48,7 @@ repository allowlist or is the configured release actor for the same-repo
 
 This slice does not add jobs, change required check names, approve workflow
 runs, alter auto-fix or auto-merge, change the merge gate, or modify runner
-host isolation. It does not execute code from a fork.
+host isolation. Its tests do not execute code from a fork.
 
 ## Trust predicate
 
@@ -76,18 +76,35 @@ not derived from a `gate` output or any value written by PR-authored code.
 - Not covered: a collaborator with write access can edit the workflow on
   their own branch. That trust exists with or without this slice
   (`docs/security_posture.md`, G2).
+- Not covered: a `pull_request` run reads its workflow from the pull
+  request's merge ref, so a fork can edit `ci.yml` to name the self-hosted
+  runner and drop the predicate. The routing is a property of the committed
+  workflows; it keeps a fork off the self-hosted runner only while fork
+  workflow runs require a maintainer's approval (repository setting
+  `fork-pr-contributor-approval`: `all_external_contributors`, read
+  2026-12-10) and no run carrying a workflow edit is approved. S5 closes
+  it.
 
 ## Acceptance criteria
 
 - A fork pull request routes `ci.yml`'s four jobs and `shellcheck.yml`'s job
   to `ubuntu-latest`, regardless of whether the actor is external or
-  allowlisted.
+  allowlisted
+  (`tests/unit/test_ci_portability.py::test_fork_pr_routes_every_ci_and_shellcheck_job_to_ubuntu_latest`,
+  `::test_maintainer_event_on_fork_pr_routes_to_ubuntu_latest`).
 - A same-repository pull request by an allowlisted actor routes to
-  `vars.REPOACH_RUNNER || 'self-hosted'`.
+  `vars.REPOACH_RUNNER || 'self-hosted'`
+  (`tests/unit/test_ci_portability.py::test_trusted_event_routes_to_the_configured_runner`,
+  case `same-repo-allowlisted-pr`).
 - A same-repository `develop` to `main` pull request by
-  `vars.REPOACH_MERGE_ACTOR` routes to the configured runner.
-- Pushes and workflow dispatches retain the configured runner.
-- No affected `runs-on` expression references `needs.*`.
+  `vars.REPOACH_MERGE_ACTOR` routes to the configured runner, and to
+  `ubuntu-latest` when either ref differs (same test, case `release-pr`;
+  `tests/unit/test_ci_admits_the_release_head.py::test_the_merge_identity_reaches_the_configured_runner_on_the_release_pair`,
+  `::test_the_merge_identity_off_the_release_pair_routes_to_ubuntu_latest`).
+- Pushes and workflow dispatches retain the configured runner (same test,
+  cases `push` and `workflow-dispatch`).
+- No affected `runs-on` expression references `needs.*`
+  (`tests/unit/test_ci_portability.py::test_no_job_runs_on_reads_needs_outputs`).
 - `gate`, `test`, `wheel-build` and `wheel-smoke` carry one identical
   `runs-on` expression and no job-level `if`, so no job routes differently
   and none is skipped again
@@ -96,8 +113,11 @@ not derived from a `gate` output or any value written by PR-authored code.
   own
   (`tests/unit/test_ci_portability.py::test_ci_and_shellcheck_declare_read_only_permissions`).
 - A pull request whose head repository object is missing routes to
-  `ubuntu-latest`, allowlisted actor included
-  (`tests/unit/test_ci_portability.py::test_pr_with_null_head_repo_routes_to_ubuntu_latest`).
+  `ubuntu-latest`, allowlisted actor included: the event carries no
+  `head.repo` key or a null `head.repo`
+  (`tests/unit/test_ci_portability.py::test_pr_with_missing_head_repo_routes_to_ubuntu_latest`),
+  or a `head.repo` whose `full_name` is null
+  (`::test_pr_with_null_head_repo_routes_to_ubuntu_latest`).
 - The `runs-on` of the four `ci.yml` jobs and of the `shellcheck.yml` job is
   one expression once whitespace is collapsed, equal to the one
   `docs/security_posture.md` quotes
@@ -109,9 +129,11 @@ not derived from a `gate` output or any value written by PR-authored code.
   (`tests/unit/test_ci_portability.py::test_no_step_reachable_from_a_pull_request_reads_a_secret`,
   `::test_a_secret_reachable_from_a_pull_request_is_named`).
 - The derived required-check names remain unchanged, and skipped jobs remain
-  subject to the existing merge gate.
-- Static checks cover the fork, same-repository, and release cases without
-  running any fork-authored code.
+  subject to the existing merge gate. No test of this slice pins the `name:`
+  of a job; the evidence is the diff, which edits no `name:` key, and the
+  required checks reported on this slice's own pull request.
+- The tests above are static: they parse and simulate the committed
+  workflows and run no fork-authored code.
 
 ## Dependencies and risks
 
