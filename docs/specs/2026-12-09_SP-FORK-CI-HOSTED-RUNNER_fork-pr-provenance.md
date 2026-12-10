@@ -21,7 +21,7 @@ constraints: {}
 
 ## Status
 
-Implemented in this worktree as S1 of the fork CI path.
+S1: provenance routing for `ci.yml` and `shellcheck.yml`.
 
 ## Goal
 

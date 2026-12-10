@@ -35,6 +35,13 @@ jobs:
   # and reason; every step of the other jobs but Selection is gated on
   # its own job_<id>, so an unaffected job still runs, still expands its
   # matrix and concludes success under the name repoach requires.
+  #
+  # SP-FORK-CI-HOSTED-RUNNER: the runs-on of gate, test, wheel-build and
+  # wheel-smoke is one trust predicate. A pull request reaches the
+  # configured runner only from this repository and from an allowlisted
+  # actor, or from the merge identity on the develop to main release pull
+  # request; every other pull request runs on ubuntu-latest. Rationale in
+  # docs/security_posture.md, G2.
   gate:
     name: gate
     runs-on: >-
