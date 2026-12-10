@@ -105,11 +105,15 @@ git config core.hooksPath .githooks
 - The enforcement contact for the [Code of Conduct](CODE_OF_CONDUCT.md)
   is named there, not here.
 
-> **Note on forks:** CI and the review bench run on self-hosted
-> runners behind an actor allowlist (`vars.REPOACH_ALLOWED_ACTORS`),
-> so workflows do not run automatically on a PR from a fork. A
-> maintainer comments `/repoach review` to run the pipeline on it by
-> hand — nothing is wrong with your PR if its checks show as skipped.
+> **Note on forks:** the self-hosted runner is reserved for
+> same-repository pull requests from an actor on the allowlist
+> (`vars.REPOACH_ALLOWED_ACTORS`). On a PR from a fork, `CI` and
+> `ShellCheck` run on GitHub-hosted `ubuntu-latest` once a maintainer
+> approves the workflow run, so their checks report a real result
+> ([docs/security_posture.md](docs/security_posture.md)). The review
+> bench stays behind the allowlist: its jobs show as skipped until a
+> maintainer comments `/repoach review` to run it by hand. Nothing is
+> wrong with your PR in either case.
 
 ## License
 
