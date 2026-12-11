@@ -1,11 +1,11 @@
 ---
 id: SP-AGY-FAILURE-MEASUREMENT
 title: Structured measurement of agy quota and auth failure output
-version: 0.4.1
+version: 0.4.2
 status: approved
 author: agent
 created: 2026-12-06
-updated: 2026-12-07
+updated: 2026-12-09
 
 owns:
   code: [src/repoach/llm_proxy/providers/antigravity/measure.py]
@@ -27,6 +27,7 @@ constraints:
 
 ## Changelog
 
+- v0.4.2 (2026-12-09, #404): AC14 covers the request id on the measurement line. No behavior change.
 - v0.4.1 (2026-12-07, PR #388 review): every test this spec's change added is listed in an AC. AC9 covers a `stdout` of event lines only, AC11 the `--version` `stderr`, AC13 the five unmeasured kinds of G3. Intent and G2 say on which paths the line is emitted. No behavior change.
 - v0.4 (2026-12-07, PR #388 review, owner decision): G6 becomes one invariant over every string that leaves a failed turn, with a threat model, a closed pattern table and its stop rule; the bare `4/0` OAuth code enters the table, other shapes are a non-goal (#403). `status` is redacted and capped (G2). Behavior covers a non-zero exit with a `SUCCESS` result. `clip_agy_text` replaces `redact_agy_error`. AC11 to AC13.
 - v0.3.1 (2026-12-07, PR #388 review): no stream event reaches an exit or missing-result error message: their stdout fallback is the non-event lines (G6, AC9). A non-string non-empty `error` is recorded as redacted, capped JSON instead of None (G2, AC10). `agy_exit_error` takes an `AgyTurnOutput`, whose payload is derived from its stdout.
@@ -181,6 +182,7 @@ When the error text contains `max_output_tokens`, `OutputCapExceededError` is ra
 - [x] AC11: A canary of every pattern-table shape, planted in every inlet (`stderr`, plain `stdout` line, event line, `error` string, dict key and value, `status` string and dict, unknown payload key), reaches no log line, `raw_error`, exception message or SSE on any of the five failure paths; `status` is a string of at most 200 characters; the record of a non-zero exit with a `SUCCESS` result has `status="SUCCESS"` and an empty `stdout_tail`. `as_dict()` redacts a field its builder did not, and so do the tool-step message and the version messages, for the `--version` `stdout` and for the `stderr` of a failing probe. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_failure_canary_never_reaches_any_sink` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_measurement_as_dict_redacts_every_field` `pytest -q tests/unit/test_antigravity_cli_provider.py::test_agy_tool_name_and_version_text_are_redacted`
 - [x] AC12: Each row of the pattern table masks its sample and keeps its lookalike. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_redact_agy_text_table_masks_samples_and_keeps_lookalikes`
 - [x] AC13: A timeout, a spawn failure, a tool step, an over-long `stdout` line and a version failure log no measurement and carry no `raw_error` (G3). `pytest -q tests/unit/test_antigravity_cli_provider.py::test_antigravity_non_terminal_failures_emit_no_measure`
+- [x] AC14: When a request id is supplied, the `ANTIGRAVITY_FAILURE_MEASURE` line includes `request_id=<id>` before the JSON payload on a non-zero exit, a missing result or a non-`SUCCESS` status. `pytest -q tests/unit/test_antigravity_cli_provider.py::test_measure_log_line_carries_request_id`
 
 ## Open Questions
 
