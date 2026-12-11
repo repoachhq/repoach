@@ -82,6 +82,7 @@ from ..project.spec_source import (
     SpecResolution,
     declared_spec_missing,
     resolve_spec,
+    unparsed_spec_lines,
 )
 from ..providers.select import require_provider_ready
 from ..providers.usage import (
@@ -765,7 +766,7 @@ class ReviewTeamOrchestrator:
         """
         cached = self._completed_run(pr_number)
         if cached is not None:
-            return self._replay(pr_number, cached)
+            return self._replay(pr_number, cached, spec_flag=spec_flag)
         try:
             diff = self._forge.diff(pr_number).text
         except ForgeError as exc:
@@ -814,6 +815,7 @@ class ReviewTeamOrchestrator:
                 sources=load_project_config(project_root(self._config_root)).review.spec_sources,
                 root=self._repo_root,
             )
+            self._warn_unparsed_spec_lines(pr_number, declared, pr.body)
             spec = self._load_declared_spec(declared)
             if spec is not None:
                 spec_plan_md = spec.raw_markdown
@@ -1387,6 +1389,18 @@ class ReviewTeamOrchestrator:
             blocking=blocking,
         )
 
+    def _warn_unparsed_spec_lines(
+        self, pr_number: int, declared: SpecResolution, description: str
+    ) -> None:
+        """Warn for each ``Spec:`` line the strict declaration pattern rejects.
+
+        Silent when the description itself declared the spec.
+        """
+        if declared.source == "description":
+            return
+        for line in unparsed_spec_lines(description):
+            _log.warning("review_team.unparsed_spec_line", pr_number=pr_number, line=line[:120])
+
     def _replayed_pull_request(self, pr_number: int) -> PullRequest | None:
         """Read the PR metadata once for a replayed run, logging any forge failure."""
         try:
@@ -1428,11 +1442,16 @@ class ReviewTeamOrchestrator:
             )
             return None
 
-    def _replay(self, pr_number: int, run: ReviewRun) -> TeamOutcome:
+    def _replay(
+        self, pr_number: int, run: ReviewRun, *, spec_flag: str | None = None
+    ) -> TeamOutcome:
         """Return the outcome of ``run`` at its head without calling any reviewer.
 
-        The stored reviewer outcomes, refutations and spec fields are
-        read back, except the spec coverage: it is derived data, so it is
+        The stored reviewer outcomes and refutations are read back. The
+        spec declaration is re-resolved from the PR's current description,
+        branch and the ``--spec`` flag (no model call): a changed
+        declaration replaces the stored one. The spec coverage is derived
+        data, so it is
         recomputed at the head with the current rule and its row rewritten
         (:meth:`_replayed_spec_coverage`, no model call); the findings of the head are already in the ledger, and
         the ``findings:`` counts are recounted against it without a write
@@ -1465,12 +1484,44 @@ class ReviewTeamOrchestrator:
         spec_covered = spec.get("spec_covered")
         spec_coverage_line = ""
         spec_source = _optional_str(spec.get("spec_source"))
+        replayed_pr = self._replayed_pull_request(pr_number)
+        if replayed_pr is not None:
+            declared = resolve_spec(
+                flag=spec_flag,
+                description=replayed_pr.body,
+                branch=replayed_pr.head_ref,
+                sources=load_project_config(project_root(self._config_root)).review.spec_sources,
+                root=self._repo_root,
+            )
+            self._warn_unparsed_spec_lines(pr_number, declared, replayed_pr.body)
+            live_spec_id, live_spec_source, live_spec_missing = self._live_declaration(declared)
+            stored_ownership = spec_source == RESOLUTION_OWNERSHIP and spec_id is None
+            unchanged = (
+                (live_spec_id is None and not live_spec_missing)
+                if stored_ownership
+                else (spec_id, spec_source, spec_missing)
+                == (live_spec_id, live_spec_source, live_spec_missing)
+            )
+            if not unchanged:
+                _log.info(
+                    "review_team.replay_spec_changed",
+                    pr_number=pr_number,
+                    stored_spec_id=spec_id,
+                    stored_spec_source=spec_source,
+                    live_spec_id=live_spec_id,
+                    live_spec_source=live_spec_source,
+                )
+                spec_id = live_spec_id
+                spec_source = live_spec_source
+                spec_missing = live_spec_missing
+                spec_covered = None
         grading = None
         if not spec_missing:
             grading = self._replayed_spec_coverage(
                 pr_number,
                 spec_id=None if spec_source == RESOLUTION_OWNERSHIP else spec_id,
                 head_sha=head_sha,
+                pr=replayed_pr,
             )
             if grading is not None and grading.rows:
                 spec_covered = all(row.covered for row in grading.rows)
@@ -1527,7 +1578,6 @@ class ReviewTeamOrchestrator:
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha)
-        replayed_pr = self._replayed_pull_request(pr_number)
         team.fork_context = ForkContext.from_pull_request(replayed_pr)
         team.round_budget = self._read_round_budget(
             pr_number,
@@ -1757,8 +1807,22 @@ class ReviewTeamOrchestrator:
             return None
         return CoverageGrading(rows=[row])
 
+    def _live_declaration(self, declared: SpecResolution) -> tuple[str | None, str | None, bool]:
+        """Return the spec id, source and missing flag a declaration yields now."""
+        spec = self._load_declared_spec(declared)
+        if spec is not None:
+            return spec.id, declared.source, False
+        if declared_spec_missing(declared, self._repo_root):
+            return declared.spec_id, declared.source, True
+        return None, None, False
+
     def _replayed_spec_coverage(
-        self, pr_number: int, *, spec_id: str | None, head_sha: str
+        self,
+        pr_number: int,
+        *,
+        spec_id: str | None,
+        head_sha: str,
+        pr: PullRequest | None = None,
     ) -> CoverageGrading | None:
         """Recompute the coverage of a replayed run at its head with the current rule.
 
@@ -1768,7 +1832,8 @@ class ReviewTeamOrchestrator:
         when its rule is retired (SP-PLAN-SELECTOR-AUDIT-WIRE 0.3).
         """
         try:
-            base_ref = self._forge.pull_request(pr_number).base_ref or None
+            loaded = pr if pr is not None else self._forge.pull_request(pr_number)
+            base_ref = loaded.base_ref or None
             changed = diff_files(self._forge.diff(pr_number).text)
         except ForgeError as exc:
             _log.warning(

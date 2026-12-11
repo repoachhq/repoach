@@ -15,9 +15,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import structlog
+from structlog.testing import capture_logs
 
 from repoach.forge.protocol import ForgeWriteBarrier
 from repoach.gates.config import DEFAULT_REFUTER_BUDGET
+from repoach.project.spec_source import SPEC_LINE_RE, unparsed_spec_lines
 from repoach.review import orchestrator
 from repoach.review.auto_merge import decide_at_head
 from repoach.review.findings import (
@@ -135,13 +138,19 @@ class _Forge:
 
     name = "github"
 
-    def __init__(self) -> None:
+    def __init__(self, body: str = "") -> None:
         self.barrier = ForgeWriteBarrier()
         self.reads = 0
+        self.body = body
 
     def pull_request(self, pr_number: int) -> SimpleNamespace:
         self.reads += 1
-        return SimpleNamespace(base_ref="develop", is_cross_repository=False)
+        return SimpleNamespace(
+            base_ref="develop",
+            head_ref="docs/sp-drafty",
+            body=self.body,
+            is_cross_repository=False,
+        )
 
     def diff(self, pr_number: int) -> SimpleNamespace:
         self.reads += 1
@@ -221,7 +230,9 @@ def _cached_run_with_stale_row(db: Path, head: str, *, covered: bool) -> None:
     )
 
 
-def _replay(repo: Path, db: Path, head: str, forge: _Forge) -> orchestrator.TeamOutcome:
+def _replay(
+    repo: Path, db: Path, head: str, forge: _Forge, *, spec_flag: str | None = None
+) -> orchestrator.TeamOutcome:
     return ReviewTeamOrchestrator(
         forge=forge,
         db_path=db,
@@ -229,7 +240,7 @@ def _replay(repo: Path, db: Path, head: str, forge: _Forge) -> orchestrator.Team
         repo_root=repo,
         head_sha=head,
         config_root=repo,
-    ).review_pr(7)
+    ).review_pr(7, spec_flag=spec_flag)
 
 
 def test_replay_recomputes_a_stale_row_of_a_draft_spec_and_the_gate_merges(
@@ -424,3 +435,89 @@ def test_gate_refuses_when_a_stale_row_cannot_be_recomputed(
     assert decision.reasons == ([failure] if stored_covered else [_UNRECORDED_BASE, failure])
     assert facts.spec_recompute_failure == failure
     assert len(fetch_spec_coverage(db, 7, head_sha=head)) == 1
+
+
+def _other_spec(repo: Path) -> None:
+    text = _spec("draft").replace("SP-DRAFTY", "SP-OTHER").replace("test_drafty", "test_other")
+    (repo / "docs/specs/2026-10-26_SP-OTHER_other.md").write_text(text, encoding="utf-8")
+
+
+def test_replay_re_resolves_changed_spec_declaration(
+    tmp_path: Path, model_calls: _ModelCalls
+) -> None:
+    repo, head = _repo(tmp_path, "draft")
+    _other_spec(repo)
+    db = tmp_path / "state" / "review.db"
+    _cached_run_with_stale_row(db, head, covered=True)
+
+    team = _replay(repo, db, head, _Forge(body="Spec: SP-OTHER\n"))
+
+    assert team.cached is True
+    assert model_calls.calls == 0
+    assert team.spec_id == "SP-OTHER"
+    assert team.spec_source == "description"
+    assert team.spec_missing is False
+    assert fetch_spec_coverage(db, 7, head_sha=head)[-1].spec_id == "SP-OTHER"
+
+
+def test_replay_re_resolves_changed_spec_flag(tmp_path: Path, model_calls: _ModelCalls) -> None:
+    repo, head = _repo(tmp_path, "draft")
+    _other_spec(repo)
+    db = tmp_path / "state" / "review.db"
+    _cached_run_with_stale_row(db, head, covered=True)
+
+    team = _replay(repo, db, head, _Forge(), spec_flag="SP-OTHER")
+
+    assert model_calls.calls == 0
+    assert team.spec_id == "SP-OTHER"
+    assert team.spec_source == "flag"
+
+
+def test_replay_re_resolves_missing_spec_declaration(
+    tmp_path: Path, model_calls: _ModelCalls
+) -> None:
+    repo, head = _repo(tmp_path, "draft")
+    db = tmp_path / "state" / "review.db"
+    _cached_run_with_stale_row(db, head, covered=True)
+
+    team = _replay(repo, db, head, _Forge(body="Spec: SP-GONE\n"))
+
+    assert model_calls.calls == 0
+    assert team.spec_id == "SP-GONE"
+    assert team.spec_source == "description"
+    assert team.spec_missing is True
+    assert team.spec_covered is None
+    assert team.spec_coverage_line == ""
+
+
+def test_replay_keeps_an_unchanged_declaration(tmp_path: Path, model_calls: _ModelCalls) -> None:
+    repo, head = _repo(tmp_path, "draft")
+    db = tmp_path / "state" / "review.db"
+    _cached_run_with_stale_row(db, head, covered=False)
+
+    with capture_logs() as logs:
+        team = _replay(repo, db, head, _Forge())
+
+    assert team.spec_id == "SP-DRAFTY"
+    assert team.spec_source == "branch"
+    assert not [log for log in logs if log["event"] == "review_team.replay_spec_changed"]
+
+
+def test_unparsed_spec_line_warns_without_matching_strict_regex(
+    tmp_path: Path, model_calls: _ModelCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    line = "Spec: SP-DRAFTY (extra)"
+    assert SPEC_LINE_RE.search(line) is None
+    assert unparsed_spec_lines(f"intro\n  {line}  \nSpec: SP-DRAFTY\nspecs: x\n") == [line]
+    monkeypatch.setattr(orchestrator, "_log", structlog.get_logger("replay.test"))
+    repo, head = _repo(tmp_path, "draft")
+    db = tmp_path / "state" / "review.db"
+    _cached_run_with_stale_row(db, head, covered=False)
+
+    with capture_logs() as logs:
+        team = _replay(repo, db, head, _Forge(body=f"{line}\n"))
+
+    warned = [log for log in logs if log["event"] == "review_team.unparsed_spec_line"]
+    assert [log["line"] for log in warned] == [line]
+    assert warned[0]["pr_number"] == 7
+    assert team.spec_source == "branch"
