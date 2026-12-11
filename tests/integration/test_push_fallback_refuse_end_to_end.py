@@ -95,6 +95,10 @@ def _seed_repo(tmp_path: Path) -> tuple[Path, Path]:
     work = tmp_path / "work"
     _run_git(["clone", "-q", str(origin), str(work)], tmp_path)
     _run_git(["checkout", "-q", "-b", "develop"], work)
+    # CI runners have no global git identity; the coder fix commits as the
+    # configured identity, so the test repo must carry one locally.
+    _run_git(["config", "user.email", "t@t"], work)
+    _run_git(["config", "user.name", "t"], work)
     (work / "readme.txt").write_text("seed\n", encoding="utf-8")
     _run_git(["add", "readme.txt"], work)
     _run_git(
