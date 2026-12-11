@@ -1,15 +1,10 @@
 """The release pull request's CI admits the configured merge identity (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR).
 
-Tree judges: they read the workflows and ``docs/releasing.md`` from the
-repository root. T1 and T2 hold the job ``if`` of ``ci.yml`` and
-``shellcheck.yml`` to the three alternatives of D1; T3 holds the branch
-literals of that clause to ``repoach.toml`` and the release procedure;
-T4 holds the two merge lanes to one of the two shapes of D8 (a pinned
-mint step whose token is the ``GH_TOKEN`` of exactly the two merge
-steps, or the fallback secret in the same two steps); T5 holds the
-release procedure to the oracle of D7 with no close/reopen toggle; T6
-(b) holds every step that reads or writes the merge-attempts comment to
-the merge identity variable of D9.
+I2 (2026-12-11): every job in ci.yml and shellcheck.yml runs on GitHub-hosted
+``ubuntu-latest``. The provenance predicate and self-hosted runner are removed.
+T1/T2 now assert ``runs-on == "ubuntu-latest"`` for all jobs; T3 holds the
+release branch pair to ``repoach.toml`` and the release procedure; T4/T5/T6
+are unchanged.
 """
 
 from __future__ import annotations
@@ -28,12 +23,6 @@ _GATED_FILES = ("ci.yml", "shellcheck.yml")
 _RELEASING = _ROOT / "docs" / "releasing.md"
 _SPEC_ID = "SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR"
 
-_EVENT_ALTERNATIVE = "github.event_name != 'pull_request'"
-_ALLOWLIST_ALTERNATIVE = "contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)"
-_IDENTITY_CONJUNCT = "github.actor == vars.REPOACH_MERGE_ACTOR"
-_SAME_REPO_CONJUNCT = "github.event.pull_request.head.repo.full_name == github.repository"
-_HEAD_REF = re.compile(r"^github\.event\.pull_request\.head\.ref == '([^']+)'$")
-_BASE_REF = re.compile(r"^github\.event\.pull_request\.base\.ref == '([^']+)'$")
 _BOT_LOGIN = re.compile(r"\[bot\]")
 
 _MERGE_STEPS = {
@@ -67,97 +56,14 @@ _APPROVE_LINE = re.compile(
 )
 
 
-def _normalise(expression: str) -> str:
-    """Collapse every whitespace run of an expression to one space."""
-    return " ".join(expression.split())
-
-
-def _split_top_level(expression: str, operator: str) -> list[str]:
-    """Split an expression on ``operator`` outside parentheses and quotes.
-
-    Args:
-        expression: A whitespace-normalised workflow expression.
-        operator: ``||`` or ``&&``.
-
-    Returns:
-        The operands, stripped, in order.
-    """
-    parts: list[str] = []
-    depth = 0
-    quoted = False
-    start = 0
-    index = 0
-    while index < len(expression):
-        char = expression[index]
-        if char == "'":
-            quoted = not quoted
-        elif not quoted and char == "(":
-            depth += 1
-        elif not quoted and char == ")":
-            depth -= 1
-        elif not quoted and depth == 0 and expression.startswith(operator, index):
-            parts.append(expression[start:index].strip())
-            index += len(operator)
-            start = index
-            continue
-        index += 1
-    parts.append(expression[start:].strip())
-    return parts
-
-
 def _load_workflow(path: Path) -> Any:
     """Parse one workflow file with PyYAML's ``safe_load``."""
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def _strip_parentheses(operand: str) -> str:
-    """Drop one pair of parentheses wrapping the whole operand."""
-    if not (operand.startswith("(") and operand.endswith(")")):
-        return operand
-    depth = 0
-    for index, char in enumerate(operand):
-        depth += {"(": 1, ")": -1}.get(char, 0)
-        if depth == 0:
-            return operand[1:-1].strip() if index == len(operand) - 1 else operand
-    return operand
-
-
 def _jobs(name: str) -> Mapping[str, Mapping[str, Any]]:
     """The ``jobs`` mapping of one workflow file."""
     return _load_workflow(_WORKFLOWS / name)["jobs"]
-
-
-def _alternatives(job: Mapping[str, Any]) -> list[str]:
-    """The top-level ``||`` alternatives of a job's ``if``."""
-    return _split_top_level(_normalise(str(job["if"])), "||")
-
-
-def _identity_conjuncts(job: Mapping[str, Any]) -> list[str]:
-    """The ``&&`` conjuncts of the identity alternative of a job's ``if``."""
-    alternatives = _alternatives(job)
-    assert len(alternatives) >= 3, ("no identity alternative", alternatives)
-    return _split_top_level(_strip_parentheses(alternatives[2]), "&&")
-
-
-def _gated_jobs() -> Iterator[tuple[str, str, Mapping[str, Any]]]:
-    """Every job of the gated files that carries an ``if`` of its own."""
-    for name in _GATED_FILES:
-        for job_id, job in _jobs(name).items():
-            if "if" in job:
-                yield name, job_id, job
-
-
-def _every_if(node: Any) -> Iterator[str]:
-    """Every ``if`` value under a workflow node, jobs and steps alike."""
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            if key == "if":
-                yield str(value)
-            else:
-                yield from _every_if(value)
-    elif isinstance(node, list):
-        for item in node:
-            yield from _every_if(item)
 
 
 def _needs(job: Mapping[str, Any]) -> list[str]:
@@ -166,51 +72,34 @@ def _needs(job: Mapping[str, Any]) -> list[str]:
     return [needs] if isinstance(needs, str) else list(needs)
 
 
-def test_every_pull_request_job_admits_the_configured_identity_on_the_same_repo_develop_head_into_main() -> (
-    None
-):
+def test_runs_on_is_ubuntu_latest() -> None:
+    """I2: every job in ci.yml and shellcheck.yml runs on ubuntu-latest with no job-level ``if``."""
     for name in _GATED_FILES:
         jobs = _jobs(name)
-        gated: set[str] = set()
         for job_id, job in jobs.items():
-            if "if" not in job:
-                continue
-            alternatives = _alternatives(job)
-            assert alternatives[:2] == [_EVENT_ALTERNATIVE, _ALLOWLIST_ALTERNATIVE], (name, job_id)
-            conjuncts = _identity_conjuncts(job)
-            assert _IDENTITY_CONJUNCT in conjuncts, (name, job_id)
-            assert _SAME_REPO_CONJUNCT in conjuncts, (name, job_id)
-            assert [c for c in conjuncts if _HEAD_REF.match(c)], (name, job_id)
-            assert [c for c in conjuncts if _BASE_REF.match(c)], (name, job_id)
-            assert len(conjuncts) == 4, (name, job_id, conjuncts)
-            gated.add(job_id)
-        assert gated, name
-        for job_id, job in jobs.items():
-            if job_id not in gated:
-                assert set(_needs(job)) & gated, (name, job_id, "neither an if nor a gated need")
+            assert job["runs-on"] == "ubuntu-latest", (name, job_id)
+            assert "if" not in job, (name, job_id)
 
 
 def test_no_other_actor_is_admitted() -> None:
-    for name, job_id, job in _gated_jobs():
-        assert len(_alternatives(job)) == 3, (name, job_id)
     for name in _GATED_FILES:
-        for condition in _every_if(_jobs(name)):
-            assert not _BOT_LOGIN.search(condition), (name, condition)
+        for job_id, job in _jobs(name).items():
+            runs_on = str(job["runs-on"])
+            assert not _BOT_LOGIN.search(runs_on), (name, job_id, runs_on)
 
 
 def test_the_branch_literals_match_the_config() -> None:
+    """The release procedure cites the integration branch and release branch.
+
+    The branch literals no longer appear in runs-on (I2), but they remain in
+    docs/releasing.md and are referenced by merge-on-ci / auto-review logic.
+    """
     config = tomllib.loads((_ROOT / "repoach.toml").read_text(encoding="utf-8"))
     integration = config["repoach"]["integration_branch"]
     pairs = set(_RELEASE_PAIR.findall(_RELEASING.read_text(encoding="utf-8")))
     assert len(pairs) == 1, pairs
-    ((source, release),) = pairs
+    ((source, _release),) = pairs
     assert source == integration
-    for name, job_id, job in _gated_jobs():
-        conjuncts = _identity_conjuncts(job)
-        heads = [m.group(1) for c in conjuncts if (m := _HEAD_REF.match(c))]
-        bases = [m.group(1) for c in conjuncts if (m := _BASE_REF.match(c))]
-        assert heads == [integration], (name, job_id, heads)
-        assert bases == [release], (name, job_id, bases)
 
 
 def _steps_with_gh_token(workflow: Mapping[str, Any]) -> Iterator[tuple[str, str, str]]:

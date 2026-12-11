@@ -57,9 +57,16 @@ def test_ci_smokes_the_built_wheel_on_both_pythons() -> None:
     assert "dist/repoach-*.whl" in run
 
 
-def test_ci_wheel_jobs_keep_the_untrusted_pr_gate() -> None:
+def test_ci_wheel_jobs_all_run_on_ubuntu_latest() -> None:
+    """I2: every ci.yml job runs on GitHub-hosted ``ubuntu-latest``.
+
+    No self-hosted runner remains, so no job may carry a runner expression or
+    a job-level ``if`` that would skip a required check.
+    """
     jobs = _jobs()
-    assert jobs["wheel-build"]["if"] == jobs["test"]["if"]
+    for job_id in ("gate", "test", "wheel-build", "wheel-smoke"):
+        assert jobs[job_id]["runs-on"] == "ubuntu-latest", job_id
+        assert "if" not in jobs[job_id], job_id
 
 
 def test_ci_actions_are_pinned_to_a_commit_sha() -> None:

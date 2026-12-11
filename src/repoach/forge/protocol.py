@@ -30,6 +30,7 @@ from __future__ import annotations
 import functools
 import itertools
 import re
+import shlex
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -37,7 +38,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from ..core.logging import get_logger
 from .runner import CommandResult
@@ -484,6 +485,21 @@ class PullRequest(_Model):
         base_ref: Target branch name.
         url: Web URL.
         draft: True for a draft / work-in-progress change.
+        is_cross_repository: True when the head lives in another
+            repository (a fork): ``origin`` has no ``refs/heads/<head_ref>``
+            for it, only :meth:`Forge.head_ref_spec` (SP-FORK-GATE-HEAD-REF);
+            False when the head is positively identified as same-repository
+            (or for legacy GitLab payloads without project ids, where
+            ``provenance_known`` stays ``False``); ``None`` when omitted or
+            when the forge payload omitted or malformed the provenance field
+            so security-sensitive callers fail closed.
+        provenance_known: Whether provenance was positively established as
+            same-repository or cross-repository. Excluded from JSON
+            serialisation so recorded GitLab conformance fixtures keep their
+            exact shape; defaults to ``False`` when ``is_cross_repository``
+            is omitted and is reconciled to ``True`` whenever a strict
+            boolean ``is_cross_repository`` is explicitly supplied without
+            ``provenance_known=False``.
     """
 
     number: int
@@ -496,6 +512,35 @@ class PullRequest(_Model):
     base_ref: str = ""
     url: str = ""
     draft: bool = False
+    is_cross_repository: StrictBool | None = None
+    provenance_known: StrictBool = Field(default=False, exclude=True)
+
+    @model_validator(mode="after")
+    def _reconcile_provenance(self) -> PullRequest:
+        """Keep provenance fail-closed and reject contradictory known states."""
+        if self.is_cross_repository is None:
+            if "provenance_known" in self.model_fields_set and self.provenance_known:
+                raise ValueError("provenance_known cannot be True when is_cross_repository is None")
+            object.__setattr__(self, "provenance_known", False)
+        elif self.is_cross_repository is True:
+            if "provenance_known" in self.model_fields_set and not self.provenance_known:
+                raise ValueError(
+                    "provenance_known cannot be False when is_cross_repository is True"
+                )
+            object.__setattr__(self, "provenance_known", True)
+        elif (
+            "is_cross_repository" in self.model_fields_set
+            and "provenance_known" not in self.model_fields_set
+        ):
+            object.__setattr__(self, "provenance_known", True)
+        return self
+
+    @property
+    def verified_cross_repository(self) -> bool | None:
+        """Strict cross-repository flag when provenance is verified, else ``None``."""
+        if not self.provenance_known:
+            return None
+        return self.is_cross_repository
 
 
 class Diff(_Model):
@@ -969,6 +1014,16 @@ class Forge(Protocol):
         """
         ...
 
+    def head_ref_spec(self, number: int) -> str:
+        """The ref on ``origin`` holding the change's head, fork or not.
+
+        GitHub ``refs/pull/<N>/head``, GitLab
+        ``refs/merge-requests/<iid>/head``: the ref :meth:`fetch_head`
+        fetches and the one a fork's tip is read from with ``git
+        ls-remote`` (SP-FORK-GATE-HEAD-REF).
+        """
+        ...
+
     def fetch_head(self, number: int) -> str:
         """Fetch the change's head into the local clone; return the ref fetched."""
         ...
@@ -995,6 +1050,41 @@ def diff_files(text: str) -> list[str]:
         if new:
             files.append(new)
     return files
+
+
+def diff_touched_paths(text: str) -> list[str]:
+    """Return both pre-image and post-image paths from diff headers.
+
+    Args:
+        text: A unified diff in git's format.
+
+    Returns:
+        The old and new repository-relative paths, in header order.
+
+    Raises:
+        ValueError: A ``diff --git`` header is not complete or does not carry
+            the expected ``a/`` and ``b/`` prefixes, or the text has no
+            ``diff --git`` header.
+    """
+    paths: list[str] = []
+    found_header = False
+    for line in text.splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        found_header = True
+        try:
+            fields = shlex.split(line)
+        except ValueError as exc:
+            raise ValueError("malformed diff header") from exc
+        if len(fields) != 4 or fields[:2] != ["diff", "--git"]:
+            raise ValueError("malformed diff header")
+        old_path, new_path = fields[2:]
+        if not old_path.startswith("a/") or not new_path.startswith("b/"):
+            raise ValueError("diff header lacks a/ and b/ paths")
+        paths.extend((old_path[2:], new_path[2:]))
+    if not found_header:
+        raise ValueError("diff contains no diff --git headers")
+    return paths
 
 
 def neutralise_html_comments(text: str) -> str:

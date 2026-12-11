@@ -375,7 +375,12 @@ def _coder_round(kind: str, tmp_path: Path) -> FindingStatus:
     forge = MagicMock()
     forge.name = "github"
     forge.pull_request.return_value = PullRequest(
-        number=307, base_ref="develop", head_ref="fix/x", state="open", head_sha=HEAD_79B
+        number=307,
+        base_ref="develop",
+        head_ref="fix/x",
+        state="open",
+        head_sha=HEAD_79B,
+        is_cross_repository=False,
     )
     forge.diff.return_value = Diff(text="diff")
     forge.checks.side_effect = real.checks

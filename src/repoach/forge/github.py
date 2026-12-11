@@ -501,16 +501,28 @@ def comment_from_github(payload: dict[str, object]) -> Comment:
     )
 
 
+def _cross_repository_from_github(payload: dict[str, object]) -> bool | None:
+    """Return strict boolean ``isCrossRepository``, or ``None`` when absent or malformed."""
+    raw = payload.get("isCrossRepository")
+    return raw if isinstance(raw, bool) else None
+
+
 def pull_request_from_github(payload: dict[str, object], *, number: int) -> PullRequest:
     """Normalise a ``gh pr view/list --json`` payload into a :class:`PullRequest`.
 
-    Missing fields default to empty values — the historical callers
+    Missing text fields default to empty values — the historical callers
     read every field with ``.get(...) or ""`` and keep doing so here.
+    ``isCrossRepository`` is never coerced with ``bool(...)``: only an
+    exact JSON boolean produces ``True`` or ``False``, while absent,
+    ``null``, or non-boolean values preserve uncertainty as
+    ``is_cross_repository=None`` and ``provenance_known=False`` so
+    fail-closed guards refuse them (SP-FORK-NO-AUTOFIX-OR-BOT-MERGE).
     """
     author = payload.get("author")
     login = author.get("login") if isinstance(author, dict) else None
     raw_state = str(payload.get("state") or "OPEN").upper()
     raw_number = _int_or_none(payload.get("number"))
+    cross_repo = _cross_repository_from_github(payload)
     return PullRequest(
         number=raw_number if raw_number is not None else number,
         title=str(payload.get("title") or ""),
@@ -522,6 +534,7 @@ def pull_request_from_github(payload: dict[str, object], *, number: int) -> Pull
         base_ref=str(payload.get("baseRefName") or ""),
         url=str(payload.get("url") or ""),
         draft=bool(payload.get("isDraft")),
+        is_cross_repository=cross_repo,
     )
 
 
@@ -833,7 +846,7 @@ class GitHubForge:
             return api_result
         head_probe = ["cat-file", "-e", f"{head}^{{commit}}"]
         if not self._run_git(head_probe).ok:
-            self._run_git(["fetch", "--quiet", "origin", self._head_ref_spec(pr_number)])
+            self._run_git(["fetch", "--quiet", "origin", self.head_ref_spec(pr_number)])
             if not self._run_git(head_probe).ok:
                 _log.warning(
                     "gh_client.pr_diff_fallback_head_unavailable",
@@ -858,10 +871,9 @@ class GitHubForge:
         )
         return diff
 
-    @staticmethod
-    def _head_ref_spec(pr_number: int) -> str:
-        """The server-side ref holding a PR's head (``refs/pull/<N>/head``)."""
-        return f"refs/pull/{pr_number}/head"
+    def head_ref_spec(self, number: int) -> str:
+        """The server-side ref holding a PR's head (``refs/pull/<N>/head``), fork or not."""
+        return f"refs/pull/{number}/head"
 
     def _pr_view(self, pr_number: int) -> dict[str, object] | None:
         """Fetch PR metadata as a JSON dict.
@@ -1428,7 +1440,8 @@ class GitHubForge:
                 "view",
                 str(number),
                 "--json",
-                "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft",
+                "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft,"
+                "isCrossRepository",
             ]
         )
         if not res.ok:
@@ -2031,7 +2044,7 @@ class GitHubForge:
             "--state",
             "open",
             "--json",
-            "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft",
+            "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft,isCrossRepository",
             "--limit",
             "100",
         ]
@@ -2125,6 +2138,7 @@ class GitHubForge:
             base_ref=base,
             url=url,
             draft=draft,
+            is_cross_repository=False,
         )
 
     def fetch_head(self, number: int) -> str:
@@ -2133,7 +2147,7 @@ class GitHubForge:
         Raises:
             ForgeError: ``git fetch`` failed.
         """
-        ref = self._head_ref_spec(number)
+        ref = self.head_ref_spec(number)
         res = self._run_git(["fetch", "--quiet", "origin", ref])
         if not res.ok:
             raise ForgeError(res.stderr.strip()[:200] or f"git fetch {ref} failed")

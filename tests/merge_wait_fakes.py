@@ -301,6 +301,7 @@ class MergeWaitFixtureForge:
             "url": f"https://forge.example.com/org/{REPOSITORY.split('/')[1]}/pull/{pr.number}",
             "headRefOid": pr.head_sha,
             "isDraft": pr.draft,
+            "isCrossRepository": False,
             "mergeable": "MERGEABLE",
             "mergeStateStatus": self.merge_state,
             "statusCheckRollup": self._rollup(pr),
@@ -319,7 +320,11 @@ class MergeWaitFixtureForge:
         if args[:2] == ["pr", "list"]:
             base = args[args.index("--base") + 1] if "--base" in args else None
             rows = [
-                self._view(pr, "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft")
+                self._view(
+                    pr,
+                    "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft,"
+                    "isCrossRepository",
+                )
                 for pr in self.prs.values()
                 if pr.state == "OPEN" and (base is None or pr.base == base)
             ]

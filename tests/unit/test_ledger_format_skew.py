@@ -1000,11 +1000,17 @@ def test_t3_a_hostile_format_stamp_is_clipped_and_inert(tmp_path: Path) -> None:
 def test_review_gate_cli_prints_ledger_summary_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The head must exist in the checkout itself: CI runs on a clone that
+    # only carries the PR history, so an arbitrary historical SHA is absent
+    # there and materialise_head refuses it (HeadUnavailableError).
+    head = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True
+    ).strip()
     fx = MergeWaitFixtureForge(
-        [FixturePR(259, HEAD_259, "docs/sp-approved-spec-without-plan", check_runs=ci_runs())]
+        [FixturePR(259, head, "docs/sp-approved-spec-without-plan", check_runs=ci_runs(head))]
     )
     db = tmp_path / "review.db"
-    seed_review(db, 259, HEAD_259)
+    seed_review(db, 259, head)
     stamp(db, written_by="0.1.0")
     _cli_settings(monkeypatch, fx, db)
     result = CliRunner().invoke(review_cmds.review_app, ["gate", "259"])

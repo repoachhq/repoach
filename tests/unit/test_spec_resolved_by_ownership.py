@@ -23,7 +23,7 @@ from repoach.forge import Diff, ForgeWriteBarrier, PullRequest
 from repoach.project.spec_source import resolve_spec
 from repoach.review.auto_merge import CIGateOutcome, GateEvaluation, decide_at_head
 from repoach.review.findings import init_findings_schema, record_review_integrity
-from repoach.review.merge_gate import compute_merge_decision, summarise_ledger_facts
+from repoach.review.merge_gate import ForkContext, compute_merge_decision, summarise_ledger_facts
 from repoach.review.orchestrator import ReviewTeamOrchestrator, TeamOutcome
 from repoach.review.plan import ActionPlan, PlanStep, render_plan_markdown
 from repoach.review.reviewer import BotRole, ReviewerOutcome, ReviewVerdict
@@ -154,6 +154,7 @@ def _decide(repo: Path, head: str) -> tuple[object, object]:
         forge=MagicMock(),
         db=repo.parent / "review.db",
         ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=repo,
         head_sha=head,
         max_judged=0,
@@ -248,7 +249,11 @@ def test_undeclared_pr_with_an_unreadable_base_is_refused(tmp_path: Path) -> Non
     record_review_integrity(db, pr_number=9, head_sha=head, n_reviewers=4, n_unparsed=0)
     record_spec_coverages(db, pr_number=9, head_sha=head, coverages=grading.rows)
     decision = compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db, pr_number=9, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db, pr_number=9, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     )
 
     assert grading.source == "ownership"

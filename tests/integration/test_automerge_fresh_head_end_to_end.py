@@ -22,6 +22,7 @@ from pathlib import Path
 
 from repoach.forge.github import GitHubForge
 from repoach.review.auto_merge import resolve_verified_head
+from repoach.review.merge_gate import ForkContext
 
 _BRANCH = "feat/fresh-head-e2e"
 _ABSENT_SHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
@@ -85,6 +86,7 @@ def test_stale_head_refused_end_to_end(tmp_path: Path) -> None:
         stale_gh,
         1,
         _BRANCH,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=work_dir,
         attempts=2,
         delay_s=0,
@@ -100,6 +102,7 @@ def test_stale_head_refused_end_to_end(tmp_path: Path) -> None:
         converged_gh,
         1,
         _BRANCH,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=work_dir,
         attempts=2,
         delay_s=0,

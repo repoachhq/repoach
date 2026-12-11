@@ -298,8 +298,12 @@ publishes `job_test`, `job_wheel_build`, `job_wheel_smoke`, `mode` and
 Rule (SP-SKIPPED-REQUIRED-CHECK-IS-NOT-GREEN, 2026-11-17). A required
 check whose job never ran is not a verdict, so it is never green.
 
-- GitHub concludes a job `skipped` when its `if` is false (an actor
-  outside the allowlist, a fork) or one of its `needs` failed. Both
+- GitHub concludes a job `skipped` when its `if` is false or one of its
+  `needs` failed. Since SP-FORK-CI-HOSTED-RUNNER no job of `ci.yml` or
+  `shellcheck.yml` carries an `if`: a pull request from a fork or from an
+  actor outside the allowlist runs them on `ubuntu-latest` instead of
+  skipping them ([security_posture.md](security_posture.md)), so the
+  rule now meets a failed need or a job condition added later. Both
   GitHub readers of the required checks (`judge_required_checks`, used
   by `review gate` and `review merge`, and the forge's
   `classify_required_checks`) read it as a failure:

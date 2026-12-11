@@ -34,6 +34,8 @@ def _gitlab(tmp_path: Path, *, state: str, ls_remote: CommandResult) -> GitLabFo
         "sha": _SHA,
         "source_branch": "feat/x",
         "target_branch": "develop",
+        "source_project_id": 1,
+        "target_project_id": 1,
         "head_pipeline": {"id": 1, "status": "success", "sha": _SHA},
     }
     glab = tmp_path / "glab"

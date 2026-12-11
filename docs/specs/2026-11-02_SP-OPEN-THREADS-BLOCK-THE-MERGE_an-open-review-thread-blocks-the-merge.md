@@ -11,7 +11,7 @@ owns:
   code: [src/repoach/review/open_threads.py, tests/unit/test_open_threads_block_the_merge.py, tests/unit/test_forge_unresolved_threads.py, tests/integration/test_open_threads_block_the_merge_end_to_end.py, docs/merge_gate.md]
   resources: []
 
-depends_on: [SP-FINDING-THREAD-IDS, SP-UNIVERSAL-FORGE, SP-PURE-MERGE-GATE, SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF, SP-RELEASE-GATE, SP-CLI-STDOUT-ONE-JSON, SP-DEDUP-CLASSIFICATION-CONSTANTS, SP-FINDINGS-INIT-RACE, SP-ORCH-DOCSTRING, SP-RETRY-BACKOFF-DEDUP]
+depends_on: [SP-FINDING-THREAD-IDS, SP-UNIVERSAL-FORGE, SP-PURE-MERGE-GATE, SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF, SP-RELEASE-GATE, SP-CLI-STDOUT-ONE-JSON, SP-DEDUP-CLASSIFICATION-CONSTANTS, SP-FINDINGS-INIT-RACE, SP-ORCH-DOCSTRING, SP-RETRY-BACKOFF-DEDUP, SP-FORK-FREEZE-GITHUB-DIR]
 provides_to: []
 
 constraints:

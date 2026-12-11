@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from repoach.forge.github import GhResult, GitHubForge
+from repoach.forge.protocol import PullRequest
 from repoach.review import auto_merge
 from repoach.review.auto_merge import CIGateOutcome, GateEvaluation, evaluate_merge_gate
 from repoach.review.findings import (
@@ -150,7 +151,15 @@ def _gate(
     head: str,
     judge_factory: Callable[[], Callable[[str], str]],
 ) -> GateEvaluation:
-    monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: None)
+    pull_request = PullRequest(
+        number=7,
+        state="open",
+        head_sha=head,
+        head_ref="feat/x",
+        base_ref="main",
+        is_cross_repository=False,
+    )
+    monkeypatch.setattr(auto_merge, "_pull_request_or_none", lambda *_a: pull_request)
     monkeypatch.setattr(auto_merge, "resolve_verified_head", lambda *_a, **_k: (head, ""))
     monkeypatch.setattr(
         auto_merge,

@@ -30,6 +30,7 @@ from repoach.cli import review_cmds
 from repoach.forge.github import GhResult
 from repoach.review import orchestrator
 from repoach.review.auto_merge import decide_at_head
+from repoach.review.merge_gate import ForkContext
 from repoach.review.nit_digest import NIT_DIGEST_MARKER
 from repoach.review.orchestrator import run_review
 from repoach.review.reviewer import BotRole, ReviewComment, ReviewerOutcome, ReviewVerdict
@@ -241,7 +242,13 @@ def test_gate_is_green_with_eight_nits_and_no_thread(
     assert review.payload["review_threads"]["unresolved"] == 0
 
     _, facts, decision = decide_at_head(
-        PR, forge=forge, db=bench.db_path, ci_green=True, repo_root=repo.checkout, head_sha=head
+        PR,
+        forge=forge,
+        db=bench.db_path,
+        ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
+        repo_root=repo.checkout,
+        head_sha=head,
     )
     assert facts.unresolved_threads == 0
     assert not any("unresolved review thread" in reason for reason in decision.reasons)
@@ -318,7 +325,13 @@ def test_the_guard_never_moves_a_major_into_the_digest(
     assert forge.digests() == []
     assert review.payload["nits"]["count"] == 0
     _, _, decision = decide_at_head(
-        PR, forge=forge, db=bench.db_path, ci_green=True, repo_root=repo.checkout, head_sha=head
+        PR,
+        forge=forge,
+        db=bench.db_path,
+        ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
+        repo_root=repo.checkout,
+        head_sha=head,
     )
     assert "1 unresolved review thread(s)" in decision.reasons
     assert decision.merge is False
