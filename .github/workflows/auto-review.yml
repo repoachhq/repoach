@@ -243,12 +243,38 @@ jobs:
           echo "head_ref=${head_ref}" >> "$GITHUB_OUTPUT"
           echo "is_cross_repository=${is_cross_repository}" >> "$GITHUB_OUTPUT"
 
+      # SP-FORK-REVIEW-TRIGGER (S7): an ordinary maintainer comment on a
+      # fork PR must not boot the LLM proxy (budget).  On issue_comment
+      # from a fork, only a comment starting with ``/repoach review``
+      # proceeds; anything else is a clean no-op (proceed=false) that
+      # skips every step up to the proxy.  Same-repository PRs and
+      # non-comment events are untouched.
+      - name: Require /repoach review on fork issue_comment
+        id: gate
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          proceed="true"
+          if [ "${{ github.event_name }}" = "issue_comment" ] \
+            && [ "${{ steps.pr.outputs.is_cross_repository }}" = "true" ]; then
+            body="${COMMENT_BODY#"${COMMENT_BODY%%[![:space:]]*}"}"
+            case "$body" in
+              "/repoach review"*) ;;
+              *)
+                echo "::notice::fork issue_comment without '/repoach review' prefix — no-op, no LLM spend"
+                proceed="false"
+                ;;
+            esac
+          fi
+          echo "proceed=${proceed}" >> "$GITHUB_OUTPUT"
+
       # Data-only checkout of the PR head: the hallucination guard,
       # round-2 file excerpts and ``load_spec`` read file contents
       # from the working tree, so the review CLI runs with this
       # directory as cwd.  Nothing here is installed or imported —
       # the executing package is the base-ref install above.
       - name: Checkout PR head (data only)
+        if: steps.gate.outputs.proceed == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
@@ -261,6 +287,7 @@ jobs:
       # runs a checkout that may predate the script: the base ref in
       # review, an un-rebased PR head in auto_fix.
       - name: Materialize job proxy helper
+        if: steps.gate.outputs.proceed == 'true'
         run: |
           cat > "$RUNNER_TEMP/job_proxy.sh" <<'JOB_PROXY_SH'
           #!/usr/bin/env bash
@@ -528,6 +555,7 @@ jobs:
           JOB_PROXY_SH
 
       - name: Start LLM proxy sidecar
+        if: steps.gate.outputs.proceed == 'true'
         id: start_proxy
         # SP-LLM-SINGLE-SOURCE-OF-TRUTH (2026-05-05): the agent process
         # is now proxy-only.  Boot the proxy in the background and
@@ -607,6 +635,7 @@ jobs:
           echo "proxy_ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Run review-bot team
+        if: steps.gate.outputs.proceed == 'true'
         id: run_review
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
