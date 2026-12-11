@@ -35,6 +35,7 @@ from .advisory import (
     run_ci_review,
     subprocess_review_runner,
 )
+from .approve_fork import CliGhSeams, run_approval
 from .context import (
     InvalidPullRequestError,
     NoPullRequestError,
@@ -237,3 +238,45 @@ def ci_doctor_lines(env: Mapping[str, str]) -> list[str]:
     chosen, missing = provider_mode(env)
     lines.append(f"provider_mode={chosen}" + (f" ({missing})" if missing else ""))
     return lines
+
+
+@ci_app.command("approve-fork")
+def ci_approve_fork(
+    pr: int = typer.Argument(..., help="Pull request number."),
+    head: str = typer.Option(..., "--head", help="Full 40-hex head SHA the maintainer inspected."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print the plan; never POST /approve."),
+    as_json: bool = typer.Option(False, "--json", help="Print the report as one JSON document."),
+) -> None:
+    """Approve held fork CI runs bound to an exact head SHA.
+
+    All checks are fail-closed before any POST /approve:
+    - --head must be a full 40-hex SHA
+    - PR is open, targets develop, and is a cross-repository (fork) PR
+    - API head == git ls-remote refs/pull/<N>/head == --head
+    - Full paginated file list; no file touches .github/
+    - Workflow blob SHAs at merge_commit_sha match origin/develop
+    - Only ci.yml and shellcheck.yml runs in action_required are approved
+    - auto-review.yml and unknown workflows are never approved
+
+    Prints a human line on stderr and JSON on stdout (or JSON-only with --json).
+    """
+    try:
+        root = require_project_root()
+    except NotARepositoryError as exc:
+        typer.echo(f"repoach ci approve-fork: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    report = run_approval(pr, head, CliGhSeams(root), dry_run=dry_run)
+
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False))
+    else:
+        where = f" #{report.pr_number}"
+        typer.echo(
+            f"repoach ci approve-fork: {'approved' if report.ok else 'refused'}{where} "
+            f"(head={report.head[:12]}, dry_run={report.dry_run}): {report.refusal or 'ok'}",
+            err=True,
+        )
+        typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False))
+
+    raise typer.Exit(code=0 if report.ok else 1)
