@@ -265,6 +265,53 @@ def test_detects_fork_from_rest_head_and_base_repo_without_is_cross_repository()
     assert same_repo.posts == []
 
 
+def test_refuses_when_head_mismatches_api_or_ls_remote() -> None:
+    api_mismatch = _seams_with_pr_view(head_sha="b" * 40)
+    api_report = run_approval(42, "a" * 40, api_mismatch)
+
+    assert api_report.ok is False
+    assert "API head" in api_report.refusal
+    assert api_mismatch.posts == []
+
+    ls_remote_mismatch = _seams_with_pr_view(head_sha="a" * 40)
+
+    def git_dispatch(args: list[str]) -> CommandResult:
+        if args == ["ls-remote", "origin", "refs/pull/42/head"]:
+            return gh_ok(f"{'c' * 40}\trefs/pull/42/head", argv=args)
+        return gh_fail("unexpected")
+
+    ls_remote_mismatch._git_handler = git_dispatch
+    ls_remote_report = run_approval(42, "a" * 40, ls_remote_mismatch)
+
+    assert ls_remote_report.ok is False
+    assert "ls-remote head" in ls_remote_report.refusal
+    assert "TOCTOU" in ls_remote_report.refusal
+    assert ls_remote_mismatch.posts == []
+
+
+def test_refuses_same_repo_or_non_develop_or_closed_pr() -> None:
+    same_repo = _seams_with_pr_view(is_cross_repository=False)
+    same_repo_report = run_approval(42, "a" * 40, same_repo)
+
+    assert same_repo_report.ok is False
+    assert "cross-repository" in same_repo_report.refusal
+    assert same_repo.posts == []
+
+    non_develop = _seams_with_pr_view(base_ref="main")
+    non_develop_report = run_approval(42, "a" * 40, non_develop)
+
+    assert non_develop_report.ok is False
+    assert "targets" in non_develop_report.refusal and "develop" in non_develop_report.refusal
+    assert non_develop.posts == []
+
+    closed = _seams_with_pr_view(state="closed")
+    closed_report = run_approval(42, "a" * 40, closed)
+
+    assert closed_report.ok is False
+    assert "closed" in closed_report.refusal
+    assert closed.posts == []
+
+
 class TestApproveFork:
     def test_happy_path_approves_ci_and_shellcheck_only(self) -> None:
         seams = _make_happy_seams()
