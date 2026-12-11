@@ -27,7 +27,7 @@ env:
 jobs:
   verify:
     name: Verify main matches the sanctioned develop-to-main shape
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout (full history)
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -57,7 +57,7 @@ jobs:
   stranded_sweep:
     name: Re-arm stranded PRs after the release
     needs: verify
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read

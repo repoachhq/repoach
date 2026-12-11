@@ -79,7 +79,6 @@ jobs:
       && (github.event_name != 'issue_comment'
           || github.event.issue.pull_request != null)
       && github.event.comment.user.type != 'Bot'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -104,7 +103,6 @@ jobs:
       github.event_name == 'pull_request_review'
       && github.event.pull_request.draft != true
       && github.event.review.user.type != 'Bot'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -150,10 +148,6 @@ jobs:
           || github.event.issue.pull_request != null)
       && (github.event_name != 'issue_comment'
           || github.event.comment.user.type != 'Bot')
-      && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-          || (github.event_name == 'workflow_dispatch'
-              && github.actor == 'github-actions[bot]'
-              && github.event.inputs.retry_of))
     # SP-CI-FIX-LOOP-CLOSURE follow-up, kept at job level: a Coder push
     # fires a synchronize run whose review must not kill the parent's
     # in-progress review, so bot-triggered runs queue; owner events keep
@@ -164,7 +158,7 @@ jobs:
                 || github.event.issue.number
                 || github.event.inputs.pr_number }}
       cancel-in-progress: ${{ github.actor != 'github-actions[bot]' }}
-    runs-on: ${{ vars.REPOACH_REVIEW_RUNNER || vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # SP-CI-SECRETS-ISOLATION follow-up: the seven provider keys live
     # ONLY in the ``bots`` Environment (no repo-level copies), so this
     # job binds to it too — it boots the proxy sidecar and needs them.
@@ -755,8 +749,7 @@ jobs:
       always()
       && ((needs.review.result == 'failure'
            && needs.review.outputs.incomplete_cause == 'transport'
-           && !github.event.inputs.retry_of
-           && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor))
+           && !github.event.inputs.retry_of)
           || (github.event_name == 'workflow_dispatch'
               && github.actor == 'github-actions[bot]'
               && github.event.inputs.retry_of
@@ -823,7 +816,6 @@ jobs:
     # defence in depth against a future trigger that bypasses review.
     if: >-
       needs.review.outputs.verdict != 'ERROR'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
       && needs.review.outputs.is_cross_repository == 'false'
     # SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF G4: the merge group is
     # shared with merge-on-ci.yml and never cancels a running job.
@@ -833,7 +825,7 @@ jobs:
     concurrency:
       group: merge-${{ needs.review.outputs.head_ref }}
       cancel-in-progress: false
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # SP-CI-SECRETS-ISOLATION layer 3 — residual trust grant: unlike
     # the review job, auto_fix MUST execute PR-authored code by
     # design (the Coder gates run ruff + the pytest matrix on the
@@ -1473,10 +1465,6 @@ jobs:
     if: >-
       !failure() && !cancelled()
       && needs.review.outputs.is_cross_repository == 'false'
-      && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-          || (github.event_name == 'workflow_dispatch'
-              && github.actor == 'github-actions[bot]'
-              && github.event.inputs.retry_of))
       && ((needs.auto_fix.outputs.pushed == 'true'
            && needs.auto_fix.outputs.re_verdict == 'APPROVE_OR_COMMENT')
           || (needs.auto_fix.outputs.pushed != 'true'
@@ -1484,7 +1472,7 @@ jobs:
     concurrency:
       group: merge-${{ needs.review.outputs.head_ref }}
       cancel-in-progress: false
-    runs-on: ${{ vars.REPOACH_REVIEW_RUNNER || vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write

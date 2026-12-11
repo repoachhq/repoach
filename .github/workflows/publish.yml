@@ -31,7 +31,7 @@ permissions:
 jobs:
   build:
     name: Build sdist + wheel once
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
@@ -94,7 +94,7 @@ jobs:
   wheel-smoke:
     name: wheel-smoke (${{ matrix.python-version }})
     needs: build
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -149,7 +149,7 @@ jobs:
   github-release:
     name: GitHub release with generated notes
     needs: [build, build-and-publish]
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -191,7 +191,7 @@ jobs:
   pypi-smoke:
     name: pypi-smoke (${{ matrix.python-version }})
     needs: [build, build-and-publish]
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
