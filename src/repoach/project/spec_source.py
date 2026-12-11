@@ -26,6 +26,22 @@ SPEC_LINE_RE = re.compile(r"^(?i:spec):\s*((?i:sp)-[A-Za-z0-9._-]+)\s*$", re.MUL
 The ``Spec:`` key and the ``SP-`` prefix match in any case; the id is
 returned verbatim, as written in the description."""
 
+_SPEC_KEY_RE = re.compile(r"^(?i:spec):")
+
+
+def unparsed_spec_lines(description: str) -> list[str]:
+    """Return the ``Spec:`` lines of a description that :data:`SPEC_LINE_RE` rejects.
+
+    Args:
+        description: The PR / MR description.
+
+    Returns:
+        The stripped lines opening with the ``Spec:`` key that do not
+        declare a spec, in order (e.g. ``Spec: SP-X (extra)``).
+    """
+    stripped = (line.strip() for line in (description or "").splitlines())
+    return [line for line in stripped if _SPEC_KEY_RE.match(line) and not SPEC_LINE_RE.match(line)]
+
 
 @dataclass(frozen=True)
 class SpecResolution:
