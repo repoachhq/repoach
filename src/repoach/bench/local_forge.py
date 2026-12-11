@@ -81,6 +81,7 @@ class LocalDiffForge:
             head_sha=self._head,
             head_ref=f"bench/{number}",
             base_ref="base",
+            is_cross_repository=False,
         )
 
     def pr_state(self, number: int) -> PullRequestState:

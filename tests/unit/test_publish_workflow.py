@@ -20,7 +20,7 @@ import yaml
 
 _WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 _PUBLISH = _WORKFLOWS / "publish.yml"
-_RUNNER = "${{ vars.REPOACH_RUNNER || 'self-hosted' }}"
+_HOSTED = "ubuntu-latest"
 
 
 def _workflow(path: Path = _PUBLISH) -> dict:
@@ -82,11 +82,9 @@ def test_the_build_stops_when_the_tag_is_not_on_main() -> None:
     assert names.index("The tag is on main") < names.index("Build sdist + wheel")
 
 
-def test_every_job_runs_on_the_configurable_runner() -> None:
+def test_every_job_runs_on_ubuntu_latest() -> None:
     for name, job in _workflow()["jobs"].items():
-        if name == "build-and-publish":
-            continue
-        assert job["runs-on"] == _RUNNER, name
+        assert job["runs-on"] == _HOSTED, name
 
 
 def test_the_upload_runs_github_hosted_in_the_pypi_environment() -> None:

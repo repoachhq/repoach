@@ -79,7 +79,6 @@ jobs:
       && (github.event_name != 'issue_comment'
           || github.event.issue.pull_request != null)
       && github.event.comment.user.type != 'Bot'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -104,7 +103,6 @@ jobs:
       github.event_name == 'pull_request_review'
       && github.event.pull_request.draft != true
       && github.event.review.user.type != 'Bot'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -150,10 +148,6 @@ jobs:
           || github.event.issue.pull_request != null)
       && (github.event_name != 'issue_comment'
           || github.event.comment.user.type != 'Bot')
-      && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-          || (github.event_name == 'workflow_dispatch'
-              && github.actor == 'github-actions[bot]'
-              && github.event.inputs.retry_of))
     # SP-CI-FIX-LOOP-CLOSURE follow-up, kept at job level: a Coder push
     # fires a synchronize run whose review must not kill the parent's
     # in-progress review, so bot-triggered runs queue; owner events keep
@@ -164,7 +158,7 @@ jobs:
                 || github.event.issue.number
                 || github.event.inputs.pr_number }}
       cancel-in-progress: ${{ github.actor != 'github-actions[bot]' }}
-    runs-on: ${{ vars.REPOACH_REVIEW_RUNNER || vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # SP-CI-SECRETS-ISOLATION follow-up: the seven provider keys live
     # ONLY in the ``bots`` Environment (no repo-level copies), so this
     # job binds to it too — it boots the proxy sidecar and needs them.
@@ -181,6 +175,7 @@ jobs:
       verdict: ${{ steps.run_review.outputs.verdict }}
       pr_number: ${{ steps.pr.outputs.number }}
       head_ref: ${{ steps.pr.outputs.head_ref }}
+      is_cross_repository: ${{ steps.pr.outputs.is_cross_repository }}
       head_sha: ${{ steps.run_review.outputs.head_sha }}
       incomplete_cause: ${{ steps.run_review.outputs.incomplete_cause }}
     steps:
@@ -230,12 +225,42 @@ jobs:
           # auto_fix / auto_merge; issue_comment and dispatch payloads do
           # not carry it, so read it from the PR.
           number="${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number }}"
+          pr_json="$(gh pr view "$number" --repo "${{ github.repository }}" \
+            --json headRefName,isCrossRepository 2>/dev/null || true)"
           head_ref="$EVENT_HEAD_REF"
           if [ -z "$head_ref" ]; then
-            head_ref="$(gh pr view "$number" --repo "${{ github.repository }}" \
-              --json headRefName --jq .headRefName)"
+            head_ref="$(printf '%s' "$pr_json" | jq -r '.headRefName // empty' 2>/dev/null || true)"
           fi
+          is_cross_repository="$(printf '%s' "$pr_json" | jq -r \
+            'if .isCrossRepository == true then "true" elif .isCrossRepository == false then "false" else empty end' \
+            2>/dev/null || true)"
           echo "head_ref=${head_ref}" >> "$GITHUB_OUTPUT"
+          echo "is_cross_repository=${is_cross_repository}" >> "$GITHUB_OUTPUT"
+
+      # SP-FORK-REVIEW-TRIGGER (S7): an ordinary maintainer comment on a
+      # fork PR must not boot the LLM proxy (budget).  On issue_comment
+      # from a fork, only a comment starting with ``/repoach review``
+      # proceeds; anything else is a clean no-op (proceed=false) that
+      # skips every step up to the proxy.  Same-repository PRs and
+      # non-comment events are untouched.
+      - name: Require /repoach review on fork issue_comment
+        id: gate
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          proceed="true"
+          if [ "${{ github.event_name }}" = "issue_comment" ] \
+            && [ "${{ steps.pr.outputs.is_cross_repository }}" = "true" ]; then
+            body="${COMMENT_BODY#"${COMMENT_BODY%%[![:space:]]*}"}"
+            case "$body" in
+              "/repoach review"*) ;;
+              *)
+                echo "::notice::fork issue_comment without '/repoach review' prefix — no-op, no LLM spend"
+                proceed="false"
+                ;;
+            esac
+          fi
+          echo "proceed=${proceed}" >> "$GITHUB_OUTPUT"
 
       # Data-only checkout of the PR head: the hallucination guard,
       # round-2 file excerpts and ``load_spec`` read file contents
@@ -243,6 +268,7 @@ jobs:
       # directory as cwd.  Nothing here is installed or imported —
       # the executing package is the base-ref install above.
       - name: Checkout PR head (data only)
+        if: steps.gate.outputs.proceed == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
@@ -255,6 +281,7 @@ jobs:
       # runs a checkout that may predate the script: the base ref in
       # review, an un-rebased PR head in auto_fix.
       - name: Materialize job proxy helper
+        if: steps.gate.outputs.proceed == 'true'
         run: |
           cat > "$RUNNER_TEMP/job_proxy.sh" <<'JOB_PROXY_SH'
           #!/usr/bin/env bash
@@ -522,6 +549,7 @@ jobs:
           JOB_PROXY_SH
 
       - name: Start LLM proxy sidecar
+        if: steps.gate.outputs.proceed == 'true'
         id: start_proxy
         # SP-LLM-SINGLE-SOURCE-OF-TRUTH (2026-05-05): the agent process
         # is now proxy-only.  Boot the proxy in the background and
@@ -601,6 +629,7 @@ jobs:
           echo "proxy_ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Run review-bot team
+        if: steps.gate.outputs.proceed == 'true'
         id: run_review
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -720,8 +749,7 @@ jobs:
       always()
       && ((needs.review.result == 'failure'
            && needs.review.outputs.incomplete_cause == 'transport'
-           && !github.event.inputs.retry_of
-           && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor))
+           && !github.event.inputs.retry_of)
           || (github.event_name == 'workflow_dispatch'
               && github.actor == 'github-actions[bot]'
               && github.event.inputs.retry_of
@@ -788,7 +816,7 @@ jobs:
     # defence in depth against a future trigger that bypasses review.
     if: >-
       needs.review.outputs.verdict != 'ERROR'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+      && needs.review.outputs.is_cross_repository == 'false'
     # SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF G4: the merge group is
     # shared with merge-on-ci.yml and never cancels a running job.
     # GitHub keeps one pending job per group, so a newer pending job may
@@ -797,7 +825,7 @@ jobs:
     concurrency:
       group: merge-${{ needs.review.outputs.head_ref }}
       cancel-in-progress: false
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # SP-CI-SECRETS-ISOLATION layer 3 — residual trust grant: unlike
     # the review job, auto_fix MUST execute PR-authored code by
     # design (the Coder gates run ruff + the pytest matrix on the
@@ -1436,10 +1464,7 @@ jobs:
     # so a retry run never pushes.
     if: >-
       !failure() && !cancelled()
-      && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-          || (github.event_name == 'workflow_dispatch'
-              && github.actor == 'github-actions[bot]'
-              && github.event.inputs.retry_of))
+      && needs.review.outputs.is_cross_repository == 'false'
       && ((needs.auto_fix.outputs.pushed == 'true'
            && needs.auto_fix.outputs.re_verdict == 'APPROVE_OR_COMMENT')
           || (needs.auto_fix.outputs.pushed != 'true'
@@ -1447,7 +1472,7 @@ jobs:
     concurrency:
       group: merge-${{ needs.review.outputs.head_ref }}
       cancel-in-progress: false
-    runs-on: ${{ vars.REPOACH_REVIEW_RUNNER || vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
@@ -1461,6 +1486,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref || 'develop' }}
 
       - name: Set up Python 3.13
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0

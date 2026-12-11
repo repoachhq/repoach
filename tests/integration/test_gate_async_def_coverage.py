@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from repoach.review.findings import init_findings_schema, record_review_integrity
-from repoach.review.merge_gate import compute_merge_decision, gather_merge_facts
+from repoach.review.merge_gate import ForkContext, compute_merge_decision, gather_merge_facts
 from repoach.review.plan import ActionPlan, PlanStep
 from repoach.review.spec_gate import compute_spec_coverage, record_spec_coverage
 from tests.forge_fakes import no_open_threads
@@ -81,7 +81,14 @@ def test_async_promises_yield_covered_and_gate_reason_free(tmp_path: Path) -> No
     record_review_integrity(db, pr_number=1, head_sha="abc123", n_reviewers=4, n_unparsed=0)
 
     facts = no_open_threads(
-        gather_merge_facts(db, pr_number=1, repo_root=repo, head_sha="abc123", ci_green=True)
+        gather_merge_facts(
+            db,
+            pr_number=1,
+            repo_root=repo,
+            head_sha="abc123",
+            ci_green=True,
+            fork_context=ForkContext.SAME_REPO,
+        )
     )
     decision = compute_merge_decision(facts)
     assert decision.merge is True

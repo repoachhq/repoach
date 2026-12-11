@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from repoach.forge.protocol import diff_touched_paths
 from repoach.review.diff_scoper import ScopedDiff
 from repoach.review.findings import (
     ClaimType,
@@ -27,8 +28,11 @@ from repoach.review.findings import (
 from repoach.review.findings_bridge import record_oversized_findings
 from repoach.review.merge_gate import (
     _JUDGED_TYPES,
+    ForkContext,
     MergeFacts,
+    _normalize_fork_path,
     compute_merge_decision,
+    fork_forbidden_paths,
     gather_merge_facts,
     summarise_ledger_facts,
     verdict_from_facts,
@@ -49,6 +53,8 @@ def _facts(**over: object) -> MergeFacts:
         "spec_coverage_known": True,
         "review_complete": True,
         "review_integrity_known": True,
+        "fork_context": ForkContext.SAME_REPO,
+        "fork_protected_paths_checked": True,
         "open_threads": OpenThreads(read=True),
     }
     base.update(over)
@@ -57,6 +63,7 @@ def _facts(**over: object) -> MergeFacts:
 
 def _gathered(*args: object, **kwargs: object) -> MergeFacts:
     """:func:`gather_merge_facts`, as read from a forge that reports no open review thread."""
+    kwargs.setdefault("fork_context", ForkContext.SAME_REPO)
     return no_open_threads(gather_merge_facts(*args, **kwargs))
 
 
@@ -64,6 +71,59 @@ def test_decision_merges_when_all_green() -> None:
     decision = compute_merge_decision(_facts())
     assert decision.merge is True
     assert decision.reasons == []
+
+
+def test_fork_forbidden_paths_normalizes_and_deduplicates_diff_paths() -> None:
+    assert fork_forbidden_paths(
+        [
+            ".github/./workflows/ci.yml",
+            ".github/workflows/ci.yml",
+            ".github/../.github/affected-jobs.toml",
+            "docs/readme.md",
+        ]
+    ) == [".github/workflows/ci.yml", ".github/affected-jobs.toml"]
+
+
+def test_diff_touched_paths_rejects_malformed_header() -> None:
+    with pytest.raises(ValueError, match=r"^malformed diff header$"):
+        diff_touched_paths("diff --git a/x\n")
+    with pytest.raises(ValueError, match=r"^malformed diff header$"):
+        diff_touched_paths('diff --git "a/unclosed\n')
+
+
+def test_diff_touched_paths_rejects_headerless_text() -> None:
+    with pytest.raises(ValueError, match=r"^diff contains no diff --git headers$"):
+        diff_touched_paths("not a unified diff\n")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "diff --git old/path b/new/path",
+        "diff --git a/old/path new/path",
+    ],
+)
+def test_diff_touched_paths_requires_both_diff_prefixes(header: str) -> None:
+    with pytest.raises(ValueError, match=r"^diff header lacks a/ and b/ paths$"):
+        diff_touched_paths(header)
+
+
+def test_diff_touched_paths_parses_quoted_paths_with_spaces() -> None:
+    assert diff_touched_paths('diff --git "a/old name.txt" "b/new name.txt"\n') == [
+        "old name.txt",
+        "new name.txt",
+    ]
+
+
+def test_diff_touched_paths_returns_both_sides_of_rename() -> None:
+    assert diff_touched_paths("diff --git a/old.txt b/new.txt\n") == [
+        "old.txt",
+        "new.txt",
+    ]
+
+
+def test_normalize_fork_path_keeps_a_as_a_real_first_level_directory() -> None:
+    assert _normalize_fork_path("a/.github/workflows/ci.yml") == "a/.github/workflows/ci.yml"
 
 
 def test_decision_blocks_on_each_condition() -> None:

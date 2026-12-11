@@ -40,6 +40,7 @@ OUTPUTS = {
         "verdict": "APPROVE_OR_COMMENT",
         "pr_number": "246",
         "head_ref": "docs/sp-agent-context-loop",
+        "is_cross_repository": "false",
     },
     "auto_fix": {"pushed": "false"},
 }
@@ -143,6 +144,19 @@ def test_workflow_shape() -> None:
         step.get("uses", "") + str(step.get("with", "")) for step in merge["jobs"]["merge"]["steps"]
     ]
     assert not [s for s in steps if "upload-artifact" in s]
+
+
+def test_merge_on_ci_excludes_cross_repository_prs() -> None:
+    merge = _load(WORKFLOWS / "merge-on-ci.yml")
+    condition = merge["jobs"]["merge"]["if"]
+    resolve = next(
+        step
+        for step in merge["jobs"]["merge"]["steps"]
+        if step.get("name") == "Resolve the open PR at this head"
+    )
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in condition
+    assert "(.isCrossRepository | not)" in resolve["run"]
+    assert "isDraft,isCrossRepository" in resolve["run"]
 
 
 def test_every_required_check_is_rearmed(tmp_path: Path) -> None:

@@ -25,7 +25,7 @@ from repoach.review.findings import (
     record_review_integrity,
     record_review_run,
 )
-from repoach.review.merge_gate import compute_merge_decision, summarise_ledger_facts
+from repoach.review.merge_gate import ForkContext, compute_merge_decision, summarise_ledger_facts
 from repoach.review.orchestrator import ReviewTeamOrchestrator
 from repoach.review.plan import ActionPlan, PlanStep, render_plan_markdown
 from repoach.review.review_cache import completed_run
@@ -141,7 +141,7 @@ class _Forge:
 
     def pull_request(self, pr_number: int) -> SimpleNamespace:
         self.reads += 1
-        return SimpleNamespace(base_ref="develop")
+        return SimpleNamespace(base_ref="develop", is_cross_repository=False)
 
     def diff(self, pr_number: int) -> SimpleNamespace:
         self.reads += 1
@@ -239,7 +239,11 @@ def test_replay_recomputes_a_stale_row_of_a_draft_spec_and_the_gate_merges(
     db = tmp_path / "state" / "review.db"
     _cached_run_with_stale_row(db, head, covered=False)
     assert compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     ).reasons
 
     team = _replay(repo, db, head, _Forge())
@@ -255,7 +259,11 @@ def test_replay_recomputes_a_stale_row_of_a_draft_spec_and_the_gate_merges(
     assert latest.missing == []
     assert latest.rule_version == SPEC_COVERAGE_RULE_VERSION
     decision = compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     )
     assert decision.merge is True
 
@@ -274,7 +282,9 @@ def test_replay_of_an_approved_spec_with_missing_selectors_stays_refused(
     assert team.spec_coverage_line == (
         f"review: spec coverage recomputed at {head[:7]}: planned 0, missing 1"
     )
-    facts = no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=head))
+    facts = no_open_threads(
+        summarise_ledger_facts(db, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO)
+    )
     assert facts.spec_missing == [_SELECTORS[1]]
     assert compute_merge_decision(facts).reasons == [f"{_REASON}: {_SELECTORS[1]} (plan step 1)"]
 
@@ -292,6 +302,7 @@ def test_gate_recomputes_a_row_graded_by_a_retired_rule(tmp_path: Path) -> None:
         forge=_Forge(),
         db=db,
         ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=repo,
         head_sha=head,
         max_judged=0,
@@ -320,6 +331,7 @@ def test_gate_leaves_a_current_row_alone(tmp_path: Path) -> None:
         forge=forge,
         db=db,
         ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=repo,
         head_sha=head,
         max_judged=0,
@@ -395,6 +407,7 @@ def test_gate_refuses_when_a_stale_row_cannot_be_recomputed(
         forge=_DiffDownForge(),
         db=db,
         ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=repo,
         head_sha=head,
         max_judged=0,

@@ -11,7 +11,7 @@ owns:
   code: [src/repoach/review/ledger_format.py, tests/unit/test_ledger_format_skew.py, tests/fixtures/ledger_format/, tests/fixtures/ledger_skew/, scripts/skew_replay.sh]
   resources: [db:table:ledger_meta, format:ledger-format]
 
-depends_on: [SP-FINDINGS-INIT-RACE, SP-MERGE-EXIT-CONTRACT, SP-REVIEW-PERSIST-RECORDED-AT, SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF, SP-ORCH-DOCSTRING, SP-DB-PATH-XDG, SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ, SP-DEDUP-CLASSIFICATION-CONSTANTS]
+depends_on: [SP-FINDINGS-INIT-RACE, SP-MERGE-EXIT-CONTRACT, SP-REVIEW-PERSIST-RECORDED-AT, SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF, SP-ORCH-DOCSTRING, SP-DB-PATH-XDG, SP-GENERATED-FILES-ARE-VERIFIED-NOT-READ, SP-DEDUP-CLASSIFICATION-CONSTANTS, SP-FORK-FREEZE-GITHUB-DIR]
 provides_to: []
 
 constraints:

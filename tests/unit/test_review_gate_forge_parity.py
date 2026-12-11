@@ -51,7 +51,9 @@ def _answer(entry: dict[str, object], argv: list[str]) -> CommandResult:
 def test_gate_facts_identical_to_pre_protocol_recording(tmp_path: Path, gate_db: Path) -> None:
     capture = json.loads((GATE / "pr202_capture.json").read_text())
     expected = json.loads((GATE / "pr202_facts_before_forge.json").read_text())
-    head = json.loads(capture["pr_view"]["stdout"])["headRefOid"]
+    pr_view_payload = {**json.loads(capture["pr_view"]["stdout"]), "isCrossRepository": False}
+    pr_view = {**capture["pr_view"], "stdout": json.dumps(pr_view_payload)}
+    head = pr_view_payload["headRefOid"]
 
     def run(args: list[str]) -> CommandResult:
         if args[:2] == ["pr", "view"] and "statusCheckRollup" in args:
@@ -59,7 +61,7 @@ def test_gate_facts_identical_to_pre_protocol_recording(tmp_path: Path, gate_db:
         if args[:2] == ["pr", "view"] and args[-1] == "headRefOid":
             return CommandResult(0, json.dumps({"headRefOid": head}), "", args)
         if args[:2] == ["pr", "view"]:
-            return _answer(capture["pr_view"], args)
+            return _answer(pr_view, args)
         if args[:1] == ["api"] and "/check-runs" in args[1]:
             return _answer(capture["check_runs"], args)
         if args[:1] == ["api"] and args[1].endswith("/protection"):
@@ -108,6 +110,8 @@ def _gitlab_gate(tmp_path: Path, gate_db: Path, pipeline_status: str) -> bool:
         "sha": sha,
         "source_branch": "feat/x",
         "target_branch": "develop",
+        "source_project_id": 1,
+        "target_project_id": 1,
         "head_pipeline": {"id": 1, "status": pipeline_status, "sha": sha},
     }
     glab = tmp_path / "glab"

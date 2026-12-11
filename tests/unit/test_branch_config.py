@@ -137,7 +137,12 @@ def test_auto_merge_refusal_flips_to_configured_integration_branch(
 def _gh_coder_findings_stub(*, base: str, head: str = "feat/x") -> MagicMock:
     forge = MagicMock()
     forge.pull_request.return_value = PullRequest(
-        number=1, base_ref=base, head_ref=head, state="open", head_sha="head123"
+        number=1,
+        base_ref=base,
+        head_ref=head,
+        state="open",
+        head_sha="head123",
+        is_cross_repository=False,
     )
     return forge
 

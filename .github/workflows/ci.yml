@@ -36,25 +36,11 @@ jobs:
   # its own job_<id>, so an unaffected job still runs, still expands its
   # matrix and concludes success under the name repoach requires.
   #
-  # SP-FORK-CI-HOSTED-RUNNER: the runs-on of gate, test, wheel-build and
-  # wheel-smoke is one trust predicate. A pull request reaches the
-  # configured runner only from this repository and from an allowlisted
-  # actor, or from the merge identity on the develop to main release pull
-  # request; every other pull request runs on ubuntu-latest. This holds
-  # for the workflow as committed: a pull request run reads this file
-  # from its own merge ref. Rationale and that limit in
-  # docs/security_posture.md, G2.
+  # SP-CI-NO-SELF-HOSTED (I2): every job runs on ubuntu-latest, forks
+  # included — no runner label carries a trust predicate anymore.
   gate:
     name: gate
-    runs-on: >-
-      ${{ (github.event_name != 'pull_request'
-          || (github.event.pull_request.head.repo.full_name == github.repository
-              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-                  || (github.actor == vars.REPOACH_MERGE_ACTOR
-                      && github.event.pull_request.head.ref == 'develop'
-                      && github.event.pull_request.base.ref == 'main'))))
-          && (vars.REPOACH_RUNNER || 'self-hosted')
-          || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     env:
       CI_BASE_BRANCH: ${{ github.base_ref || github.ref_name }}
     outputs:
@@ -124,15 +110,7 @@ jobs:
   test:
     name: Test suite (Python ${{ matrix.python-version }})
     needs: gate
-    runs-on: >-
-      ${{ (github.event_name != 'pull_request'
-          || (github.event.pull_request.head.repo.full_name == github.repository
-              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-                  || (github.actor == vars.REPOACH_MERGE_ACTOR
-                      && github.event.pull_request.head.ref == 'develop'
-                      && github.event.pull_request.base.ref == 'main'))))
-          && (vars.REPOACH_RUNNER || 'self-hosted')
-          || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -275,15 +253,7 @@ jobs:
   wheel-build:
     name: wheel-build
     needs: gate
-    runs-on: >-
-      ${{ (github.event_name != 'pull_request'
-          || (github.event.pull_request.head.repo.full_name == github.repository
-              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-                  || (github.actor == vars.REPOACH_MERGE_ACTOR
-                      && github.event.pull_request.head.ref == 'develop'
-                      && github.event.pull_request.base.ref == 'main'))))
-          && (vars.REPOACH_RUNNER || 'self-hosted')
-          || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Selection
         env:
@@ -336,15 +306,7 @@ jobs:
   wheel-smoke:
     name: wheel-smoke (${{ matrix.python-version }})
     needs: [gate, wheel-build]
-    runs-on: >-
-      ${{ (github.event_name != 'pull_request'
-          || (github.event.pull_request.head.repo.full_name == github.repository
-              && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-                  || (github.actor == vars.REPOACH_MERGE_ACTOR
-                      && github.event.pull_request.head.ref == 'develop'
-                      && github.event.pull_request.base.ref == 'main'))))
-          && (vars.REPOACH_RUNNER || 'self-hosted')
-          || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
