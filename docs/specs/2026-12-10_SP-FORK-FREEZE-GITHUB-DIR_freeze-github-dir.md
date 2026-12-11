@@ -1,14 +1,14 @@
 ---
 id: SP-FORK-FREEZE-GITHUB-DIR
 title: Freeze .github paths for fork pull requests at the pure merge gate
-version: 0.1
+version: 0.2
 status: approved
 author: agent
 created: 2026-12-10
-updated: 2026-12-10
+updated: 2026-12-11
 
 owns:
-  code: [src/repoach/review/merge_gate.py, src/repoach/review/auto_merge.py, src/repoach/forge/protocol.py, tests/unit/test_fork_github_freeze.py]
+  code: [tests/unit/test_fork_github_freeze.py]
   resources: []
 
 depends_on: [SP-FORK-CI-HOSTED-RUNNER, SP-FORK-GATE-HEAD-REF, SP-UNIVERSAL-FORGE, SP-FINDINGS-INIT-RACE, SP-DEDUP-CLASSIFICATION-CONSTANTS, SP-OPEN-THREADS-BLOCK-THE-MERGE]
@@ -18,6 +18,8 @@ constraints: {}
 ---
 
 # SP-FORK-FREEZE-GITHUB-DIR — freeze `.github/**` for fork pull requests
+
+Amendment (0.2, 2026-12-11): `owns.code` narrowed to `tests/unit/test_fork_github_freeze.py` because `src/repoach/review/merge_gate.py` is owned by `SP-DEDUP-CLASSIFICATION-CONSTANTS`, `src/repoach/forge/protocol.py` is owned by `SP-UNIVERSAL-FORGE`, and `src/repoach/review/auto_merge.py` is an un-owned frontier module; claiming them here caused ownership overlap and undeclared edges.
 
 ## Intent
 
