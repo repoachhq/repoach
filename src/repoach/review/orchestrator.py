@@ -808,14 +808,7 @@ class ReviewTeamOrchestrator:
             pr_title = pr.title
             head_ref = pr.head_ref
             base_ref = pr.base_ref or None
-            declared = resolve_spec(
-                flag=spec_flag,
-                description=pr.body,
-                branch=head_ref,
-                sources=load_project_config(project_root(self._config_root)).review.spec_sources,
-                root=self._repo_root,
-            )
-            self._warn_unparsed_spec_lines(pr_number, declared, pr.body)
+            declared = self._resolve_declaration(pr_number, pr, spec_flag)
             spec = self._load_declared_spec(declared)
             if spec is not None:
                 spec_plan_md = spec.raw_markdown
@@ -1486,14 +1479,7 @@ class ReviewTeamOrchestrator:
         spec_source = _optional_str(spec.get("spec_source"))
         replayed_pr = self._replayed_pull_request(pr_number)
         if replayed_pr is not None:
-            declared = resolve_spec(
-                flag=spec_flag,
-                description=replayed_pr.body,
-                branch=replayed_pr.head_ref,
-                sources=load_project_config(project_root(self._config_root)).review.spec_sources,
-                root=self._repo_root,
-            )
-            self._warn_unparsed_spec_lines(pr_number, declared, replayed_pr.body)
+            declared = self._resolve_declaration(pr_number, replayed_pr, spec_flag)
             live_spec_id, live_spec_source, live_spec_missing = self._live_declaration(declared)
             stored_ownership = spec_source == RESOLUTION_OWNERSHIP and spec_id is None
             unchanged = (
@@ -1806,6 +1792,20 @@ class ReviewTeamOrchestrator:
             )
             return None
         return CoverageGrading(rows=[row])
+
+    def _resolve_declaration(
+        self, pr_number: int, pr: PullRequest, spec_flag: str | None
+    ) -> SpecResolution:
+        """Resolve the PR's spec declaration and warn on unparsed ``Spec:`` lines."""
+        declared = resolve_spec(
+            flag=spec_flag,
+            description=pr.body,
+            branch=pr.head_ref,
+            sources=load_project_config(project_root(self._config_root)).review.spec_sources,
+            root=self._repo_root,
+        )
+        self._warn_unparsed_spec_lines(pr_number, declared, pr.body)
+        return declared
 
     def _live_declaration(self, declared: SpecResolution) -> tuple[str | None, str | None, bool]:
         """Return the spec id, source and missing flag a declaration yields now."""

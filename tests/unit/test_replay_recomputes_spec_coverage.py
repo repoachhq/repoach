@@ -138,19 +138,24 @@ class _Forge:
 
     name = "github"
 
-    def __init__(self, body: str = "") -> None:
+    def __init__(self, body: str = "", *, head_ref: str = "docs/sp-drafty") -> None:
         self.barrier = ForgeWriteBarrier()
         self.reads = 0
         self.body = body
+        self.head_ref = head_ref
 
     def pull_request(self, pr_number: int) -> SimpleNamespace:
         self.reads += 1
         return SimpleNamespace(
+            title="pr",
             base_ref="develop",
-            head_ref="docs/sp-drafty",
+            head_ref=self.head_ref,
             body=self.body,
             is_cross_repository=False,
         )
+
+    def head_sha(self, pr_number: int) -> str:
+        return "a" * 40
 
     def diff(self, pr_number: int) -> SimpleNamespace:
         self.reads += 1
@@ -521,3 +526,89 @@ def test_unparsed_spec_line_warns_without_matching_strict_regex(
     assert [log["line"] for log in warned] == [line]
     assert warned[0]["pr_number"] == 7
     assert team.spec_source == "branch"
+
+
+def test_replay_keeps_stored_ownership_when_live_declaration_is_empty(
+    tmp_path: Path, model_calls: _ModelCalls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orchestrator, "_log", structlog.get_logger("replay.test"))
+    repo, head = _repo(tmp_path, "draft")
+    db = tmp_path / "state" / "review.db"
+    init_findings_schema(db)
+    init_spec_coverage_schema(db)
+    record_review_integrity(db, pr_number=7, head_sha=head, n_reviewers=4, n_unparsed=0)
+    record_spec_coverage(db, pr_number=7, head_sha=head, coverage=_STALE)
+    record_review_run(
+        db,
+        completed_run(
+            run_id="run-own",
+            pr_number=7,
+            head_sha=head,
+            final_verdict=ReviewVerdict.APPROVE,
+            outcomes=[_approve(role) for role in BotRole],
+            refutations=[],
+            spec={
+                "spec_id": None,
+                "spec_source": "ownership",
+                "spec_covered": False,
+                "spec_missing": False,
+            },
+        ),
+    )
+
+    with capture_logs() as logs:
+        team = _replay(repo, db, head, _Forge(body="", head_ref="feat/no-spec"))
+
+    assert model_calls.calls == 0
+    assert team.spec_id is None
+    assert team.spec_source == "ownership"
+    assert not [log for log in logs if log["event"] == "review_team.replay_spec_changed"]
+
+
+def test_fresh_review_warns_on_unparsed_spec_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orchestrator, "_log", structlog.get_logger("replay.test"))
+    repo, _ = _repo(tmp_path, "draft")
+    _git(repo, "update-ref", "refs/remotes/origin/develop", "HEAD~1")
+    db = tmp_path / "state" / "review.db"
+
+    class _StubReviewer:
+        def __init__(self, role: BotRole) -> None:
+            self.role = role
+
+        def review_diff(self, *_args: object, **_kwargs: object) -> ReviewerOutcome:
+            return _approve(self.role)
+
+    for attr, role in (
+        ("Architect", BotRole.ARCHITECT),
+        ("Sentinel", BotRole.SENTINEL),
+        ("Tester", BotRole.TESTER),
+        ("Scribe", BotRole.SCRIBE),
+    ):
+        monkeypatch.setattr(orchestrator, attr, lambda *_a, r=role, **_k: _StubReviewer(r))
+
+    line = "Spec: SP-DRAFTY (extra)"
+    orch_warn = ReviewTeamOrchestrator(
+        forge=_Forge(body=f"{line}\n", head_ref="feat/no-spec"),
+        db_path=db,
+        post_to_github=False,
+        repo_root=repo,
+    )
+    with capture_logs() as logs:
+        orch_warn.review_pr(7)
+
+    warned = [log for log in logs if log["event"] == "review_team.unparsed_spec_line"]
+    assert [log["line"] for log in warned] == [line]
+
+    orch_quiet = ReviewTeamOrchestrator(
+        forge=_Forge(body=f"{line}\nSpec: SP-DRAFTY\n", head_ref="feat/no-spec"),
+        db_path=tmp_path / "state" / "review2.db",
+        post_to_github=False,
+        repo_root=repo,
+    )
+    with capture_logs() as quiet_logs:
+        team_quiet = orch_quiet.review_pr(7)
+
+    assert team_quiet.spec_source == "description"
+    assert not [log for log in quiet_logs if log["event"] == "review_team.unparsed_spec_line"]
