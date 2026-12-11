@@ -682,6 +682,10 @@ def test_direct_provider_raises_not_retryable(
     monkeypatch.delenv("REPOACH_LLM_PROXY_BASE_URL", raising=False)
     monkeypatch.setenv("REPOACH_PROVIDER", "claude_code")
     monkeypatch.setenv("REPOACH_TRANSPORT_RETRY_WINDOW_S", "300")
+    from tests.provider_fakes import write_fake_claude
+
+    cli, _ = write_fake_claude(tmp_path / "bin")
+    monkeypatch.setenv("REPOACH_CLAUDE_CODE_CLI_PATH", str(cli))
     monkeypatch.setattr(
         "repoach.agent_engine.agent_loop.configured_transport_window_s",
         configured_transport_window_s,
