@@ -12,8 +12,13 @@
 #    (SP-SAFE-MERGE-AUTO-CHECKOUT — the prior version ran
 #    ``ci_local.sh`` against the user's current working tree, which
 #    could be on ``develop`` instead of the PR's branch and would
-#    silently test the wrong code).
+#    silently test the wrong code).  FORK PRs (``isCrossRepository``)
+#    never get a local checkout nor a local merge: untrusted code must
+#    not execute on the operator's machine (SP-SAFE-MERGE-FORK-ISOLATION,
+#    threat T11) — the local checkout stays on the trusted branch.
 # 3. ``scripts/ci_local.sh`` (full parity with .github/workflows/ci.yml).
+#    Skipped for fork PRs (T11): their CI runs on GitHub-hosted runners
+#    and is verified by the pure gate in step 5, not locally.
 # 4. ``repoach review pr <N>`` (review-bot team runs locally over NIM)
 #    — refreshes the findings ledger at head before the gate reads it.
 # 5. Pure evidence-first merge gate (SP-VERDICT-FLIP 10a):
@@ -31,15 +36,23 @@
 #    before failing loudly. The local checkout is at the PR head (step
 #    2), so the gate's on-disk re-verification is correct here.
 # 6. Fresh-head guard (SP-AUTOMERGE-FRESH-HEAD): cross-check the API
-#    ``headRefOid`` against ``git ls-remote origin refs/heads/<head>``
-#    immediately before the merge. On a mismatch the PR state is read
-#    again: a PR merged meanwhile exits 0 with the merging actor and
-#    commit named; otherwise the script aborts with both SHAs printed
-#    and NO emergency-override prompt — stale data is not overridable.
+#    ``headRefOid`` against ``git ls-remote origin`` —
+#    ``refs/pull/<N>/head`` for fork PRs, ``refs/heads/<head>``
+#    otherwise — and against the ``initial_head`` captured in step 1
+#    (SP-SAFE-MERGE-FORK-ISOLATION, threat T7: the head must not have
+#    moved at any point during the run). On a mismatch the PR state is
+#    read again: a PR merged meanwhile exits 0 with the merging actor
+#    and commit named; otherwise the script aborts with all SHAs
+#    printed and NO emergency-override prompt — stale data is not
+#    overridable.
 # 7. The PR state is read once more (merged meanwhile → exit 0, no merge
 #    attempt; closed without merge → refuse; unreadable → refuse), then
-#    ``gh pr merge <N> --squash --delete-branch --body-file -``, the body
-#    composed by
+#    ``gh pr merge <N> --squash --match-head-commit <api_head>
+#    [--delete-branch] --body-file -`` — ``--match-head-commit`` is
+#    passed for EVERY PR (forks and same-repo alike) so the merge lands
+#    exactly on the head verified in step 6 (T7/F18), and
+#    ``--delete-branch`` is omitted for fork PRs (the head branch lives
+#    in the fork, not in this repository). The body is composed by
 #    ``repoach.conventions.squash_body`` from the PR's commits with every
 #    AI attribution line removed (SP-CONVENTIONS-GATE G9).
 #
@@ -202,6 +215,12 @@ bold "[1/7] PR base must be develop"
 base_ref=$(gh pr view "$pr_number" --json baseRefName --jq .baseRefName)
 state=$(gh pr view "$pr_number" --json state --jq .state)
 head_ref=$(gh pr view "$pr_number" --json headRefName --jq .headRefName)
+initial_head=$(gh pr view "$pr_number" --json headRefOid --jq .headRefOid)
+is_fork_raw=$(gh pr view "$pr_number" --json isCrossRepository --jq .isCrossRepository || echo "false")
+is_fork="no"
+if [[ "$is_fork_raw" == "true" ]] ; then
+    is_fork="yes"
+fi
 if [[ "$state" != "OPEN" ]] ; then
     fail "PR #$pr_number state is $state, not OPEN"
     exit 1
@@ -211,28 +230,38 @@ if [[ "$base_ref" != "develop" ]] ; then
     exit 1
 fi
 ok "base=$base_ref state=$state head=$head_ref"
+if [[ "$is_fork" == "yes" ]] ; then
+    ok "fork PR (isCrossRepository=true): local checkout and local CI refused unconditionally; review/gate run data-only via refs/pull/$pr_number/head"
+fi
 
 begin_step 2 "[2/7] sync local checkout with PR head + origin/develop"
-if ! git diff --quiet HEAD 2>/dev/null || ! git diff --cached --quiet 2>/dev/null ; then
-    fail "uncommitted changes detected — commit or stash before safe_merge"
-    git status --short
-    exit 1
-fi
 git fetch origin --quiet
-gh pr checkout "$pr_number"
-merged_branch=$(git symbolic-ref --short HEAD)
-if [[ "$merged_branch" != "$head_ref" ]] ; then
-    fail "expected local branch $head_ref after gh pr checkout, got $merged_branch"
-    exit 1
+if [[ "$is_fork" == "yes" ]] ; then
+    echo "  fork PR — skipping local checkout (no local execution of untrusted code)"
+    echo "  local checkout stays on trusted branch: $(git symbolic-ref --short -q HEAD || echo '(detached)')"
+else
+    if ! git diff --quiet HEAD 2>/dev/null || ! git diff --cached --quiet 2>/dev/null ; then
+        fail "uncommitted changes detected — commit or stash before safe_merge"
+        git status --short
+        exit 1
+    fi
+    gh pr checkout "$pr_number"
+    merged_branch=$(git symbolic-ref --short HEAD)
+    if [[ "$merged_branch" != "$head_ref" ]] ; then
+        fail "expected local branch $head_ref after gh pr checkout, got $merged_branch"
+        exit 1
+    fi
+    if ! git merge --no-edit origin/develop ; then
+        fail "merge conflict between origin/develop and PR branch — resolve manually"
+        exit 1
+    fi
+    ok "checked out $head_ref + merged origin/develop"
 fi
-if ! git merge --no-edit origin/develop ; then
-    fail "merge conflict between origin/develop and PR branch — resolve manually"
-    exit 1
-fi
-ok "checked out $head_ref + merged origin/develop"
 
 begin_step 3 "[3/7] scripts/ci_local.sh"
-if [[ "$skip_tests" == "yes" ]] ; then
+if [[ "$is_fork" == "yes" ]] ; then
+    echo "  fork PR — local CI disabled (GitHub-hosted CI verified by the pure gate in step 5)"
+elif [[ "$skip_tests" == "yes" ]] ; then
     ./scripts/ci_local.sh --fast
 else
     ./scripts/ci_local.sh
@@ -318,13 +347,18 @@ fi
 
 begin_step 6 "[6/7] fresh-head guard (SP-AUTOMERGE-FRESH-HEAD)"
 api_head=$(gh pr view "$pr_number" --json headRefOid --jq .headRefOid)
-remote_head=$(git ls-remote origin "refs/heads/$head_ref" | awk '{print $1}')
-if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote_head" ]] ; then
+if [[ "$is_fork" == "yes" ]] ; then
+    remote_head=$(git ls-remote origin "refs/pull/$pr_number/head" | awk '{print $1}')
+else
+    remote_head=$(git ls-remote origin "refs/heads/$head_ref" | awk '{print $1}')
+fi
+if [[ -z "$api_head" ]] || [[ -z "$remote_head" ]] || [[ "$api_head" != "$remote_head" ]] || [[ "$api_head" != "$initial_head" ]] ; then
     state_verdict=$(pr_state_verdict --passed-through "$passed_steps") || state_verdict=""
     if [[ "$(verdict_word "$state_verdict")" == "already-merged" ]] ; then
         exit_already_merged "$(verdict_lines "$state_verdict")"
     fi
     fail "stale head detected — refusing to merge"
+    echo "    initial_head=$initial_head"
     echo "    api_head=$api_head"
     echo "    remote_head=$remote_head"
     echo "    head_ref=$head_ref"
@@ -355,8 +389,12 @@ if ! squash_body=$(gh pr view "$pr_number" --json commits | python -m repoach.co
     fail "could not compose the squash body — refusing to merge"
     exit 1
 fi
+merge_args=(gh pr merge "$pr_number" --squash --match-head-commit "$api_head" --body-file -)
+if [[ "$is_fork" != "yes" ]] ; then
+    merge_args+=(--delete-branch)
+fi
 set +e
-printf '%s' "$squash_body" | gh pr merge "$pr_number" --squash --delete-branch --body-file -
+printf '%s' "$squash_body" | "${merge_args[@]}"
 merge_rc=$?
 set -e
 if [[ "$merge_rc" -ne 0 ]] ; then
