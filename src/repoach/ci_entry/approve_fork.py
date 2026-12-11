@@ -113,6 +113,50 @@ def _touches_github_dir(path: str) -> bool:
     return normalized == ".github" or normalized.startswith(".github/")
 
 
+def _is_rest_fork_pr(pr: dict[str, Any]) -> bool:
+    """True when a REST pull request payload describes a true fork PR.
+
+    The REST ``GET /pulls/<N>`` payload never carries GraphQL's
+    ``isCrossRepository``, so provenance is read fail-closed from the
+    ``head.repo`` and ``base.repo`` objects. A strict integer ``id`` pair is
+    authoritative; when ids are absent the comparison falls back to a
+    case-insensitive ``full_name`` pair. Missing or malformed repository
+    metadata (deleted fork, ``None``, non-dict, bool ids, empty names) is
+    treated as not-a-fork.
+
+    Args:
+        pr: Pull request object as returned by the GitHub REST API.
+
+    Returns:
+        True only when both repository objects are present and identify
+        different repositories; False otherwise.
+    """
+    base = pr.get("base")
+    head = pr.get("head")
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        return False
+    base_repo = base.get("repo")
+    head_repo = head.get("repo")
+    if not isinstance(base_repo, dict) or not isinstance(head_repo, dict):
+        return False
+    head_id = head_repo.get("id")
+    base_id = base_repo.get("id")
+    if head_id is not None or base_id is not None:
+        if (
+            isinstance(head_id, int)
+            and not isinstance(head_id, bool)
+            and isinstance(base_id, int)
+            and not isinstance(base_id, bool)
+        ):
+            return head_id != base_id
+        return False
+    head_name = head_repo.get("full_name")
+    base_name = base_repo.get("full_name")
+    if isinstance(head_name, str) and head_name and isinstance(base_name, str) and base_name:
+        return head_name.casefold() != base_name.casefold()
+    return False
+
+
 def _gh_json(seams: GhSeams, args: list[str]) -> Any:
     """Run ``gh`` with ``args`` and return parsed JSON; raise on failure."""
     res = seams.run_gh(args)
@@ -231,7 +275,7 @@ def run_approval(
             raise _ApprovalRefusalError(
                 f"pull request #{pr_number} targets {base.get('ref')!r}, expected {EXPECTED_BASE_REF!r}"
             )
-        if pr.get("isCrossRepository") is not True:
+        if not _is_rest_fork_pr(pr):
             raise _ApprovalRefusalError(
                 "pull request is not a cross-repository (fork) pull request"
             )

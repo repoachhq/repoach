@@ -11,6 +11,7 @@ from repoach.ci_entry.approve_fork import (
     _HEAD_SHA_RE,
     _gh_json,
     _gh_list,
+    _is_rest_fork_pr,
     _touches_github_dir,
     run_approval,
 )
@@ -64,11 +65,16 @@ def _make_happy_seams(
                     {
                         "number": 42,
                         "state": "open",
-                        "base": {"ref": "develop"},
-                        "head": {"sha": head},
+                        "base": {
+                            "ref": "develop",
+                            "repo": {"id": 1001, "full_name": "repoachhq/repoach"},
+                        },
+                        "head": {
+                            "sha": head,
+                            "repo": {"id": 2002, "full_name": "outside/repoach"},
+                        },
                         "merge_commit_sha": merge_sha,
                         "changed_files": changed_files,
-                        "isCrossRepository": True,
                     }
                 ),
                 argv=args,
@@ -157,16 +163,23 @@ def _seams_with_pr_view(
 
     def gh_dispatch(args: list[str]) -> CommandResult:
         if args == ["api", "repos/:owner/:repo/pulls/42"]:
+            head_repo = (
+                {"id": 2002, "full_name": "outside/repoach"}
+                if is_cross_repository
+                else {"id": 1001, "full_name": "repoachhq/repoach"}
+            )
             return gh_ok(
                 json.dumps(
                     {
                         "number": 42,
                         "state": state,
-                        "base": {"ref": base_ref},
-                        "head": {"sha": head_sha},
+                        "base": {
+                            "ref": base_ref,
+                            "repo": {"id": 1001, "full_name": "repoachhq/repoach"},
+                        },
+                        "head": {"sha": head_sha, "repo": head_repo},
                         "merge_commit_sha": merge_sha,
                         "changed_files": changed_files,
-                        "isCrossRepository": is_cross_repository,
                     }
                 ),
                 argv=args,
@@ -237,6 +250,21 @@ class TestHeadShaRegex:
         assert _HEAD_SHA_RE.fullmatch("a" * 41) is None
 
 
+def test_detects_fork_from_rest_head_and_base_repo_without_is_cross_repository() -> None:
+    fork = _seams_with_pr_view(is_cross_repository=True, changed_files=0)
+    fork_report = run_approval(42, "a" * 40, fork, dry_run=True)
+
+    assert fork_report.ok is True
+    assert fork_report.refusal is None
+
+    same_repo = _seams_with_pr_view(is_cross_repository=False, changed_files=0)
+    same_report = run_approval(42, "a" * 40, same_repo, dry_run=True)
+
+    assert same_report.ok is False
+    assert "cross-repository" in same_report.refusal
+    assert same_repo.posts == []
+
+
 class TestApproveFork:
     def test_happy_path_approves_ci_and_shellcheck_only(self) -> None:
         seams = _make_happy_seams()
@@ -301,6 +329,48 @@ class TestApproveFork:
         assert "cross-repository" in report.refusal
         assert seams.posts == []
 
+    def test_refuses_when_rest_repo_provenance_missing_or_malformed(self) -> None:
+        base_repo = {"id": 1001, "full_name": "repoachhq/repoach"}
+        fork_repo = {"id": 2002, "full_name": "outside/repoach"}
+
+        assert _is_rest_fork_pr({"base": {"repo": base_repo}, "head": {"repo": None}}) is False
+        assert _is_rest_fork_pr({"base": {}, "head": {"repo": fork_repo}}) is False
+        assert (
+            _is_rest_fork_pr({"base": {"repo": {"id": True}}, "head": {"repo": {"id": False}}})
+            is False
+        )
+        assert (
+            _is_rest_fork_pr({"base": {"repo": {"full_name": ""}}, "head": {"repo": fork_repo}})
+            is False
+        )
+        assert (
+            _is_rest_fork_pr(
+                {
+                    "base": {"repo": {"id": 1001, "full_name": "repoachhq/repoach"}},
+                    "head": {"repo": {"id": True, "full_name": "outside/repoach"}},
+                }
+            )
+            is False
+        )
+        assert (
+            _is_rest_fork_pr(
+                {
+                    "base": {"repo": {"full_name": "RepoachHQ/Repoach"}},
+                    "head": {"repo": {"full_name": "repoachhq/repoach"}},
+                }
+            )
+            is False
+        )
+        assert (
+            _is_rest_fork_pr(
+                {
+                    "base": {"repo": {"full_name": "repoachhq/repoach"}},
+                    "head": {"repo": {"full_name": "outside/repoach"}},
+                }
+            )
+            is True
+        )
+
     def test_refuses_non_develop_base(self) -> None:
         seams = _seams_with_pr_view(base_ref="main")
         report = run_approval(42, "a" * 40, seams)
@@ -328,11 +398,16 @@ class TestApproveFork:
                         {
                             "number": 42,
                             "state": "open",
-                            "base": {"ref": "develop"},
-                            "head": {"sha": "a" * 40},
+                            "base": {
+                                "ref": "develop",
+                                "repo": {"id": 1001, "full_name": "repoachhq/repoach"},
+                            },
+                            "head": {
+                                "sha": "a" * 40,
+                                "repo": {"id": 2002, "full_name": "outside/repoach"},
+                            },
                             "merge_commit_sha": "b" * 40,
                             "changed_files": 1,
-                            "isCrossRepository": True,
                         }
                     ),
                     argv=args,
@@ -365,11 +440,16 @@ class TestApproveFork:
                         {
                             "number": 42,
                             "state": "open",
-                            "base": {"ref": "develop"},
-                            "head": {"sha": "a" * 40},
+                            "base": {
+                                "ref": "develop",
+                                "repo": {"id": 1001, "full_name": "repoachhq/repoach"},
+                            },
+                            "head": {
+                                "sha": "a" * 40,
+                                "repo": {"id": 2002, "full_name": "outside/repoach"},
+                            },
                             "merge_commit_sha": "b" * 40,
                             "changed_files": 1,
-                            "isCrossRepository": True,
                         }
                     ),
                     argv=args,
@@ -446,11 +526,16 @@ class TestApproveFork:
                         {
                             "number": 42,
                             "state": "open",
-                            "base": {"ref": "develop"},
-                            "head": {"sha": "a" * 40},
+                            "base": {
+                                "ref": "develop",
+                                "repo": {"id": 1001, "full_name": "repoachhq/repoach"},
+                            },
+                            "head": {
+                                "sha": "a" * 40,
+                                "repo": {"id": 2002, "full_name": "outside/repoach"},
+                            },
                             "merge_commit_sha": "b" * 40,
                             "changed_files": 1,
-                            "isCrossRepository": True,
                         }
                     ),
                     argv=args,
