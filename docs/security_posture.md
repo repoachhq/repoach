@@ -121,6 +121,29 @@ the `bots` Environment and these two workflows name one repository secret.
 The rule above keeps the committed workflows from handing a secret to the code a
 pull request brings (its tests, its `conftest.py`, its build backend).
 
+## Fork pull-request lifecycle (S4/S5/S7 of the fork-CI plan)
+
+An untrusted PR never touches the self-hosted runner and never receives a
+secret; beyond that, its whole path is explicit and manual at the two
+trust-relevant moments:
+
+1. **CI approval is SHA-bound (S5, `repoach ci approve-fork`).** A fork's
+   `ci.yml`/`shellcheck.yml` runs stay `action_required` until a maintainer
+   runs `repoach ci approve-fork <PR> --head <SHA>`, which re-verifies the
+   API head, `refs/pull/<N>/head` and `--head` are the same commit, that the
+   PR touches no `.github/` file, and that the workflow blobs at the merge
+   ref match `origin/develop`; only then does it approve exactly those runs.
+   Approving a fork's `auto-review.yml` run is refused outright.
+2. **Review is opt-in per comment (S7).** On a fork PR, the review bench runs
+   only when a maintainer comments `/repoach review`; any other comment is a
+   no-op (`proceed=false`) that skips checkout, proxy and LLM team — zero LLM
+   spend. The review itself is data-only (no checkout of fork code into the
+   working tree, no auto-fix, no auto-merge).
+3. **Merge is manual and head-pinned (S4, `scripts/safe_merge.sh`).** For a
+   fork PR the script checks out `refs/pull/<N>/head`, requires
+   `--match-head-commit`, and never deletes the fork's branch; the merge
+   itself is an explicit maintainer action once gate, CI and review are green.
+
 ## Fork portability — `REPOACH_RUNNER` and `REPOACH_ALLOWED_ACTORS`
 
 `.github/workflows/*` is bot-forbidden, so its trust boundary must be
