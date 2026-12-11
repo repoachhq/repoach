@@ -1,14 +1,14 @@
 ---
 id: SP-FORK-CI-SHA-BOUND-APPROVAL
 title: SHA-bound approval of fork CI runs via CLI
-version: 0.1
+version: 0.2
 status: approved
 author: agent
 created: 2026-12-11
 updated: 2026-12-11
 
 owns:
-  code: [src/repoach/ci_entry/approve_fork.py, src/repoach/ci_entry/cli.py]
+  code: []
   resources: []
 
 depends_on: [SP-FORK-GATE-HEAD-REF, SP-FORK-CI-HOSTED-RUNNER, SP-UNIVERSAL-CI-ENTRY]
@@ -18,6 +18,8 @@ constraints: {}
 ---
 
 # SHA-bound approval of fork CI runs via CLI
+
+Amendment (0.2, 2026-12-11): `owns.code` narrowed to `[]` because both `src/repoach/ci_entry/approve_fork.py` and `src/repoach/ci_entry/cli.py` live under `src/repoach/ci_entry/`, which is owned by `SP-UNIVERSAL-CI-ENTRY`, so claiming either here caused ownership overlap and undeclared edges.
 
 ## Intent
 
