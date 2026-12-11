@@ -312,6 +312,36 @@ def test_refuses_same_repo_or_non_develop_or_closed_pr() -> None:
     assert closed.posts == []
 
 
+def test_is_rest_fork_pr_ids_take_precedence_over_full_name() -> None:
+    assert (
+        _is_rest_fork_pr(
+            {
+                "base": {"repo": {"id": 1001, "full_name": "repoachhq/repoach"}},
+                "head": {"repo": {"full_name": "outside/repoach"}},
+            }
+        )
+        is False
+    )
+    assert (
+        _is_rest_fork_pr(
+            {
+                "base": {"repo": {"full_name": "repoachhq/repoach"}},
+                "head": {"repo": {"id": 2002, "full_name": "outside/repoach"}},
+            }
+        )
+        is False
+    )
+    assert (
+        _is_rest_fork_pr(
+            {
+                "base": {"repo": {"id": 1001, "full_name": "repoachhq/repoach"}},
+                "head": {"repo": {"id": 1001, "full_name": "outside/repoach"}},
+            }
+        )
+        is False
+    )
+
+
 class TestApproveFork:
     def test_happy_path_approves_ci_and_shellcheck_only(self) -> None:
         seams = _make_happy_seams()
