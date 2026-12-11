@@ -1,28 +1,10 @@
 """The release pull request's CI admits the configured merge identity (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR).
 
-Tree judges: they read the workflows and ``docs/releasing.md`` from the
-repository root. SP-FORK-CI-HOSTED-RUNNER moved the clause of D1 from the
-job ``if`` to the job ``runs-on`` of ``ci.yml`` and ``shellcheck.yml``, and
-T1 to T3 read it there as substrings: T1 (``test_runs_on_names_every_alternative_of_d1``)
-checks that every job's ``runs-on`` names each operand (the event-name
-test, the same-repository conjunct, the allowlist alternative, the merge
-identity, both runners) and that no job keeps an ``if``; T2
-(``test_no_other_actor_is_admitted``) checks that no ``runs-on`` names a
-bot login literal; T3 (``test_the_branch_literals_match_the_config``)
-holds the two branch literals to ``repoach.toml`` and the release
-procedure. None of the three reads how the operands are grouped. The
-grouping is pinned by the two simulated tests of this module
-(``test_the_merge_identity_reaches_the_configured_runner_on_the_release_pair``,
-``test_the_merge_identity_off_the_release_pair_routes_to_ubuntu_latest``)
-and by ``test_ci_and_shellcheck_runs_on_expressions_are_identical`` in
-``test_ci_portability.py``, which compares the whole expression to one
-reference;
-T4 holds the two merge lanes to one of the two shapes of D8 (a pinned
-mint step whose token is the ``GH_TOKEN`` of exactly the two merge
-steps, or the fallback secret in the same two steps); T5 holds the
-release procedure to the oracle of D7 with no close/reopen toggle; T6
-(b) holds every step that reads or writes the merge-attempts comment to
-the merge identity variable of D9.
+I2 (2026-12-11): every job in ci.yml and shellcheck.yml runs on GitHub-hosted
+``ubuntu-latest``. The provenance predicate and self-hosted runner are removed.
+T1/T2 now assert ``runs-on == "ubuntu-latest"`` for all jobs; T3 holds the
+release branch pair to ``repoach.toml`` and the release procedure; T4/T5/T6
+are unchanged.
 """
 
 from __future__ import annotations
@@ -33,10 +15,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
-
-from tests.github_concurrency_sim import Simulator, pull_request_event
 
 _ROOT = Path(__file__).resolve().parents[2]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
@@ -44,9 +23,6 @@ _GATED_FILES = ("ci.yml", "shellcheck.yml")
 _RELEASING = _ROOT / "docs" / "releasing.md"
 _SPEC_ID = "SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR"
 
-_ALLOWLIST_ALTERNATIVE = "contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)"
-_IDENTITY_CONJUNCT = "github.actor == vars.REPOACH_MERGE_ACTOR"
-_SAME_REPO_CONJUNCT = "github.event.pull_request.head.repo.full_name == github.repository"
 _BOT_LOGIN = re.compile(r"\[bot\]")
 
 _MERGE_STEPS = {
@@ -96,24 +72,12 @@ def _needs(job: Mapping[str, Any]) -> list[str]:
     return [needs] if isinstance(needs, str) else list(needs)
 
 
-def test_runs_on_names_every_alternative_of_d1() -> None:
-    """Presence only: every ``runs-on`` names each operand of D1 and no job keeps an ``if``.
-
-    The asserts are substring checks, so a regrouped predicate would pass
-    here; the two simulated tests of this module and
-    ``test_ci_and_shellcheck_runs_on_expressions_are_identical`` pin the
-    grouping.
-    """
+def test_runs_on_is_ubuntu_latest() -> None:
+    """I2: every job in ci.yml and shellcheck.yml runs on ubuntu-latest with no job-level ``if``."""
     for name in _GATED_FILES:
         jobs = _jobs(name)
         for job_id, job in jobs.items():
-            runs_on = str(job["runs-on"])
-            assert _SAME_REPO_CONJUNCT in runs_on, (name, job_id)
-            assert _ALLOWLIST_ALTERNATIVE in runs_on, (name, job_id)
-            assert _IDENTITY_CONJUNCT in runs_on, (name, job_id)
-            assert "github.event_name != 'pull_request'" in runs_on, (name, job_id)
-            assert "vars.REPOACH_RUNNER || 'self-hosted'" in runs_on, (name, job_id)
-            assert "'ubuntu-latest'" in runs_on, (name, job_id)
+            assert job["runs-on"] == "ubuntu-latest", (name, job_id)
             assert "if" not in job, (name, job_id)
 
 
@@ -125,61 +89,17 @@ def test_no_other_actor_is_admitted() -> None:
 
 
 def test_the_branch_literals_match_the_config() -> None:
+    """The release procedure cites the integration branch and release branch.
+
+    The branch literals no longer appear in runs-on (I2), but they remain in
+    docs/releasing.md and are referenced by merge-on-ci / auto-review logic.
+    """
     config = tomllib.loads((_ROOT / "repoach.toml").read_text(encoding="utf-8"))
     integration = config["repoach"]["integration_branch"]
     pairs = set(_RELEASE_PAIR.findall(_RELEASING.read_text(encoding="utf-8")))
     assert len(pairs) == 1, pairs
-    ((source, release),) = pairs
+    ((source, _release),) = pairs
     assert source == integration
-    for name in _GATED_FILES:
-        for _job_id, job in _jobs(name).items():
-            runs_on = str(job["runs-on"])
-            assert f"github.event.pull_request.head.ref == '{integration}'" in runs_on
-            assert f"github.event.pull_request.base.ref == '{release}'" in runs_on
-
-
-_MERGE_ACTOR = "repoach-merge[bot]"
-_CONFIGURED_RUNNER = "trusted-self-hosted"
-_REPOSITORY = "repoachhq/repoach"
-
-
-def _release_pr_runners(name: str, *, head_ref: str, base_ref: str) -> set[str | None]:
-    """The runners one workflow's jobs select for a same-repository PR by the merge identity.
-
-    The allowlist is left unset, so only the release alternative of D1 can
-    reach the configured runner.
-    """
-    simulator = Simulator.from_file(
-        _WORKFLOWS / name,
-        variables={"REPOACH_MERGE_ACTOR": _MERGE_ACTOR, "REPOACH_RUNNER": _CONFIGURED_RUNNER},
-        repository=_REPOSITORY,
-    )
-    event = pull_request_event(0, 1, actor=_MERGE_ACTOR, head_ref=head_ref, base_ref=base_ref)
-    return {record.runner for record in simulator.run([event])}
-
-
-@pytest.mark.parametrize("name", _GATED_FILES)
-def test_the_merge_identity_reaches_the_configured_runner_on_the_release_pair(name: str) -> None:
-    assert _release_pr_runners(name, head_ref="develop", base_ref="main") == {_CONFIGURED_RUNNER}
-
-
-@pytest.mark.parametrize("name", _GATED_FILES)
-@pytest.mark.parametrize(
-    ("head_ref", "base_ref"),
-    [
-        pytest.param("develop", "develop", id="wrong-base-ref"),
-        pytest.param("feat/other", "main", id="wrong-head-ref"),
-    ],
-)
-def test_the_merge_identity_off_the_release_pair_routes_to_ubuntu_latest(
-    name: str, head_ref: str, base_ref: str
-) -> None:
-    """Pins the grouping of the predicate: both ref conjuncts bind the identity.
-
-    A regrouped expression that let the identity through with one ref wrong
-    would still carry every substring the tree judges above look for.
-    """
-    assert _release_pr_runners(name, head_ref=head_ref, base_ref=base_ref) == {"ubuntu-latest"}
 
 
 def _steps_with_gh_token(workflow: Mapping[str, Any]) -> Iterator[tuple[str, str, str]]:

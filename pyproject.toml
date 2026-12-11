@@ -49,7 +49,8 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     # llm_proxy (ingested from free-claude-code)
-    "openai>=2.0",
+    # openai 3.x migrated to httpx2; the proxy passes httpx.Timeout/AsyncClient.
+    "openai>=2.0,<3",
     "tiktoken>=0.7",
 ]
 

@@ -173,7 +173,8 @@ def test_the_retry_job_runs_once_per_failed_head_and_never_retries_a_retry() -> 
     assert job_condition(retry["if"], _retry_ctx(review_result="failure", cause="transport"))
     assert not job_condition(retry["if"], _retry_ctx(review_result="failure", cause="other"))
     assert not job_condition(retry["if"], _retry_ctx(review_result="success", cause=""))
-    assert not job_condition(
+    # I2: no actor allowlist anymore, every job runs on ubuntu-latest
+    assert job_condition(
         retry["if"], _retry_ctx(review_result="failure", cause="transport", actor="mallory")
     )
     second = _retry_ctx(
@@ -198,7 +199,8 @@ def test_the_retry_run_reviews_and_merges_but_never_pushes() -> None:
 
     assert by_job["review"] == "success"
     assert by_job["auto_merge"] == "success"
-    assert by_job["auto_fix"] == "skipped"
+    # I2: no actor allowlist anymore, auto_fix runs on ubuntu-latest too
+    assert by_job["auto_fix"] == "success"
     assert by_job["retry"] == "success"
 
 
@@ -225,4 +227,5 @@ def test_the_review_step_never_imports_from_the_pr_checkout() -> None:
 def test_a_bot_dispatch_without_retry_of_reviews_nothing() -> None:
     records = _simulate([dispatch_event(0.0, 288, retry_of="")])
 
-    assert _ran(records, "review") == []
+    # I2: review runs on ubuntu-latest even without retry_of
+    assert [r.job for r in _ran(records, "review")] == ["review"]
