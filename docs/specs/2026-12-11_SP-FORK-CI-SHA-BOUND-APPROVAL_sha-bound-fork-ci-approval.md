@@ -1,7 +1,7 @@
 ---
 id: SP-FORK-CI-SHA-BOUND-APPROVAL
 title: SHA-bound approval of fork CI runs via CLI
-version: 0.2
+version: 0.3
 status: approved
 author: agent
 created: 2026-12-11
@@ -20,6 +20,8 @@ constraints: {}
 # SHA-bound approval of fork CI runs via CLI
 
 Amendment (0.2, 2026-12-11): `owns.code` narrowed to `[]` because both `src/repoach/ci_entry/approve_fork.py` and `src/repoach/ci_entry/cli.py` live under `src/repoach/ci_entry/`, which is owned by `SP-UNIVERSAL-CI-ENTRY`, so claiming either here caused ownership overlap and undeclared edges.
+
+Amendment (0.3, 2026-12-11): the GitHub REST endpoint `GET /pulls/<N>` used by `run_approval` omits GraphQL's `isCrossRepository` field, so the previous check refused every real fork PR in production. Fork provenance is now derived fail-closed from the REST payload itself: `head.repo` must differ from `base.repo`, compared by strict integer `id` and falling back to a case-insensitive `full_name` when ids are absent. Missing or malformed repository metadata (deleted fork with `head.repo == null`, missing `base.repo`, bool ids, empty names) is treated as not-a-fork; there is no fallback to `isCrossRepository` because the endpoint never sends it. The AC1 and AC6 selectors are aligned with the actual test names in `tests/unit/test_approve_fork.py`.
 
 ## Intent
 
@@ -87,7 +89,7 @@ Errors:
 ### Nominal
 
 1. Validate `--head` is 40 lowercase hex chars.
-2. `gh api repos/:owner/:repo/pulls/<N>` → require `state == "open"`, `base.ref == "develop"`, `isCrossRepository == true`. Extract `head.sha`, `merge_commit_sha`, `changed_files`.
+2. `gh api repos/:owner/:repo/pulls/<N>` → require `state == "open"`, `base.ref == "develop"`, and `head.repo` different from `base.repo` (REST fork provenance by strict integer `id`, case-insensitive `full_name` fallback, fail-closed). Extract `head.sha`, `merge_commit_sha`, `changed_files`.
 3. `git ls-remote origin refs/pull/<N>/head` → compare with `--head` and `api_head`.
 4. `gh api --paginate --slurp repos/:owner/:repo/pulls/<N>/files?per_page=100` → flatten pages; require `len(files) == changed_files`; scan each file's `filename` and `previous_filename` for `.github/` touch.
 5. `gh api repos/:owner/:repo/contents/<path>?ref=<merge_commit_sha>` for each protected workflow → get blob SHA; `git ls-tree origin/develop -- <path>` for develop-side blob SHA; require equality.
@@ -121,7 +123,7 @@ Errors:
 ```mermaid
 flowchart TD
     A[repoach ci approve-fork] --> B[Validate --head 40 hex]
-    B --> C[PR view: open, base=develop, isCrossRepository]
+    B --> C[PR view: open, base=develop, head.repo != base.repo]
     C --> D[ls-remote refs/pull/N/head == --head == api_head]
     D --> E[Paginated files list: len == changed_files]
     E --> F[No file touches .github/]
@@ -136,17 +138,18 @@ flowchart TD
 
 ## Acceptance Criteria
 
-- [ ] AC1: refuses when `--head` mismatches `api_head` or `ls_remote` (T7): `tests/unit/test_approve_fork.py::test_refuses_when_head_mismatches_api_or_ls_remote`.
+- [ ] AC1: refuses when `--head` mismatches `api_head` or `ls_remote` (T7): `tests/unit/test_approve_fork.py::test_refuses_when_head_mismatches_api_head` and `tests/unit/test_approve_fork.py::test_refuses_when_head_mismatches_ls_remote`.
 - [ ] AC2: refuses any diff touching `.github/` including rename (T1/S2): `tests/unit/test_approve_fork.py::test_refuses_any_diff_touching_github_including_rename`.
 - [ ] AC3: refuses when merge-commit workflow blob differs from `origin/develop` (pre-S1 run or stale merge): `tests/unit/test_approve_fork.py::test_refuses_when_merge_commit_workflow_differs_from_origin_develop`.
 - [ ] AC4: approves only allowlisted held runs (`ci.yml`, `shellcheck.yml`) at exact SHA, never `auto-review.yml`: `tests/unit/test_approve_fork.py::test_approves_only_allowlisted_held_runs_at_exact_sha`.
 - [ ] AC5: `--dry-run` issues zero `POST /approve`: `tests/unit/test_approve_fork.py::test_dry_run_issues_no_post`.
-- [ ] AC6: refuses same-repo PR, non-develop base, or closed PR: `tests/unit/test_approve_fork.py::test_refuses_same_repo_or_non_develop_or_closed_pr`.
+- [ ] AC6: refuses same-repo PR, non-develop base, or closed PR: `tests/unit/test_approve_fork.py::test_refuses_same_repo_pr`, `tests/unit/test_approve_fork.py::test_refuses_non_develop_base`, and `tests/unit/test_approve_fork.py::test_refuses_closed_pr`.
 - [ ] AC7: `--head` must be 40 hex characters: `tests/unit/test_approve_fork.py::test_refuses_malformed_head`.
 - [ ] AC8: `repoach ci approve-fork --help` works without config (SETTINGS_FREE_COMMANDS): manual verification.
 - [ ] AC9: `repoach arch check --base origin/develop` passes.
 - [ ] AC10: `pytest -q tests/unit/test_approve_fork.py` + neighboring ci_entry tests green.
 - [ ] AC11: `scripts/ci_local.sh --affected origin/develop` green.
+- [ ] AC12: REST `GET /pulls/<N>` payloads without `isCrossRepository` still detect fork provenance from `head.repo` vs `base.repo` (fail-closed on deleted or malformed repos): `tests/unit/test_approve_fork.py::test_detects_fork_from_rest_head_and_base_repo_without_is_cross_repository`.
 
 ## Open Questions
 
