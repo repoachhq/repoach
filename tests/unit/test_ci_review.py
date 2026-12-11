@@ -11,6 +11,7 @@ and the forge token never reaches the gateway.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -487,7 +488,7 @@ def _gone(pid: int, within_s: float = 5.0) -> bool:
     while time.monotonic() < deadline:
         try:
             state = status.read_text(encoding="utf-8")
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return True
         if "\nState:\tZ" in state:
             return True
@@ -523,6 +524,34 @@ class TestChildRobustness:
         assert report.exit_code == 3
         pid = int(grandchild.read_text(encoding="utf-8"))
         assert _gone(pid)
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            pytest.param(ProcessLookupError(errno.ESRCH, "No such process"), id="esrch"),
+            pytest.param(FileNotFoundError(errno.ENOENT, "No such file or directory"), id="enoent"),
+        ],
+    )
+    def test_gone_treats_proc_read_race_as_gone(
+        self, monkeypatch: pytest.MonkeyPatch, exc: OSError
+    ) -> None:
+        """``_gone`` treats both ENOENT and mid-read ESRCH on ``/proc/<pid>/status`` as gone."""
+        target = Path("/proc/999999/status")
+        original_read_text = Path.read_text
+
+        def fail_on_proc_status(self: Path, *args: object, **kwargs: object) -> str:
+            if self == target:
+                raise exc
+            return original_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_on_proc_status)
+        assert _gone(999999, within_s=0.5) is True
+
+    def test_gone_reports_true_for_an_immediately_reaped_child(self) -> None:
+        """A child that exits immediately and is reaped is reported gone."""
+        child = subprocess.Popen([sys.executable, "-c", ""])
+        child.wait(timeout=5)
+        assert _gone(child.pid, within_s=1.0) is True
 
     def test_unknown_state_is_a_named_skip(self) -> None:
         fake = FakeRun(state="unknown")

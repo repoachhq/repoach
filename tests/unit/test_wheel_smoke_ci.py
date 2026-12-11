@@ -57,9 +57,16 @@ def test_ci_smokes_the_built_wheel_on_both_pythons() -> None:
     assert "dist/repoach-*.whl" in run
 
 
-def test_ci_wheel_jobs_keep_the_untrusted_pr_gate() -> None:
+def test_ci_wheel_jobs_all_run_on_ubuntu_latest() -> None:
+    """I2: every ci.yml job runs on GitHub-hosted ``ubuntu-latest``.
+
+    No self-hosted runner remains, so no job may carry a runner expression or
+    a job-level ``if`` that would skip a required check.
+    """
     jobs = _jobs()
-    assert jobs["wheel-build"]["if"] == jobs["test"]["if"]
+    for job_id in ("gate", "test", "wheel-build", "wheel-smoke"):
+        assert jobs[job_id]["runs-on"] == "ubuntu-latest", job_id
+        assert "if" not in jobs[job_id], job_id
 
 
 def test_ci_actions_are_pinned_to_a_commit_sha() -> None:
@@ -106,6 +113,21 @@ def test_smoke_script_checks_the_four_commands_and_the_pin() -> None:
         "version mismatch: wheel",
     ):
         assert needle in text, needle
+
+
+def test_smoke_script_makes_its_scratch_tree_private_before_creating_it() -> None:
+    """pipx >= 1.19 refuses a PIPX_HOME whose path is group- or other-writable.
+
+    A runner with umask 002 made ``$work/pipx/venvs`` 0775 and every
+    wheel-smoke run failed with "Another account can change"; the script
+    sets ``umask 077`` before ``mktemp -d`` and every ``mkdir``.
+    """
+    lines = [line.strip() for line in _SCRIPT.read_text(encoding="utf-8").splitlines()]
+    assert "umask 077" in lines
+    umask_at = lines.index("umask 077")
+    creators = [i for i, line in enumerate(lines) if "mktemp" in line or line.startswith("mkdir")]
+    assert creators
+    assert all(umask_at < i for i in creators)
 
 
 def test_no_workflow_checks_out_a_sparse_tree() -> None:

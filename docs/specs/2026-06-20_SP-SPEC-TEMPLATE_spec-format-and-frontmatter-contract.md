@@ -1,11 +1,11 @@
 ---
 id: SP-SPEC-TEMPLATE
 title: Spec format and frontmatter contract
-version: 0.2
+version: 0.3
 status: approved
 author: agent
 created: 2026-06-20
-updated: 2026-10-26
+updated: 2026-12-05
 
 owns:
   code: [docs/specs/_TEMPLATE.md]     # the canonical template artifact (a doc, not importable)
@@ -36,6 +36,14 @@ backticked source path such as `` `src/repoach/a.py` `` is not a selector.
 Criteria guidance. Measured 2026-10-26: of the 51 specs past draft with
 no plan whose AC section held no `pytest` selector, 35 gain a contract
 from the two bare forms.
+
+## Amendment (0.3, 2026-12-05): name the pytest selectors behind AC2 and AC3
+
+Follow-up to #329: AC2 and AC3 now name the existing
+`tests/unit/test_spec_template.py` selectors (frontmatter keys, `owns`
+shape, resource grammar), so the gate grades them instead of refusing
+mixed PRs that touch `docs/specs/_TEMPLATE.md`. Docs-only; no behaviour
+change.
 
 ## Intent
 Define the canonical spec template and the machine-readable
@@ -137,10 +145,13 @@ instance of this format", which the system graph already expresses.
   Questions) and the frontmatter block.
 - [ ] AC2: a test asserts the template frontmatter declares the required
   keys (`id`, `title`, `version`, `status`, `owns`, `depends_on`) and the
-  `owns: {code, resources}` shape.
+  `owns: {code, resources}` shape —
+  `tests/unit/test_spec_template.py::test_template_declares_required_frontmatter_keys`,
+  `tests/unit/test_spec_template.py::test_owns_has_code_and_resources_shape`.
 - [ ] AC3: the resource-key grammar (`db:table:`, `queue:topic:`,
   `format:`) and the `id` == SP-ID convention are documented in the
-  template's guidance block.
+  template's guidance block —
+  `tests/unit/test_spec_template.py::test_guidance_documents_resource_grammar_and_id_convention`.
 - [ ] AC4: this spec and `SP-ARCH-GRAPH` round-trip through the future
   `SP-ARCH-GRAPH` parser without a `MalformedFrontmatterError` (cross-
   checked by that component's suite).

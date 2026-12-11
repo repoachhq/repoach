@@ -37,6 +37,7 @@ import shlex
 import shutil
 import uuid
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,13 @@ from repoach.llm_proxy.providers.antigravity.framing import (
     AGY_MESSAGE_OPEN,
     build_full_prompt,
     render_tools_appendix,
+)
+from repoach.llm_proxy.providers.antigravity.measure import (
+    AGY_MEASURE_STATUS_MAX_CHARS,
+    AgyFailureMeasurement,
+    clip_agy_text,
+    measure_agy_failure,
+    non_event_text,
 )
 from repoach.llm_proxy.providers.antigravity.probe import (
     AGY_MIN_VERSION,
@@ -155,6 +163,9 @@ string: the module's only compiled pattern is the version regex (AC11).
 """
 
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+
+_AGY_SHORT_TEXT_MAX_CHARS = 200
+"""Cap of the ``agy`` text quoted by the no-result, tool-step and version errors."""
 
 
 # AgyVersionError is imported from .probe
@@ -263,8 +274,33 @@ def extract_agy_result(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+@dataclass(frozen=True)
+class AgyTurnOutput:
+    """What one ``agy`` turn printed, with the result parsed from it once.
+
+    Attributes:
+        stdout: Everything the turn printed on stdout.
+        stderr: Everything the turn printed on stderr.
+        payload: :func:`extract_agy_result` of ``stdout``. It is derived at
+            construction and cannot be passed in, so it never disagrees
+            with ``stdout``.
+    """
+
+    stdout: str
+    stderr: str
+    payload: dict[str, Any] | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Parse the result event of ``stdout``."""
+        object.__setattr__(self, "payload", extract_agy_result(self.stdout))
+
+
 def agy_result_error(
-    payload: Mapping[str, Any], request_id: str | None, *, prefix: str = ""
+    payload: Mapping[str, Any],
+    request_id: str | None,
+    *,
+    prefix: str = "",
+    measurement: AgyFailureMeasurement | None = None,
 ) -> ProviderError:
     """Turn a non-``SUCCESS`` ``agy`` result into the error the failover reads.
 
@@ -280,34 +316,54 @@ def agy_result_error(
         payload: The ``result`` object ``agy`` emitted.
         request_id: Optional request id appended to the message.
         prefix: Text put before the ``agy`` error text.
+        measurement: Optional structured failure measurement to attach as
+            ``raw_error``.
     """
-    text = str(payload.get("error") or f"agy returned status={payload.get('status')!r}")
-    message = append_request_id(f"{prefix}{text[:CLI_ERROR_TEXT_MAX_CHARS]}", request_id)
+    error = payload.get("error")
+    status = payload.get("status")
+    text = str(error or f"agy returned status={status!r}")
+    if status is not None:
+        status = clip_agy_text(status, AGY_MEASURE_STATUS_MAX_CHARS)
+    shown = clip_agy_text(error or f"agy returned status={status!r}", CLI_ERROR_TEXT_MAX_CHARS)
+    message = append_request_id(f"{prefix}{shown}", request_id)
+    raw = measurement.as_dict() if measurement is not None else None
     if CLI_OUTPUT_CAP_ERROR in text.lower():
-        return OutputCapExceededError(message, raw_error=dict(payload))
-    return ProviderError(message)
+        return OutputCapExceededError(message, raw_error=raw if raw is not None else dict(payload))
+    return ProviderError(message, raw_error=raw)
 
 
 def agy_exit_error(
-    returncode: int | None, stdout: str, stderr: str, request_id: str | None
+    returncode: int | None,
+    output: AgyTurnOutput,
+    request_id: str | None,
+    *,
+    measurement: AgyFailureMeasurement | None = None,
 ) -> ProviderError:
     """Turn a non-zero ``agy`` exit into the error the failover reads.
 
-    The ``result`` event's error text is preferred; without one, stderr
-    (else the start of stdout) up to :data:`CLI_ERROR_TEXT_MAX_CHARS`.
+    A non-``SUCCESS`` result event's error text is preferred. Without one,
+    the detail is stderr, else the non-event lines of stdout (never a stream
+    event, so no model output or prompt echo framed as one), redacted and
+    then cut at :data:`CLI_ERROR_TEXT_MAX_CHARS`.
 
     Args:
         returncode: The CLI's exit status.
-        stdout: What it printed on stdout.
-        stderr: What it printed on stderr.
+        output: What the turn printed. Its ``payload`` is the only result
+            read; stdout is not parsed for one again.
         request_id: Optional request id appended to the message.
+        measurement: Optional structured failure measurement to attach as
+            ``raw_error``.
     """
     prefix = f"agy CLI exited {returncode}: "
-    payload = extract_agy_result(stdout)
+    payload = output.payload
     if payload is not None and payload.get("status") != "SUCCESS":
-        return agy_result_error(payload, request_id, prefix=prefix)
-    detail = (stderr.strip() or stdout.strip())[:CLI_ERROR_TEXT_MAX_CHARS]
-    return ProviderError(append_request_id(f"{prefix}{detail}", request_id))
+        return agy_result_error(payload, request_id, prefix=prefix, measurement=measurement)
+    detail = output.stderr.strip() or non_event_text(output.stdout)
+    shown = clip_agy_text(detail, CLI_ERROR_TEXT_MAX_CHARS)
+    return ProviderError(
+        append_request_id(f"{prefix}{shown}", request_id),
+        raw_error=measurement.as_dict() if measurement is not None else None,
+    )
 
 
 def _apply_agy_usage(sse: SSEBuilder, payload: Mapping[str, Any]) -> None:
@@ -577,18 +633,27 @@ class AntigravityProvider(BaseProvider):
                 self._run_turn(proc, stdin_line.encode("utf-8"), request_id),
                 timeout=self._subprocess_timeout,
             )
+            output = AgyTurnOutput(stdout=stdout, stderr=stderr)
+            payload = output.payload
+            succeeded = payload is not None and payload.get("status") == "SUCCESS"
+            if proc.returncode == 0 and succeeded:
+                return payload
+            measurement = measure_agy_failure(
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                result_payload=payload,
+                req_tag=req_tag,
+            )
             if proc.returncode != 0:
-                raise agy_exit_error(proc.returncode, stdout, stderr, request_id)
-            payload = extract_agy_result(stdout)
+                raise agy_exit_error(proc.returncode, output, request_id, measurement=measurement)
             if payload is None:
+                shown = clip_agy_text(non_event_text(stdout), _AGY_SHORT_TEXT_MAX_CHARS)
                 raise ProviderError(
-                    append_request_id(
-                        f"agy CLI emitted no result event: {stdout.strip()[:200]}", request_id
-                    )
+                    append_request_id(f"agy CLI emitted no result event: {shown}", request_id),
+                    raw_error=measurement.as_dict(),
                 )
-            if payload.get("status") != "SUCCESS":
-                raise agy_result_error(payload, request_id)
-            return payload
+            raise agy_result_error(payload, request_id, measurement=measurement)
         finally:
             if proc is not None:
                 await kill_subprocess_on_exit(proc, req_tag, log_prefix=AGY_LOG_PREFIX, group=True)
@@ -626,9 +691,10 @@ class AntigravityProvider(BaseProvider):
                 event = _json_object(line)
                 tool = tool_step_name(event) if event is not None else None
                 if tool is not None and tool != "finish":
+                    named = clip_agy_text(tool, _AGY_SHORT_TEXT_MAX_CHARS)
                     raise AgyToolUseError(
                         append_request_id(
-                            f"agy turn discarded: tool step {tool!r} in a text-only turn",
+                            f"agy turn discarded: tool step {named!r} in a text-only turn",
                             request_id,
                         )
                     )
@@ -726,7 +792,9 @@ class AntigravityProvider(BaseProvider):
             await kill_subprocess_on_exit(proc, req_tag, log_prefix=AGY_LOG_PREFIX, group=True)
             unregister_pid(proc.pid)
         if proc.returncode != 0:
-            detail = stderr_b.decode("utf-8", errors="replace").strip()[:200]
+            detail = clip_agy_text(
+                stderr_b.decode("utf-8", errors="replace").strip(), _AGY_SHORT_TEXT_MAX_CHARS
+            )
             raise AgyVersionError(f"agy --version exited {proc.returncode}: {detail}")
         return stdout_b.decode("utf-8", errors="replace")
 

@@ -200,7 +200,7 @@ def _require_spec(spec: str | None, root: Path) -> None:
     raise typer.Exit(code=2)
 
 
-def _forge_kwargs(forge_name: object) -> dict[str, Forge]:
+def _forge_kwargs(forge_name: object, *, cwd: Path | None = None) -> dict[str, Forge]:
     """Select the forge named by ``--forge``; ``{}`` lets the command select its own.
 
     Anything but a non-empty string — ``None``, or typer's ``OptionInfo``
@@ -213,6 +213,8 @@ def _forge_kwargs(forge_name: object) -> dict[str, Forge]:
     if not isinstance(forge_name, str) or not forge_name:
         return {}
     try:
+        if cwd is not None:
+            return {"forge": select_forge(override=forge_name, cwd=cwd)}
         return {"forge": select_forge(override=forge_name)}
     except ForgeError as exc:
         typer.echo(f"forge unavailable: {exc.message}", err=True)
@@ -436,6 +438,16 @@ def review_pr(
     recorded threads seen resolved on the forge, and one ``thread closed
     by <login> for #<id>`` line per thread resolved by the bot or a
     maintainer is printed on stderr. A closed thread settles no finding.
+    A comment whose finding an earlier run already threaded at the head
+    is not posted again while that thread is open or was resolved by the
+    bot or a maintainer (SP-REVIEW-NO-REPOST-REFUTED 0.3):
+    ``repost_skipped`` in the JSON lists each one and a ``repost skipped:
+    <role> <file>:<line> = #<id>, thread <comment> already at <sha7>``
+    line is printed on stderr. A thread resolved by anyone else, or whose
+    resolver cannot be checked, is posted again with a ``repost released:
+    … : <reason>`` line; after such a release any one of the finding's
+    threads at the head that holds keeps it back; an unreadable ledger posts the comment with a
+    ``repost check unreadable for <role>: <ExceptionName>`` line.
 
     Once the review returns, the ledger is stamped with this code's format,
     version and time (SP-LEDGER-FORMAT-IS-VERSIONED), the last write of
@@ -506,6 +518,7 @@ def review_pr(
         "reverify_reasons": team.reverify_reasons,
         "findings_recorded": team.findings_recorded,
         "cached": team.cached,
+        "round_budget": team.round_budget.as_json() if team.round_budget is not None else None,
         "reviews": [
             {
                 "role": o.role.value,
@@ -528,6 +541,7 @@ def review_pr(
         "owner_commands": team.owner_commands,
         "finding_posts": team.finding_posts,
         "threads_closed": team.threads_closed,
+        "repost_skipped": team.repost_skipped,
         "review_threads": team.open_threads.as_json(),
         "nits": team.nits_json(with_body=True),
         "usage": usage,
@@ -549,11 +563,15 @@ def review_pr(
         typer.echo(line, err=True)
     if team.reverify_line:
         typer.echo(team.reverify_line, err=True)
+    for line in team.round_budget.lines() if team.round_budget is not None else []:
+        typer.echo(line, err=True)
     for line in team.generated_lines:
         typer.echo(line, err=True)
     for line in team.owner_lines:
         typer.echo(line, err=True)
     for line in team.thread_lines:
+        typer.echo(line, err=True)
+    for line in team.repost_lines:
         typer.echo(line, err=True)
     typer.echo(team.open_threads.summary_line(), err=True)
     nit_line = team.nit_digest.report_line() if team.nit_digest is not None else ""
@@ -775,7 +793,11 @@ def review_fix(
         (``stuck.MAX_CODER_ROUNDS`` rounds) or a no-progress stall was
         hit; the surviving open blocking findings were driven to
         ``stuck``, a routine dossier was fired, and no fix was attempted.
-        The push/CI loop stops here for human intervention.
+        The push/CI loop stops here for human intervention. Also when the
+        pull request's round budget is spent (SP-REVIEW-ROUND-BUDGET:
+        ``[review].max_rounds`` fix rounds reviewed, or an unreadable
+        count): ``round_budget_exhausted`` is true, nothing is pushed and
+        no finding changes state.
       * ``2`` — ``--spec`` names no spec document, or the forge is unusable.
       * ``10`` — the base branch does not resolve, or has no merge base
         with the head; nothing was recorded or fixed, and stdout carries
@@ -812,6 +834,7 @@ def review_fix(
                 "still_open": fr.still_open,
                 "placeholder_rejected": fr.placeholder_rejected,
                 "stuck": fr.stuck,
+                "round_budget_exhausted": fr.round_budget_exhausted,
                 "no_op_reason": fr.no_op_reason,
             },
             indent=2,
@@ -822,7 +845,7 @@ def review_fix(
         raise typer.Exit(code=5)
     if fr.placeholder_rejected:
         raise typer.Exit(code=9)
-    if fr.stuck:
+    if fr.stuck or fr.round_budget_exhausted:
         raise typer.Exit(code=3)
     if not fr.pushed:
         raise typer.Exit(code=4)
@@ -847,8 +870,8 @@ def review_merge(
       * ``5`` — a non-merge gate prevented action (``SKIP_BASE``,
         ``SKIP_GATE``, ``SKIP_CI_RED``, ``SKIP_CI_FAILED``,
         ``SKIP_CI_TIMEOUT``, ``SKIP_CI_MISSING``, ``SKIP_STALE_HEAD``,
-        ``SKIP_LEDGER_SKEW``). Non-fatal — the next review round can pick
-        it up.
+        ``SKIP_LEDGER_SKEW``, ``SKIP_FORK_MANUAL_MERGE``). Non-fatal — the
+        next review round can pick it up.
       * ``1`` — merge attempted but failed (``FAILED``) or any
         unrecognised outcome.
 
@@ -858,13 +881,23 @@ def review_merge(
     says which format a release must carry before this lane can judge
     the head.
 
+    ``SKIP_FORK_MANUAL_MERGE`` (SP-FORK-GATE-HEAD-REF): the pull request
+    comes from a fork and every gate is green at its pull head. This
+    command never merges a fork nor deletes its branch; a maintainer
+    merges it by hand.
+
     Like ``review gate``, the ledger is re-verified on the tree of the
     verified head, never on the checkout's branch; the findings of older
     heads are re-checked there (SP-GATE-REVERIFIES-AT-HEAD).
     """
-    project_root_or_exit()
+    root = project_root_or_exit()
     try:
-        result = run_auto_merge(pr_number, pin_tree=True, **_forge_kwargs(forge_name))
+        result = run_auto_merge(
+            pr_number,
+            repo_root=root,
+            pin_tree=True,
+            **_forge_kwargs(forge_name, cwd=root),
+        )
     except ForgeError as exc:
         raise _forge_failure(exc) from exc
     typer.echo(
@@ -1260,13 +1293,15 @@ def review_gate(
     apply_provider_flag(provider)
     spec_flag = _spec_flag(spec)
     _require_spec(spec_flag, root)
+    forge_kwargs = _forge_kwargs(forge_name, cwd=root)
     try:
         evaluation = evaluate_merge_gate(
             pr_number,
+            repo_root=root,
             pin_tree=True,
             keep_tree=keep_tree,
             announce=lambda line: typer.echo(line, err=True),
-            **_forge_kwargs(forge_name),
+            **forge_kwargs,
         )
     except BaseRefUnresolvableError as exc:
         raise base_ref_refusal(exc, prints_json=True, pr_number=pr_number) from exc

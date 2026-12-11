@@ -30,13 +30,15 @@ from __future__ import annotations
 import functools
 import itertools
 import re
+import shlex
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from ..core.logging import get_logger
 from .runner import CommandResult
@@ -52,6 +54,23 @@ MERGE_ATTEMPTS_MARKER = "<!-- repoach-merge-attempts:v1 -->"
 Written by the merge lanes with the merge identity's token, so a forge
 also trusts that identity for this marker, and for no other
 (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9).
+"""
+
+MERGE_IDENTITY_ROLE = "merge"
+"""The extra trust role the merge lanes write as, beside the review bot."""
+
+MARKER_TRUST_ROLES: Mapping[str, str] = MappingProxyType(
+    {MERGE_ATTEMPTS_MARKER: MERGE_IDENTITY_ROLE}
+)
+"""The protocol-level mapping from marker to the extra trust role it admits.
+
+The bot identity may carry every marker. A marker listed here also admits
+the login the forge holds under that role, and no other marker admits it:
+today only :data:`MERGE_ATTEMPTS_MARKER` admits the merge identity
+(SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). A forge holding no login for
+a role trusts nobody extra for the marker, and a forge holding no bot login
+trusts nobody for any marker — the mapping fails closed
+(SP-FORGE-MARKER-TRUST). Read-only, so no importer can widen trust at runtime.
 """
 
 PullRequestState = Literal["open", "merged", "closed", "locked", "unknown"]
@@ -408,7 +427,8 @@ def write_barrier(method: _WriteMethod) -> _WriteMethod:
     """Guard a numbered forge write: the read-only barrier, then the state (G7).
 
     Every numbered write method of both forges (``post_comment``,
-    ``post_review``, ``reply``, ``upsert_marked_comment``, ``merge``) is
+    ``post_review``, ``dismiss_review``, ``reply``,
+    ``upsert_marked_comment``, ``merge``) is
     decorated with this one barrier. A closed :class:`ForgeWriteBarrier`
     refuses first, before any read; otherwise :meth:`Forge.pr_state` is
     read for the method's first argument (the PR / MR number) right
@@ -465,6 +485,21 @@ class PullRequest(_Model):
         base_ref: Target branch name.
         url: Web URL.
         draft: True for a draft / work-in-progress change.
+        is_cross_repository: True when the head lives in another
+            repository (a fork): ``origin`` has no ``refs/heads/<head_ref>``
+            for it, only :meth:`Forge.head_ref_spec` (SP-FORK-GATE-HEAD-REF);
+            False when the head is positively identified as same-repository
+            (or for legacy GitLab payloads without project ids, where
+            ``provenance_known`` stays ``False``); ``None`` when omitted or
+            when the forge payload omitted or malformed the provenance field
+            so security-sensitive callers fail closed.
+        provenance_known: Whether provenance was positively established as
+            same-repository or cross-repository. Excluded from JSON
+            serialisation so recorded GitLab conformance fixtures keep their
+            exact shape; defaults to ``False`` when ``is_cross_repository``
+            is omitted and is reconciled to ``True`` whenever a strict
+            boolean ``is_cross_repository`` is explicitly supplied without
+            ``provenance_known=False``.
     """
 
     number: int
@@ -477,6 +512,35 @@ class PullRequest(_Model):
     base_ref: str = ""
     url: str = ""
     draft: bool = False
+    is_cross_repository: StrictBool | None = None
+    provenance_known: StrictBool = Field(default=False, exclude=True)
+
+    @model_validator(mode="after")
+    def _reconcile_provenance(self) -> PullRequest:
+        """Keep provenance fail-closed and reject contradictory known states."""
+        if self.is_cross_repository is None:
+            if "provenance_known" in self.model_fields_set and self.provenance_known:
+                raise ValueError("provenance_known cannot be True when is_cross_repository is None")
+            object.__setattr__(self, "provenance_known", False)
+        elif self.is_cross_repository is True:
+            if "provenance_known" in self.model_fields_set and not self.provenance_known:
+                raise ValueError(
+                    "provenance_known cannot be False when is_cross_repository is True"
+                )
+            object.__setattr__(self, "provenance_known", True)
+        elif (
+            "is_cross_repository" in self.model_fields_set
+            and "provenance_known" not in self.model_fields_set
+        ):
+            object.__setattr__(self, "provenance_known", True)
+        return self
+
+    @property
+    def verified_cross_repository(self) -> bool | None:
+        """Strict cross-repository flag when provenance is verified, else ``None``."""
+        if not self.provenance_known:
+            return None
+        return self.is_cross_repository
 
 
 class Diff(_Model):
@@ -563,6 +627,9 @@ class Review(_Model):
             ``COMMENTED``…).
         body: Review body.
         comments: Inline comments the review created, with their ids.
+        commit_sha: The commit the review was posted on (GitHub
+            ``commit_id``); ``""`` when the forge reports none
+            (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D6).
     """
 
     id: int = 0
@@ -570,6 +637,57 @@ class Review(_Model):
     state: str = ""
     body: str = ""
     comments: list[Comment] = Field(default_factory=list)
+    commit_sha: str = ""
+
+
+CHANGES_REQUESTED = "CHANGES_REQUESTED"
+"""The forge state of a review that requests changes (GitHub)."""
+
+
+def _footer(body: str) -> str:
+    """The last non-empty line of ``body``, stripped; ``""`` when there is none."""
+    return body.rstrip().rsplit("\n", 1)[-1].strip()
+
+
+def stale_change_requests(
+    reviews: Sequence[Review], *, author: str, head_sha: str, signature: str
+) -> list[Review]:
+    """Select ``author``'s signed change requests posted on a commit other than ``head_sha``.
+
+    SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D2: a review is selected when its
+    author is ``author``, the last non-empty line of its body opens with
+    ``signature`` (D12), its state is ``CHANGES_REQUESTED``, its commit
+    is known and is not ``head_sha``, and its id is known. A review on
+    ``head_sha``, a dismissed one, anyone else's, one the same login
+    posted without the signature as its footer (quoting it elsewhere
+    does not count) and one whose commit is unreported are kept. An
+    empty ``author``, ``head_sha`` or ``signature`` selects nothing.
+
+    Args:
+        reviews: The pull request's reviews, every page.
+        author: The login the forge reported for the review the bot
+            posted in this run (D10), never a configured value.
+        head_sha: The head the non-blocking verdict was posted on.
+        signature: The footer the bot writes as the last line of every
+            review body; every ``GITHUB_TOKEN`` workflow posts under the
+            same login, so the author alone does not name the bot's
+            reviews.
+
+    Returns:
+        The reviews to dismiss, in listing order.
+    """
+    if not author or not head_sha or not signature:
+        return []
+    return [
+        review
+        for review in reviews
+        if review.author == author
+        and _footer(review.body).startswith(signature)
+        and review.state == CHANGES_REQUESTED
+        and review.commit_sha
+        and review.commit_sha != head_sha
+        and review.id
+    ]
 
 
 class ReviewThread(_Model):
@@ -782,7 +900,27 @@ class Forge(Protocol):
         ...
 
     def post_review(self, number: int, review: ReviewDraft) -> Review:
-        """Post a verdict with its inline comments."""
+        """Post a verdict with its inline comments.
+
+        The returned review's ``author`` is the poster the forge reported
+        in its answer to this write, or ``""`` when the answer names none;
+        it is never a configured login such as :attr:`bot_username`
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D13). GitHub: the
+        ``user.login`` of the created review on the batched path, ``""``
+        on the bare ``gh pr review`` path. GitLab: the ``author.username``
+        of the created verdict note.
+        """
+        ...
+
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Dismiss review ``review_id`` with ``message`` (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D6).
+
+        GitHub: ``PUT pulls/<N>/reviews/<id>/dismissals``. GitLab posts
+        no change request, so it has nothing to dismiss and raises.
+
+        Raises:
+            ForgeError: The forge rejected the dismissal or has none.
+        """
         ...
 
     def reply(self, number: int, comment_id: int, body: str) -> Comment:
@@ -876,6 +1014,16 @@ class Forge(Protocol):
         """
         ...
 
+    def head_ref_spec(self, number: int) -> str:
+        """The ref on ``origin`` holding the change's head, fork or not.
+
+        GitHub ``refs/pull/<N>/head``, GitLab
+        ``refs/merge-requests/<iid>/head``: the ref :meth:`fetch_head`
+        fetches and the one a fork's tip is read from with ``git
+        ls-remote`` (SP-FORK-GATE-HEAD-REF).
+        """
+        ...
+
     def fetch_head(self, number: int) -> str:
         """Fetch the change's head into the local clone; return the ref fetched."""
         ...
@@ -902,6 +1050,41 @@ def diff_files(text: str) -> list[str]:
         if new:
             files.append(new)
     return files
+
+
+def diff_touched_paths(text: str) -> list[str]:
+    """Return both pre-image and post-image paths from diff headers.
+
+    Args:
+        text: A unified diff in git's format.
+
+    Returns:
+        The old and new repository-relative paths, in header order.
+
+    Raises:
+        ValueError: A ``diff --git`` header is not complete or does not carry
+            the expected ``a/`` and ``b/`` prefixes, or the text has no
+            ``diff --git`` header.
+    """
+    paths: list[str] = []
+    found_header = False
+    for line in text.splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        found_header = True
+        try:
+            fields = shlex.split(line)
+        except ValueError as exc:
+            raise ValueError("malformed diff header") from exc
+        if len(fields) != 4 or fields[:2] != ["diff", "--git"]:
+            raise ValueError("malformed diff header")
+        old_path, new_path = fields[2:]
+        if not old_path.startswith("a/") or not new_path.startswith("b/"):
+            raise ValueError("diff header lacks a/ and b/ paths")
+        paths.extend((old_path[2:], new_path[2:]))
+    if not found_header:
+        raise ValueError("diff contains no diff --git headers")
+    return paths
 
 
 def neutralise_html_comments(text: str) -> str:
@@ -967,6 +1150,56 @@ def trusted(bot_username: str, author: str) -> bool:
         True only when both are non-empty and equal.
     """
     return bool(bot_username) and bool(author) and author == bot_username
+
+
+def marker_trust_logins(
+    bot_username: str, marker: str, role_logins: Mapping[str, str]
+) -> frozenset[str]:
+    """Every login whose comment may carry ``marker`` (fail-closed).
+
+    Args:
+        bot_username: The bot identity; it may carry every marker.
+        marker: The HTML marker naming the comment.
+        role_logins: The logins the forge holds per extra trust role,
+            keyed by role name (e.g. :data:`MERGE_IDENTITY_ROLE`).
+
+    Returns:
+        The empty set when ``bot_username`` is empty, whatever the marker
+        and the role logins. Otherwise ``bot_username``, plus the login
+        of the role :data:`MARKER_TRUST_ROLES` maps ``marker`` to, when
+        the forge holds a non-empty one (SP-FORGE-MARKER-TRUST).
+    """
+    if not bot_username:
+        return frozenset()
+    logins = {bot_username}
+    role = MARKER_TRUST_ROLES.get(marker)
+    if role is not None:
+        extra = role_logins.get(role) or ""
+        if extra:
+            logins.add(extra)
+    return frozenset(logins)
+
+
+def marker_author(
+    bot_username: str, author: str, marker: str, role_logins: Mapping[str, str]
+) -> bool:
+    """Whether ``author`` may have authored the comment ``marker`` opens.
+
+    Fail-closed twin of :func:`marker_trust_logins`: a missing or empty
+    author never matches, an empty bot login admits nobody, and an empty
+    role login never widens trust (SP-EVIDENCE-SENTINEL-AUTHOR,
+    SP-FORGE-MARKER-TRUST).
+
+    Args:
+        bot_username: The bot identity.
+        author: The comment's author as the forge reports it.
+        marker: The HTML marker naming the comment.
+        role_logins: The logins the forge holds per extra trust role.
+
+    Returns:
+        True when ``author`` is one of :func:`marker_trust_logins`.
+    """
+    return bool(author) and author in marker_trust_logins(bot_username, marker, role_logins)
 
 
 FORGE_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")

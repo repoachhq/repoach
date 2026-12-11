@@ -22,6 +22,7 @@ import typer
 from repoach.cli import review_cmds
 from repoach.forge.github import GhResult
 from repoach.review.auto_merge import decide_at_head
+from repoach.review.merge_gate import ForkContext
 from repoach.review.orchestrator import run_review
 from tests.fixtures.generated_artefacts.harness import Forge, Repo, Review, install
 from tests.forge_fakes import thread_node
@@ -92,7 +93,13 @@ def test_an_open_thread_refuses_a_green_pr_until_it_is_resolved(
     assert "review threads: 1 unresolved" in review.stderr
 
     _, facts, decision = decide_at_head(
-        PR, forge=forge, db=bench.db_path, ci_green=True, repo_root=repo.checkout, head_sha=head
+        PR,
+        forge=forge,
+        db=bench.db_path,
+        ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
+        repo_root=repo.checkout,
+        head_sha=head,
     )
     assert facts.review_complete is True
     assert facts.unresolved_threads == 1
@@ -102,7 +109,13 @@ def test_an_open_thread_refuses_a_green_pr_until_it_is_resolved(
     thread.update(isResolved=True, resolvedBy={"login": "maintainer"})
 
     _, facts, decision = decide_at_head(
-        PR, forge=forge, db=bench.db_path, ci_green=True, repo_root=repo.checkout, head_sha=head
+        PR,
+        forge=forge,
+        db=bench.db_path,
+        ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
+        repo_root=repo.checkout,
+        head_sha=head,
     )
     assert facts.unresolved_threads == 0
     assert facts.threads_read is True
@@ -111,7 +124,13 @@ def test_an_open_thread_refuses_a_green_pr_until_it_is_resolved(
 
     forge.fail_threads = True
     _, facts, decision = decide_at_head(
-        PR, forge=forge, db=bench.db_path, ci_green=True, repo_root=repo.checkout, head_sha=head
+        PR,
+        forge=forge,
+        db=bench.db_path,
+        ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
+        repo_root=repo.checkout,
+        head_sha=head,
     )
     assert facts.threads_read is False
     assert decision.merge is False

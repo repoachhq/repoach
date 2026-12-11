@@ -662,14 +662,31 @@ class GeneratedSection(_Section):
         return value
 
 
+DEFAULT_MAX_ROUNDS = 4
+"""Fix rounds a pull request gets when ``[review].max_rounds`` is not set (SP-REVIEW-ROUND-BUDGET)."""
+
+MAX_ROUNDS_CEILING = 100
+"""The largest ``[review].max_rounds``: the archive keeps one more reviewed head than this."""
+
+
 class ReviewSection(_Section):
-    """``[review]``: the bot identity, the spec resolution order, the generated artefacts."""
+    """``[review]``: the bot identity, the spec resolution order, the generated artefacts, the round budget.
+
+    ``max_rounds`` is how many fix rounds (pushes a review then reviewed)
+    a pull request gets before the Coder stops pushing and the review
+    escalates (SP-REVIEW-ROUND-BUDGET D2): a strict integer from 1 to
+    :data:`MAX_ROUNDS_CEILING`, so ``0``, a negative number, a number
+    above the ceiling, a boolean, a float or a string is refused when the
+    file is parsed. The review and the Coder read it at the pull
+    request's base, never from its checkout (D2b).
+    """
 
     bot_username: str = ""
     spec_sources: list[SpecSource] = Field(default_factory=lambda: list(DEFAULT_SPEC_SOURCES))
     generated: Annotated[list[GeneratedSection], Field(max_length=GENERATED_ENTRIES_MAX)] = Field(
         default_factory=list
     )
+    max_rounds: StrictInt = Field(default=DEFAULT_MAX_ROUNDS, ge=1, le=MAX_ROUNDS_CEILING)
 
 
 class GatesSection(_Section):
@@ -687,12 +704,20 @@ class GatesSection(_Section):
     ``refuter_context_ceiling`` is the most the context of one finding
     may grow to (:data:`REFUTER_CONTEXT_CEILING_DEFAULT`);
     ``REPOACH_REFUTER_CONTEXT_CEILING`` outranks it.
+    ``verifier_timeout_s`` caps one per-file verifier run in seconds and
+    ``verifier_timeout_project_scoped_s`` the project-scoped ones
+    (SP-PROJECT-SCOPED-TIMEOUT); both None (undeclared) let
+    :class:`repoach.gates.config.GatesConfig` apply its defaults, and an
+    absent ``verifier_timeout_project_scoped_s`` falls back to
+    ``verifier_timeout_s`` there.
     """
 
     docstring_exempt: list[str] | None = None
     advisory_verifiers: list[str] = Field(default_factory=list)
     disabled_verifiers: list[str] = Field(default_factory=list)
     verifier_commands: dict[str, str] = Field(default_factory=dict)
+    verifier_timeout_s: int | None = Field(default=None, gt=0)
+    verifier_timeout_project_scoped_s: int | None = Field(default=None, gt=0)
     refuter_max_judged: int = Field(default=DEFAULT_REFUTER_MAX_JUDGED, gt=0)
     refuter_context_tokens: int = Field(
         default=REFUTER_CONTEXT_TOKENS_FLOOR, ge=REFUTER_CONTEXT_TOKENS_FLOOR
@@ -702,17 +727,22 @@ class GatesSection(_Section):
     )
 
     @field_validator(
-        "refuter_max_judged", "refuter_context_tokens", "refuter_context_ceiling", mode="before"
+        "refuter_max_judged",
+        "refuter_context_tokens",
+        "refuter_context_ceiling",
+        "verifier_timeout_s",
+        "verifier_timeout_project_scoped_s",
+        mode="before",
     )
     @classmethod
     def _no_bool_cap(cls, value: object) -> object:
-        """Refuse ``true`` / ``false`` for a refuter size (an int, not a switch).
+        """Refuse ``true`` / ``false`` for a gates size (an int, not a switch).
 
         Raises:
             ValueError: The value is a boolean.
         """
         if isinstance(value, bool):
-            raise ValueError("gates refuter sizes must be positive integers, not booleans")
+            raise ValueError("gates sizes must be positive integers, not booleans")
         return value
 
 

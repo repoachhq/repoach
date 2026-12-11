@@ -44,8 +44,13 @@ from .languages import LANGUAGE_TABLE, Language, language_of, spec_for
 
 _log = get_logger(__name__)
 
-VERIFIER_TIMEOUT_S = 600
-"""Seconds one external verifier invocation may run."""
+VERIFIER_TIMEOUT_PROJECT_SCOPED_S = 1800
+"""Recommended ceiling in seconds of one project-scoped verifier run.
+
+The value projects declare as ``[gates].verifier_timeout_project_scoped_s``;
+when that key is absent the project-scoped ceiling falls back to
+``[gates].verifier_timeout_s`` (see :func:`_command_verifier_timeout`).
+"""
 
 _DETAIL_LINES = 40
 """Diagnostic lines kept per outcome."""
@@ -270,7 +275,7 @@ def _verify_tsc(root: Path, paths: list[str], config: GatesConfig) -> list[Verif
         result = run_argv(
             [binary, "--noEmit", "-p", tsconfig.name],
             cwd=tsconfig.parent,
-            timeout_s=min(config.timeout_s, VERIFIER_TIMEOUT_S),
+            timeout_s=_function_verifier_timeout(config),
         )
         if result.passed:
             outcomes.append(_outcome("tsc", Language.TYPESCRIPT, VerifierStatus.PASS, "", files))
@@ -389,7 +394,7 @@ def _verify_eslint(root: Path, paths: list[str], config: GatesConfig) -> list[Ve
             result = run_argv(
                 [binary, "--format", "json", "--", *relative],
                 cwd=eslint_dir,
-                timeout_s=min(config.timeout_s, VERIFIER_TIMEOUT_S),
+                timeout_s=_function_verifier_timeout(config),
             )
             parsed = _eslint_messages(result.stdout, root)
             if parsed is None:
@@ -578,7 +583,7 @@ VERIFIERS: dict[str, Verifier] = {
         ("vet", "./..."),
         advisory_unless_declared=True,
         project_scoped=True,
-        env=(("GOTOOLCHAIN", "local"),),
+        env=(("GOTOOLCHAIN", "local"), ("CGO_ENABLED", "0")),
     ),
     "bash_n": CommandVerifier("bash_n", Language.SHELL, "bash", ("-n", "{file}")),
     "shellcheck": CommandVerifier(
@@ -606,6 +611,40 @@ VERIFIERS: dict[str, Verifier] = {
     ),
 }
 """Every verifier by name; the language table references these names."""
+
+
+def _function_verifier_timeout(config: GatesConfig) -> int:
+    """Return the timeout of one per-file (function) verifier run.
+
+    Args:
+        config: The project configuration.
+
+    Returns:
+        ``min(config.timeout_s, config.verifier_timeout_s)``.
+    """
+    return min(config.timeout_s, config.verifier_timeout_s)
+
+
+def _command_verifier_timeout(verifier: CommandVerifier, config: GatesConfig) -> int:
+    """Return the timeout of one command verifier run (SP-PROJECT-SCOPED-TIMEOUT).
+
+    A project-scoped verifier (``verifier.project_scoped``, e.g. ``go_vet``
+    or ``cargo_check``) uses the distinct ceiling
+    ``[gates].verifier_timeout_project_scoped_s`` when declared, and falls
+    back to ``[gates].verifier_timeout_s`` when the key is absent, so an
+    existing configuration keeps its behaviour.
+
+    Args:
+        verifier: The verifier about to run.
+        config: The project configuration.
+
+    Returns:
+        ``min(config.timeout_s, ceiling)`` with the ceiling chosen above.
+    """
+    ceiling = config.verifier_timeout_s
+    if verifier.project_scoped and config.verifier_timeout_project_scoped_s is not None:
+        ceiling = config.verifier_timeout_project_scoped_s
+    return min(config.timeout_s, ceiling)
 
 
 def _command_argv(verifier: CommandVerifier, config: GatesConfig) -> list[str]:
@@ -659,7 +698,7 @@ def _run_command_verifier(
         result = run_argv(
             argv,
             cwd=root,
-            timeout_s=min(config.timeout_s, VERIFIER_TIMEOUT_S),
+            timeout_s=_command_verifier_timeout(verifier, config),
             env_overrides=dict(verifier.env),
         )
         if not result.passed:
@@ -852,11 +891,21 @@ _TOOLCHAIN_INSTALL_HINTS: dict[Language, tuple[tuple[str, str], ...]] = {
     ),
     Language.GO: (("go", "https://go.dev/doc/install"),),
     Language.RUST: (("cargo", "https://rustup.rs/"),),
+    Language.VERILOG: (("verilator", "https://verilator.org/guide/latest/install.html"),),
+    Language.C: (("gcc", "https://gcc.gnu.org/install/"),),
+    Language.SHELL: (
+        ("bash", "https://www.gnu.org/software/bash/"),
+        ("shellcheck", "https://github.com/koalaman/shellcheck#installing"),
+    ),
 }
 
 
 def missing_toolchain_install_hints(language: Language) -> tuple[tuple[str, str], ...]:
-    """Return the missing executable and install instructions for standard tools.
+    """Return the missing executable and install instructions for a language's tools.
+
+    The hint table :data:`_TOOLCHAIN_INSTALL_HINTS` is keyed by language,
+    the same way :data:`~repoach.gates.languages.LANGUAGE_TABLE` is, and
+    covers every language whose verifiers invoke an external binary.
 
     Args:
         language: The language whose standard toolchain executables are

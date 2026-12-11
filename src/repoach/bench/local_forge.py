@@ -81,6 +81,7 @@ class LocalDiffForge:
             head_sha=self._head,
             head_ref=f"bench/{number}",
             base_ref="base",
+            is_cross_repository=False,
         )
 
     def pr_state(self, number: int) -> PullRequestState:
@@ -145,6 +146,10 @@ class LocalDiffForge:
     def post_review(self, number: int, review: ReviewDraft) -> Review:
         """Refuse: a bench never posts."""
         raise self._refuse("post_review")
+
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Refuse: a bench never posts."""
+        raise self._refuse("dismiss_review")
 
     def reply(self, number: int, comment_id: int, body: str) -> Comment:
         """Refuse: a bench never posts."""
@@ -215,6 +220,11 @@ class LocalDiffForge:
     def is_maintainer(self, login: str) -> bool:
         """Return False: the local bench has no repository members."""
         return False
+
+    def head_ref_spec(self, number: int) -> str:
+        """Return the head commit: the bench has no remote, the commit is its own ref."""
+        self._check(number)
+        return self._head
 
     def fetch_head(self, number: int) -> str:
         """Return the head commit, already present."""

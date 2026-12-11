@@ -22,8 +22,17 @@ from repoach.forge.gitlab import GitLabForge
 from repoach.forge.protocol import Comment, ForgeError, InlineCommentDraft, ReviewThread
 from repoach.forge.runner import CommandResult
 from repoach.review import orchestrator
-from repoach.review.finding_post_record import pair_posted, record_posted_comments
-from repoach.review.finding_post_threads import detect_closed_threads
+from repoach.review.finding_post_record import (
+    RepostSplit,
+    pair_posted,
+    record_posted_comments,
+    split_already_threaded,
+)
+from repoach.review.finding_post_threads import (
+    RepostThreadCheck,
+    backfill_finding_posts,
+    detect_closed_threads,
+)
 from repoach.review.finding_posts import (
     FindingPost,
     FindingPostIntegrityError,
@@ -645,3 +654,326 @@ def test_a_root_id_match_wins_over_a_discussion_id_match(tmp_path: Path) -> None
     run = detect_closed_threads(forge, db, pr_number=PR, head_sha=HEAD)
 
     assert run.lines() == [f"thread closed by {MAINTAINER} for #{finding_id}"]
+
+
+OPEN_41 = [ReviewThread(root_id=41, resolved=False)]
+"""The forge's view of the recorded thread rooted at comment 41: still open."""
+
+GUARD = ReviewComment(file="src/a.py", line=3, severity="blocker", body="a guard is missing")
+"""The Sentinel comment whose finding gets the recorded thread 41."""
+
+
+class UnreadablePermissionForge(ThreadForge):
+    """A :class:`ThreadForge` whose collaborator-permission read fails."""
+
+    def is_maintainer(self, login: str) -> bool:
+        raise ForgeError("gh: Something went wrong (HTTP 502)")
+
+
+class UnreadableThreadsForge(ThreadForge):
+    """A :class:`ThreadForge` whose review-thread read fails."""
+
+    def review_threads(self, number: int) -> list[ReviewThread]:
+        self.thread_reads += 1
+        raise ForgeError("gh: Something went wrong (HTTP 502)")
+
+
+def _split(
+    db: Path,
+    *,
+    head_sha: str = HEAD,
+    provenance: str = "posted",
+    forge: ThreadForge | None = None,
+    comments: list[ReviewComment] | None = None,
+    forge_name: str = "github",
+) -> RepostSplit:
+    """Record one Sentinel finding at HEAD, one post of it at ``head_sha``, and split the comments again."""
+    _record(db, [_outcome(BotRole.SENTINEL, [GUARD])])
+    [finding] = fetch_findings(db, PR)
+    assert finding.id is not None
+    record_finding_post(
+        db,
+        FindingPost(
+            finding_id=finding.id,
+            pr_number=PR,
+            forge="github",
+            head_sha=head_sha,
+            comment_id="41",
+            thread_id=None if provenance == "digest" else "41",
+            provenance=provenance,
+        ),
+    )
+    check = RepostThreadCheck(forge or ThreadForge(OPEN_41), pr_number=PR)
+    return split_already_threaded(
+        db,
+        forge_name=forge_name,
+        pr_number=PR,
+        role=BotRole.SENTINEL,
+        head_sha=HEAD,
+        comments=comments or [GUARD],
+        release_reason=check.release_reason,
+    )
+
+
+def _held_back(db: Path, *, head_sha: str, provenance: str) -> tuple[list[int], list[int]]:
+    """The lines posted and the findings held back when the recorded thread is open."""
+    split = _split(db, head_sha=head_sha, provenance=provenance)
+    return [c.line for c in split.to_post], [s.finding_id for s in split.skipped]
+
+
+def test_a_thread_at_the_same_head_holds_the_comment_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D1, D6: a root post at the head whose thread is open holds its finding's comment back."""
+    db = tmp_path / "review.db"
+
+    assert _held_back(db, head_sha=HEAD, provenance="posted") == ([], [1])
+
+
+def test_a_thread_at_another_head_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D2: a post at another head does not stop the post at this one."""
+    db = tmp_path / "review.db"
+
+    assert _held_back(db, head_sha="f" * 40, provenance="posted") == ([3], [])
+
+
+def test_a_thread_on_another_forge_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.4: same PR and sha, a GitHub thread does not stop a GitLab post."""
+    split = _split(tmp_path / "review.db", forge_name="gitlab")
+
+    assert (split.to_post, split.skipped, split.released) == ([GUARD], [], [])
+
+
+def test_without_a_head_sha_nothing_is_held_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED: with no head the outcome is kept whole and no thread is read."""
+    db = tmp_path / "review.db"
+    _split(db)
+    forge = ThreadForge(OPEN_41)
+    outcome = _outcome(BotRole.SENTINEL, [GUARD])
+    team = _team()
+
+    kept = ReviewTeamOrchestrator(forge=forge, db_path=db)._hold_back_reposts(
+        pr_number=PR,
+        outcome=outcome,
+        head_sha=None,
+        team=team,
+        threads=RepostThreadCheck(forge, pr_number=PR),
+    )
+
+    assert kept == outcome
+    assert (team.repost_skipped, team.repost_lines, forge.thread_reads) == ([], [], 0)
+
+
+def test_a_nit_digest_row_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D1: a digest row is not a thread, the comment is posted."""
+    db = tmp_path / "review.db"
+
+    assert _held_back(db, head_sha=HEAD, provenance="digest") == ([3], [])
+
+
+def test_a_thread_resolved_by_a_maintainer_holds_the_comment_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: a maintainer's resolution holds the repost back."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by=MAINTAINER)])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, [s.finding_id for s in split.skipped], split.released) == ([], [1], [])
+
+
+def test_a_thread_resolved_by_a_non_maintainer_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: the PR author's resolution does not count; the comment is posted and named."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by="author")])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.line_text() for r in split.released] == [
+        "repost released: sentinel src/a.py:3 = #1, thread 41: "
+        "thread resolved by author, neither the bot nor a maintainer"
+    ]
+
+
+def test_an_unreadable_resolver_permission_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: a permission that cannot be read holds nothing back; it is named."""
+    forge = UnreadablePermissionForge(
+        [ReviewThread(root_id=41, resolved=True, resolved_by=MAINTAINER)]
+    )
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason for r in split.released] == [f"permission of resolver {MAINTAINER} unreadable"]
+
+
+def test_unreadable_review_threads_release_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3 D6: when the threads cannot be read, the comment is posted and named."""
+    forge = UnreadableThreadsForge([])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason.split(":")[0] for r in split.released] == ["review threads unreadable"]
+    assert forge.thread_reads == 1
+
+
+def test_only_the_threaded_comment_is_held_back_from_a_mixed_list(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.3: a comment joining no finding is posted, in order, beside a held one."""
+    unrecorded = ReviewComment(file="src/b.py", line=8, severity="blocker", body="off the diff")
+
+    split = _split(tmp_path / "review.db", comments=[unrecorded, GUARD, unrecorded])
+
+    assert split.to_post == [unrecorded, unrecorded]
+    assert [(s.file, s.line, s.comment_id) for s in split.skipped] == [("src/a.py", 3, "41")]
+    assert split.released == []
+
+
+def test_a_thread_the_forge_no_longer_lists_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D6: a recorded thread missing from the forge's list holds nothing back."""
+    split = _split(tmp_path / "review.db", forge=ThreadForge([]))
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason for r in split.released] == ["thread not listed by the forge"]
+
+
+def test_a_thread_resolved_by_an_unreported_login_releases_the_comment(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D6: a resolution the forge reports with no login holds nothing back."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by="")])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [r.reason for r in split.released] == ["thread resolved by an unreported login"]
+
+
+def test_a_thread_resolved_by_the_bot_holds_the_comment_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED D6: the bot's own resolution holds the repost back like a maintainer's."""
+    forge = ThreadForge([ReviewThread(root_id=41, resolved=True, resolved_by=BOT)])
+
+    split = _split(tmp_path / "review.db", forge=forge)
+
+    assert (split.to_post, [s.comment_id for s in split.skipped], split.released) == (
+        [],
+        ["41"],
+        [],
+    )
+
+
+OLD_ROOT_41 = Comment(id=41, author=BOT, body="a guard is missing", path="src/a.py", line=3)
+"""A bot root opened on GUARD's line at an older head; the forge says nothing of that head."""
+
+
+def _backfilled_split(db: Path, *, posted_too: bool) -> tuple[RepostSplit, ThreadForge]:
+    """Backfill OLD_ROOT_41 onto the Sentinel finding at HEAD, optionally beside a posted root 42."""
+    _record(db, [_outcome(BotRole.SENTINEL, [GUARD])])
+    forge = ThreadForge(
+        [ReviewThread(root_id=41, resolved=False), ReviewThread(root_id=42, resolved=False)],
+        inline=[OLD_ROOT_41],
+    )
+    report = backfill_finding_posts(db, forge, PR, bot_login=BOT)
+    assert report.linked == 1
+    [backfilled] = fetch_finding_posts(db, PR)
+    assert (backfilled.provenance, backfilled.head_sha) == ("backfill", HEAD)
+    if posted_too:
+        record_finding_post(
+            db,
+            FindingPost(
+                finding_id=backfilled.finding_id,
+                pr_number=PR,
+                forge="github",
+                head_sha=HEAD,
+                comment_id="42",
+                thread_id="42",
+            ),
+        )
+    check = RepostThreadCheck(forge, pr_number=PR)
+    split = split_already_threaded(
+        db,
+        forge_name="github",
+        pr_number=PR,
+        role=BotRole.SENTINEL,
+        head_sha=HEAD,
+        comments=[GUARD],
+        release_reason=check.release_reason,
+    )
+    return split, forge
+
+
+def test_a_backfilled_thread_holds_nothing_back(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.7 D9: a backfill row carries the finding's head, not the thread's; it holds nothing back."""
+    split, forge = _backfilled_split(tmp_path / "review.db", posted_too=False)
+
+    assert (split.to_post, split.skipped, split.released) == ([GUARD], [], [])
+    assert forge.thread_reads == 0
+
+
+def test_a_posted_root_beside_a_backfilled_thread_still_holds(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.7 D9: only the backfill row is ignored; the posted root at HEAD holds."""
+    split, _ = _backfilled_split(tmp_path / "review.db", posted_too=True)
+
+    assert (split.to_post, [s.comment_id for s in split.skipped], split.released) == (
+        [],
+        ["42"],
+        [],
+    )
+
+
+def _split_two_roots(db: Path, threads: list[ReviewThread]) -> RepostSplit:
+    """Record one Sentinel finding with two root posts at HEAD (41, then 42) and split GUARD again."""
+    _record(db, [_outcome(BotRole.SENTINEL, [GUARD])])
+    [finding] = fetch_findings(db, PR)
+    assert finding.id is not None
+    for comment_id in ("41", "42"):
+        record_finding_post(
+            db,
+            FindingPost(
+                finding_id=finding.id,
+                pr_number=PR,
+                forge="github",
+                head_sha=HEAD,
+                comment_id=comment_id,
+                thread_id=comment_id,
+                provenance="posted",
+            ),
+        )
+    check = RepostThreadCheck(ThreadForge(threads), pr_number=PR)
+    return split_already_threaded(
+        db,
+        forge_name="github",
+        pr_number=PR,
+        role=BotRole.SENTINEL,
+        head_sha=HEAD,
+        comments=[GUARD],
+        release_reason=check.release_reason,
+    )
+
+
+def test_a_newer_holding_thread_holds_the_comment_back_after_a_release(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.5 D7: the first root released, the second resolved by a maintainer: held back."""
+    split = _split_two_roots(
+        tmp_path / "review.db",
+        [
+            ReviewThread(root_id=41, resolved=True, resolved_by="author"),
+            ReviewThread(root_id=42, resolved=True, resolved_by=MAINTAINER),
+        ],
+    )
+
+    assert (split.to_post, [s.comment_id for s in split.skipped], split.released) == (
+        [],
+        ["42"],
+        [],
+    )
+
+
+def test_a_comment_is_released_only_when_every_root_releases_it(tmp_path: Path) -> None:
+    """SP-REVIEW-NO-REPOST-REFUTED 0.5 D7: both roots release; the comment is posted, one reason per thread."""
+    split = _split_two_roots(
+        tmp_path / "review.db",
+        [
+            ReviewThread(root_id=41, resolved=True, resolved_by="author"),
+            ReviewThread(root_id=42, resolved=True, resolved_by=""),
+        ],
+    )
+
+    assert (split.to_post, split.skipped) == ([GUARD], [])
+    assert [(r.comment_id, r.reason) for r in split.released] == [
+        ("41", "thread resolved by author, neither the bot nor a maintainer"),
+        ("42", "thread resolved by an unreported login"),
+    ]

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from repoach.forge import (
     ARCHIVE_MARKER,
@@ -357,6 +358,67 @@ def test_post_review(forge_name: str, tmp_path: Path) -> None:
     review, _ = _replay(forge_name, "post_review", tmp_path)
     assert [(c.path, c.line, c.id) for c in review.comments] == [("a.py", 3, 8)]
     assert review.state == "REQUEST_CHANGES"
+
+
+def _post_review_with_listing(tmp_path: Path, *, returncode: int, stdout: str) -> Any:
+    """Replay GitHub's ``post_review`` fixture with its comment listing answered by ``stdout``.
+
+    The state read and the review POST stay as recorded; only the paged
+    ``pulls/<N>/comments`` read-back (the last call) is rewritten, so the
+    test pins how the created comments are read back after the post.
+    """
+    fixture: dict[str, Any] = load_fixture(FIXTURES / "github" / "post_review.json")
+    calls = [dict(call) for call in fixture["calls"]]
+    calls[-1] = {**calls[-1], "returncode": returncode, "stdout": stdout}
+    forge = _build("github", tmp_path, str(fixture["bot_username"]))
+    spawn = ReplaySpawn([Exchange.from_json(call) for call in calls])
+    forge._spawn = spawn
+    args, kwargs = coerce_call(fixture["method"], fixture["args"], fixture["kwargs"])
+    review = forge.post_review(*args, **kwargs)
+    assert spawn.exchanges == [], [e.args for e in spawn.exchanges]
+    return review
+
+
+def _listed(comment_id: int, review_id: int, body: str) -> dict[str, Any]:
+    """One entry of GitHub's ``pulls/<N>/comments`` listing, line included."""
+    return {
+        "id": comment_id,
+        "pull_request_review_id": review_id,
+        "body": body,
+        "user": {"login": "repoach-bot"},
+        "created_at": "2026-10-19T10:00:00Z",
+        "path": "a.py",
+        "line": 3,
+        "in_reply_to_id": None,
+    }
+
+
+def test_post_review_pairs_comments_listed_on_a_later_page(tmp_path: Path) -> None:
+    """The review's comment on page 2 is returned; another review's on page 1 is not."""
+    pages = [[_listed(5, 76, "c0")], [_listed(8, 77, "c1")]]
+
+    review = _post_review_with_listing(tmp_path, returncode=0, stdout=json.dumps(pages))
+
+    assert review.id == 77
+    assert [(c.id, c.path, c.line, c.body) for c in review.comments] == [(8, "a.py", 3, "c1")]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [(1, ""), (0, "[[{not json")],
+    ids=["listing-fails", "bad-json"],
+)
+def test_post_review_returns_no_comments_and_logs_when_the_listing_fails(
+    tmp_path: Path, returncode: int, stdout: str
+) -> None:
+    """A read-back that fails after the post leaves the review posted, with no comments, logged."""
+    with capture_logs() as logs:
+        review = _post_review_with_listing(tmp_path, returncode=returncode, stdout=stdout)
+
+    assert review.id == 77 and review.state == "REQUEST_CHANGES"
+    assert review.comments == []
+    warnings = [e for e in logs if e["event"] == "gh_client.review_comments_decode_failed"]
+    assert [(e["log_level"], e["pr_number"]) for e in warnings] == [("warning", 42)]
 
 
 @pytest.mark.parametrize("forge_name", FORGES)

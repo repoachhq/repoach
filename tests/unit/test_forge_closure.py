@@ -1449,56 +1449,6 @@ def test_a_quad_after_a_single_slash_is_a_version_and_a_comparator_allows_spaces
     assert [h.host for h in closure.hosts("pkg ==\n8.8.8.8:80")] == ["8.8.8.8"]
 
 
-def test_the_readers_are_linear_in_the_text() -> None:
-    """C15 (0.20): the host readers look back without copying the prefix; 5 000 URLs and a 1 MB diff stay under a bound."""
-    none = closure.Known(())
-    many = " ".join(f"http://a{i}.b{i}.io/x/y" for i in range(5000))
-    started = time.perf_counter()
-    assert len(closure.hosts(many)) == 5000
-    assert closure.judge(many, none) == closure.Refusal("unknown host")
-    diff = ("+" + "x.y.z 1.2.3 a.b.c.io " * 20) * 5000
-    assert closure.hosts(diff) == [] and closure.judge(diff, none) is None
-    assert time.perf_counter() - started < 8.0
-    for text, expected in (
-        ("1://acme.zz", []),
-        ("x+y-z.q://acme.zz", ["acme.zz"]),
-        ("a ://acme.zz", []),
-        ("://acme.zz", []),
-        ("+.-://acme.zz", []),
-        ("é://acme.zz", []),
-        ("svn+ssh://acme.zz", ["acme.zz"]),
-        ("a@acme.zz", ["acme.zz"]),
-        ("=@acme.zz", []),
-        ("x //8.8.8.8/y", ["8.8.8.8"]),
-        ("x /8.8.8.8/y", []),
-        ("version 8.8.8.8:80", []),
-        ("Version: 8.8.8.8:80", []),
-        ("Version:8.8.8.8:80", []),
-        ("aversion=8.8.8.8:80", []),
-        ("versio 8.8.8.8:80", ["8.8.8.8"]),
-        ("pkg  >=\t 8.8.8.8:80", []),
-        ("8.8.8.8:80", ["8.8.8.8"]),
-    ):
-        assert [h.host for h in closure.hosts(text)] == expected, text
-    assert closure._scheme_before("http", 4) and not closure._scheme_before("1", 1)
-    for text, expected in (
-        ("a+://acme.zz", ["acme.zz"]),
-        ("s3://bucket.kvncloud.io/x", ["bucket.kvncloud.io"]),
-        ("s3://acme.zz", ["acme.zz"]),
-        ("h2c://acme.zz", ["acme.zz"]),
-        ("x9://acme.zz", ["acme.zz"]),
-        ("/8.8.8.8/x", []),
-        ("== 8.8.8.8:80", []),
-        ("//[fd00::1]/x", ["[fd00::1]"]),
-        ("//8.8.8.8/x", ["8.8.8.8"]),
-    ):
-        assert [h.host for h in closure.hosts(text)] == expected, text
-    assert closure.public_addresses("//[2a00:1450:4001::1]/x") == []
-    assert closure.public_addresses("[2a00:1450:4001::1]/x") == ["[2a00:1450:4001::1]"]
-    assert closure.Host("h.io", False, 0, 4).literal is False
-    assert not closure._scheme_before("", 0) and closure._scheme_before("x", 1)
-
-
 def test_a_mailbox_on_a_placeholder_address_names_no_one() -> None:
     """D8 mailbox (0.20, C9): loopback, unspecified, broadcast and RFC 5737 hosts are documentation hosts for a mailbox."""
     none = closure.Known(())

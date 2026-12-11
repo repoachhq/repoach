@@ -66,12 +66,13 @@ from ..forge import (
     ForgeError,
     ForgeStateRefusedError,
     InlineCommentDraft,
+    PullRequest,
     Review,
     ReviewDraft,
     WriteRefusal,
     select_forge,
 )
-from ..forge.protocol import diff_files
+from ..forge.protocol import diff_files, stale_change_requests
 from ..gates.config import (
     load_gates_config,
     resolve_refuter_budget,
@@ -96,10 +97,11 @@ from .base_ref import (
     origin_fetcher,
     reader_of,
     require_forge_pr_base,
+    require_pr_base,
 )
 from .diff_scoper import scope_diff
-from .finding_post_record import pair_posted, record_posted_comments
-from .finding_post_threads import ClosureRun, detect_closed_threads
+from .finding_post_record import pair_posted, record_posted_comments, split_already_threaded
+from .finding_post_threads import ClosureRun, RepostThreadCheck, detect_closed_threads
 from .finding_posts import init_finding_posts_schema
 from .finding_verifiers import (
     MechanicalVerification,
@@ -145,6 +147,7 @@ from .head_reverify import (
 )
 from .merge_gate import (
     NO_REVERIFICATION,
+    ForkContext,
     MergeFacts,
     compute_merge_decision,
     summarise_ledger_facts,
@@ -196,6 +199,7 @@ from .reviewer import (
     Tester,
     make_file_excerpts,
 )
+from .round_budget import DOSSIER_KIND, RoundBudget, read_round_budget, round_budget_dossier
 from .spec import SpecPlan, load_spec
 from .spec_gate import (
     RESOLUTION_DECLARED,
@@ -215,6 +219,14 @@ from .thread_context import ResolvedDisagreement
 
 _log = get_logger(__name__)
 
+_NON_BLOCKING_VERDICTS = frozenset({ReviewVerdict.APPROVE, ReviewVerdict.COMMENT})
+"""Reviewer verdicts whose batched review at a head dismisses the bot's stale change requests.
+
+SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D1: the reviewer's own verdict
+counts, not the event the forge accepted, so a ``REQUEST_CHANGES``
+downgraded to ``COMMENT`` on retry dismisses nothing.
+"""
+
 
 def _render_comment_body(outcome: ReviewerOutcome, comment: ReviewComment) -> str:
     """Render one inline comment's markdown body for posting.
@@ -230,18 +242,31 @@ def _render_comment_body(outcome: ReviewerOutcome, comment: ReviewComment) -> st
     )
 
 
+REVIEW_BODY_SIGNATURE = "_— Repoach review bot, "
+"""The opening text of the footer that ends every reviewer's review body.
+
+:func:`_render_review_body` writes it as the body's last line.
+
+SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D12: a stale change request is
+dismissed only when the last non-empty line of its body opens with it,
+since every ``GITHUB_TOKEN`` workflow posts under the same login as the
+bot and a quote of the footer elsewhere in a body must not count.
+"""
+
+
 def _render_review_body(outcome: ReviewerOutcome) -> str:
     """Render one reviewer's verdict + summary footer as review body markdown.
 
     Shared by :meth:`ReviewTeamOrchestrator._publish_batched_review`
     and :meth:`ReviewTeamOrchestrator._publish_per_comment` so both
-    paths submit the exact same review body.
+    paths submit the exact same review body. The footer opens with
+    :data:`REVIEW_BODY_SIGNATURE`.
     """
     return (
         f"### {outcome.role.value.title()} review\n\n"
         f"**Verdict:** {outcome.verdict.value}\n\n"
         f"{outcome.summary}\n\n"
-        f"_— Repoach review bot, {outcome.model_used}, "
+        f"{REVIEW_BODY_SIGNATURE}{outcome.model_used}, "
         f"{outcome.tokens_used} tokens, {outcome.elapsed_s}s_"
     )
 
@@ -451,7 +476,14 @@ class TeamOutcome:
     ``threads_closed`` lists the recorded threads seen resolved on the
     forge (``finding_id``, ``login``, ``head_sha``, ``comment_id``,
     ``counted``) and ``thread_lines`` the lines naming them
-    (SP-FINDING-THREAD-IDS). ``open_threads`` is the read of the review
+    (SP-FINDING-THREAD-IDS). ``repost_skipped`` lists every comment a
+    posting run held back because its finding already opened a thread at
+    the head that is open or was resolved by the bot or a maintainer
+    (``role``, ``file``, ``line``, ``finding_id``, ``comment_id``,
+    ``thread_id``, ``head_sha``) and ``repost_lines`` the stderr lines
+    naming them, the comments posted again because their thread holds
+    nothing back, or an unreadable check (SP-REVIEW-NO-REPOST-REFUTED 0.3).
+    ``open_threads`` is the read of the review
     threads still open on the forge, taken after posting and before the
     archive report is written, else at the end of the run: the report
     and ``review pr`` print ``review threads: <n> unresolved`` from it,
@@ -465,6 +497,9 @@ class TeamOutcome:
     from the ledger (SP-REVIEW-NITS-ONE-COMMENT): rendered on a dry run,
     posted or edited by a posting run, which then sets its URL or the
     forge's refusal; None when the ledger could not be read.
+    ``round_budget`` is the pull request's round budget at the head
+    (SP-REVIEW-ROUND-BUDGET D6), computed by every run, replay included;
+    None only when the run ended before it was read.
     """
 
     pr_number: int
@@ -511,8 +546,12 @@ class TeamOutcome:
     finding_posts: int = 0
     threads_closed: list[dict[str, object]] = field(default_factory=list)
     thread_lines: list[str] = field(default_factory=list)
+    repost_skipped: list[dict[str, object]] = field(default_factory=list)
+    repost_lines: list[str] = field(default_factory=list)
     open_threads: OpenThreads = field(default_factory=lambda: OpenThreads(read=False))
+    fork_context: ForkContext = ForkContext.UNKNOWN
     nit_digest: NitDigest | None = None
+    round_budget: RoundBudget | None = None
 
     def nits_json(self, *, with_body: bool) -> dict[str, object]:
         """Return the ``nits`` block the review JSON and the archive carry (SP-REVIEW-NITS-ONE-COMMENT D4).
@@ -761,8 +800,10 @@ class ReviewTeamOrchestrator:
         arch_edges_block = ""
         anchored = False
         base_ref: str | None = None
+        fork_context = ForkContext.UNKNOWN
         try:
             pr = self._forge.pull_request(pr_number)
+            fork_context = ForkContext.from_pull_request(pr)
             pr_title = pr.title
             head_ref = pr.head_ref
             base_ref = pr.base_ref or None
@@ -1168,14 +1209,23 @@ class ReviewTeamOrchestrator:
             findings_line=recorded.summary_line() if recorded is not None else "",
             generated=report_json(generated_checks),
             generated_lines=report_lines(generated_checks, generated_timing),
+            fork_context=fork_context,
         )
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha or "")
-
+        blocking = bool(ledger_facts.open_blocking_ids)
+        stored = False
         if not errored_roles and recorded is not None and self._pinned_head:
-            self._store_completed_run(
+            team.round_budget = self._read_round_budget(
+                pr_number, head_sha=self._pinned_head, base=base_tip, blocking=blocking
+            )
+            stored = self._store_completed_run(
                 run_id=recorded.run_id, outcomes=outcomes, team=team, head_sha=self._pinned_head
+            )
+        if not stored:
+            team.round_budget = self._read_round_budget(
+                pr_number, head_sha="", base=base_tip, blocking=blocking
             )
 
         for outcome in outcomes:
@@ -1189,9 +1239,10 @@ class ReviewTeamOrchestrator:
 
         if self._post and errored_roles:
             team.posting_outcome = "SKIP_ERROR"
+        archive_published = False
         if publish and state_refused is None:
             try:
-                self._publish_all(
+                archive_published = self._publish_all(
                     pr_number=pr_number,
                     outcomes=outcomes,
                     head_sha=head_sha,
@@ -1208,6 +1259,23 @@ class ReviewTeamOrchestrator:
                 state=state_refused.state,
                 posted_reviews=team.posted_reviews,
                 posted_comments=team.posted_comments,
+            )
+        rounds = team.round_budget
+        if (
+            publish
+            and stored
+            and archive_published
+            and state_refused is None
+            and self._pinned_head
+            and rounds is not None
+            and rounds.exhausted
+            and rounds.escalation_due
+        ):
+            self._escalate_round_budget(
+                rounds,
+                pr_number=pr_number,
+                head_sha=self._pinned_head,
+                open_blocking_ids=list(ledger_facts.open_blocking_ids),
             )
         self._refresh_open_threads(pr_number, team)
 
@@ -1250,11 +1318,16 @@ class ReviewTeamOrchestrator:
         outcomes: list[ReviewerOutcome],
         team: TeamOutcome,
         head_sha: str,
-    ) -> None:
+    ) -> bool:
         """Store the run just completed so a later run at ``head_sha`` replays it.
 
         A write failure is logged; the next run at that head then
         reviews afresh.
+
+        Returns:
+            True when the row was stored: the round-budget dossier fires
+            only then (SP-REVIEW-ROUND-BUDGET 0.3 D5), so a run whose row
+            is missing leaves the fire to the run that replaces it.
         """
         try:
             record_review_run(
@@ -1282,6 +1355,78 @@ class ReviewTeamOrchestrator:
                 message=str(exc)[:200],
                 consequence="the next review at this head runs the reviewers again",
             )
+            return False
+        return True
+
+    def _read_round_budget(
+        self, pr_number: int, *, head_sha: str, base: str | None, blocking: bool
+    ) -> RoundBudget:
+        """Read the round budget at ``head_sha`` (SP-REVIEW-ROUND-BUDGET 0.3).
+
+        ``[review].max_rounds`` comes from ``base`` (the resolved base
+        tip), never from :attr:`_config_root`, which is the pull request's
+        own checkout in CI; the reviewed heads come from this forge's
+        archive comment and the ledger.
+
+        Args:
+            pr_number: The pull request.
+            head_sha: The head to count; empty when this run's row is not stored.
+            base: The base tip; None when the base is unknown (the count is then unknown).
+            blocking: Whether the review leaves open blocking findings.
+
+        Returns:
+            The :class:`RoundBudget`.
+        """
+        return read_round_budget(
+            self._db_path,
+            pr_number,
+            head_sha=head_sha,
+            forge=self._forge,
+            root=self._repo_root,
+            base=base,
+            blocking=blocking,
+        )
+
+    def _replayed_pull_request(self, pr_number: int) -> PullRequest | None:
+        """Read the PR metadata once for a replayed run, logging any forge failure."""
+        try:
+            return self._forge.pull_request(pr_number)
+        except ForgeError as exc:
+            _log.warning(
+                "review_team.replay_base_unread",
+                pr_number=pr_number,
+                stderr=exc.message[:200],
+                consequence="the round budget count is unknown",
+            )
+            return None
+
+    def _replayed_base_tip(self, pr_number: int, *, pr: PullRequest | None = None) -> str | None:
+        """Resolve the base tip of a replayed run from the clone's refs, for the round budget only.
+
+        A replay fetches nothing (the fresh run at this head already
+        resolved the base, fetching it when absent), so the base is read
+        from the refs the clone holds, ``origin/<base>`` first. A forge or
+        resolution failure is logged and makes the count unknown (0.5
+        D2b): never the defaults, never the pull request's own value.
+
+        Returns:
+            The base tip, or None.
+        """
+        loaded = pr if pr is not None else self._replayed_pull_request(pr_number)
+        base_ref = loaded.base_ref if loaded is not None else ""
+        if not base_ref:
+            return None
+        try:
+            return require_pr_base(self._repo_root, base_ref, "HEAD").tip
+        except BaseRefUnresolvableError as exc:
+            _log.warning(
+                "review_team.replay_base_unresolved",
+                pr_number=pr_number,
+                base_ref=base_ref,
+                error=str(exc)[:200],
+                consequence="the round budget count is unknown",
+            )
+            return None
 
     def _replay(self, pr_number: int, run: ReviewRun) -> TeamOutcome:
         """Return the outcome of ``run`` at its head without calling any reviewer.
@@ -1296,7 +1441,12 @@ class ReviewTeamOrchestrator:
         (SP-GATE-REVERIFIES-AT-HEAD G7; no model call when nothing older
         is unsettled) and the verdict is derived from the ledger as a
         fresh run derives it. A posting run posts the stored outcomes
-        through the forge's barrier; a dry run's barrier refuses them.
+        through the forge's barrier, minus every comment whose finding
+        has a root thread at the head, on this forge, that is still open
+        or was resolved by the bot or a maintainer; a thread resolved by
+        anyone else releases the comment, posted again and named
+        (SP-REVIEW-NO-REPOST-REFUTED, :meth:`_hold_back_reposts`). A dry
+        run's barrier refuses them.
         """
         outcomes = replayed_outcomes(run)
         spec = replayed_spec(run)
@@ -1377,6 +1527,16 @@ class ReviewTeamOrchestrator:
         team.record_owner_commands(owner_run)
         team.record_thread_closures(self._detect_thread_closures(pr_number, head_sha=head_sha))
         team.nit_digest = self._read_nit_digest(pr_number, head_sha=head_sha)
+        replayed_pr = self._replayed_pull_request(pr_number)
+        team.fork_context = ForkContext.from_pull_request(replayed_pr)
+        team.round_budget = self._read_round_budget(
+            pr_number,
+            head_sha=head_sha,
+            base=self._replayed_base_tip(pr_number, pr=replayed_pr)
+            if replayed_pr is not None
+            else None,
+            blocking=bool(facts.open_blocking_ids),
+        )
         if self._post:
             self._publish_replayed(pr_number, team)
         self._refresh_open_threads(pr_number, team)
@@ -1784,6 +1944,84 @@ class ReviewTeamOrchestrator:
                 error=redact_error(str(exc))[:200],
             )
 
+    def _hold_back_reposts(
+        self,
+        *,
+        pr_number: int,
+        outcome: ReviewerOutcome,
+        head_sha: str | None,
+        team: TeamOutcome,
+        threads: RepostThreadCheck,
+    ) -> ReviewerOutcome:
+        """Drop from ``outcome`` every comment whose finding already has a holding thread at ``head_sha``.
+
+        SP-REVIEW-NO-REPOST-REFUTED 0.3 (D1-D6):
+        :func:`~repoach.review.finding_post_record.split_already_threaded`
+        decides, asking ``threads`` whether each recorded thread at the
+        head still holds a repost back (open, or resolved by the bot or a
+        maintainer). Each comment held back is logged
+        (``review_team.repost_skipped``) and carried on
+        ``team.repost_skipped`` and ``team.repost_lines``; each one
+        released by its thread is posted, logged
+        (``review_team.repost_released``) and named in
+        ``team.repost_lines``. With no head there is no thread to compare
+        with and nothing is held back. A ledger read failure posts the
+        outcome as it is and names the failure in ``team.repost_lines``
+        (D4).
+        """
+        if not head_sha or not outcome.comments:
+            return outcome
+        try:
+            split = split_already_threaded(
+                self._db_path,
+                forge_name=self._forge.name,
+                pr_number=pr_number,
+                role=outcome.role,
+                head_sha=head_sha,
+                comments=outcome.comments,
+                release_reason=threads.release_reason,
+            )
+        except SQLAlchemyError as exc:
+            reason = redact_error(str(exc))[:200]
+            _log.warning(
+                "review_team.repost_check_failed",
+                pr_number=pr_number,
+                role=outcome.role.value,
+                exc=type(exc).__name__,
+                message=reason,
+                consequence="the comments are posted without the repost check",
+            )
+            team.repost_lines.append(
+                f"repost check unreadable for {outcome.role.value}: {type(exc).__name__}"
+            )
+            return outcome
+        for release in split.released:
+            _log.warning(
+                "review_team.repost_released",
+                pr_number=pr_number,
+                role=release.role,
+                file=release.file,
+                line=release.line,
+                finding_id=release.finding_id,
+                comment_id=release.comment_id,
+                reason=release.reason,
+            )
+            team.repost_lines.append(release.line_text())
+        for skip in split.skipped:
+            _log.info(
+                "review_team.repost_skipped",
+                pr_number=pr_number,
+                role=skip.role,
+                file=skip.file,
+                line=skip.line,
+                finding_id=skip.finding_id,
+                comment_id=skip.comment_id,
+                head_sha=head_sha[:12],
+            )
+            team.repost_skipped.append(skip.as_json())
+            team.repost_lines.append(skip.line_text())
+        return replace(outcome, comments=split.to_post) if split.skipped else outcome
+
     def _reverify_older_heads(
         self, pr_number: int, *, head_sha: str | None, refuter_calls: int
     ) -> HeadReverification:
@@ -1844,32 +2082,60 @@ class ReviewTeamOrchestrator:
         head_sha: str | None,
         team: TeamOutcome,
         resolved_per_role: dict[BotRole, tuple[ResolvedDisagreement, ...]],
-    ) -> None:
+    ) -> bool:
         """Publish every reviewer, the auto-challenges, the nit digest and the archive, then notify.
 
         Only the comments that open a thread
         (:func:`~repoach.review.findings_bridge.opens_thread`) are posted
         inline and auto-challenged; the nits go to the one digest comment
-        instead (SP-REVIEW-NITS-ONE-COMMENT).
+        instead (SP-REVIEW-NITS-ONE-COMMENT). A comment whose finding
+        already opened a thread at ``head_sha`` is held back first while
+        that thread is open or was resolved by the bot or a maintainer
+        (:meth:`_hold_back_reposts`, SP-REVIEW-NO-REPOST-REFUTED 0.3), on
+        a fresh run and a replay alike; the forge threads are read at
+        most once for the whole run.
+
+        Once every reviewer is posted, when one whose verdict is
+        ``APPROVE`` or ``COMMENT`` posted its batched review at
+        ``head_sha``, the change requests on other commits authored by
+        the account that posted it are dismissed
+        (:meth:`_dismiss_stale_reviews`, SP-REVIEW-DISMISS-STALE-BOT-REVIEWS).
 
         A :class:`~repoach.forge.ForgeStateRefusedError` from any write
         propagates out of every nested fallback, so a PR / MR that is no
         longer open stops the whole sequence at its first write — one
         state read, no COMMENT retry, no per-comment or verdict fallback.
+
+        Returns:
+            Whether the forge accepted the archive write
+            (:meth:`_upsert_archive_comment`): the round-budget dossier
+            fires only then (SP-REVIEW-ROUND-BUDGET 0.4 D5).
         """
+        threads = RepostThreadCheck(self._forge, pr_number=pr_number)
         threaded = [
-            replace(outcome, comments=[c for c in outcome.comments if opens_thread(c)])
+            self._hold_back_reposts(
+                pr_number=pr_number,
+                outcome=replace(outcome, comments=[c for c in outcome.comments if opens_thread(c)]),
+                head_sha=head_sha,
+                team=team,
+                threads=threads,
+            )
             for outcome in outcomes
         ]
         posted_ids: dict[tuple[str, int], int] = {}
+        clearing_authors: set[str] = set()
         for outcome in threaded:
-            self._publish_outcome(
+            anchored = self._publish_outcome(
                 pr_number=pr_number,
                 outcome=outcome,
                 head_sha=head_sha,
                 team=team,
                 posted_ids=posted_ids,
             )
+            if anchored is not None and outcome.verdict in _NON_BLOCKING_VERDICTS:
+                clearing_authors.add(anchored.author)
+        if clearing_authors and head_sha:
+            self._dismiss_stale_reviews(pr_number, head_sha=head_sha, authors=clearing_authors)
         self._run_auto_challenge_pass(
             pr_number=pr_number,
             outcomes=threaded,
@@ -1879,9 +2145,10 @@ class ReviewTeamOrchestrator:
         )
         self._publish_nit_digest(team)
         self._refresh_open_threads(pr_number, team)
-        self._upsert_archive_comment(team)
+        archive_published = self._upsert_archive_comment(team)
         self._fire_routine(team)
         remember_verified_findings(self._db_path, pr_number=pr_number)
+        return archive_published
 
     def _join_head_guard(
         self,
@@ -2068,7 +2335,7 @@ class ReviewTeamOrchestrator:
         head_sha: str | None,
         team: TeamOutcome,
         posted_ids: dict[tuple[str, int], int] | None = None,
-    ) -> None:
+    ) -> Review | None:
         """Post inline comments + final review verdict for one reviewer.
 
         SP-REVIEW-POST-BATCH: when ``head_sha`` is known, every inline
@@ -2088,6 +2355,13 @@ class ReviewTeamOrchestrator:
         successfully posted inline comment is recorded so the
         orchestrator's auto-challenge pass can target replies on the
         right thread.
+
+        Returns:
+            The batched review anchored to ``head_sha``, as the forge
+            answered it, when the reviewer's review was posted that way;
+            None on the per-comment path, whose bare verdict anchors to
+            whatever the head is when it lands
+            (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D3).
         """
         if head_sha is None:
             self._publish_per_comment(
@@ -2097,8 +2371,8 @@ class ReviewTeamOrchestrator:
                 team=team,
                 posted_ids=posted_ids,
             )
-            return
-        self._publish_batched_review(
+            return None
+        return self._publish_batched_review(
             pr_number=pr_number,
             outcome=outcome,
             head_sha=head_sha,
@@ -2114,7 +2388,7 @@ class ReviewTeamOrchestrator:
         head_sha: str,
         team: TeamOutcome,
         posted_ids: dict[tuple[str, int], int] | None,
-    ) -> None:
+    ) -> Review | None:
         """Submit one reviewer's verdict + inline comments as a single review.
 
         ``GITHUB_TOKEN``-authenticated bots cannot submit APPROVE /
@@ -2130,6 +2404,13 @@ class ReviewTeamOrchestrator:
         :meth:`_publish_per_comment`'s pre-batching sequence, so a
         single bad anchor degrades in isolation rather than losing the
         whole reviewer's output.
+
+        Returns:
+            The batched review anchored to ``head_sha``, as the forge
+            answered it (its ``author`` is the poster the forge reported,
+            ``""`` when it reported none, never a configured login:
+            :meth:`Forge.post_review`, D13), or None
+            when the per-comment fallback ran instead.
         """
         drafts = [
             InlineCommentDraft(
@@ -2189,7 +2470,7 @@ class ReviewTeamOrchestrator:
                 team=team,
                 posted_ids=posted_ids,
             )
-            return
+            return None
 
         team.posted_reviews += 1
         team.posted_comments += len(outcome.comments)
@@ -2205,6 +2486,119 @@ class ReviewTeamOrchestrator:
             review_id=posted.id or None,
             team=team,
         )
+        return posted
+
+    def _dismiss_stale_reviews(self, pr_number: int, *, head_sha: str, authors: set[str]) -> None:
+        """Dismiss the posting account's change requests on commits other than ``head_sha``.
+
+        SP-REVIEW-DISMISS-STALE-BOT-REVIEWS: called once by
+        :meth:`_publish_all` after a reviewer whose verdict is ``APPROVE``
+        or ``COMMENT`` posted its batched review at ``head_sha``. The
+        reviews are listed on every page and selected by
+        :func:`~repoach.forge.protocol.stale_change_requests` against the
+        author the forge reported for those posted reviews (D10), which
+        :meth:`Forge.post_review` guarantees is the forge's answer or
+        ``""`` and never a configured login (D13); this method does not
+        read :attr:`Forge.bot_username` either: in CI the configuration is
+        read from the PR head, so a configured login is the PR author's
+        to choose. The last line of a review's body must also open with
+        :data:`REVIEW_BODY_SIGNATURE` (D12): every ``GITHUB_TOKEN``
+        workflow posts under the bot's login. A
+        human's or another account's review, an unsigned one, a review
+        on ``head_sha`` and a dismissed one are never written to. Each
+        dismissal names the head and the run.
+
+        Just before dismissing, the PR head is read again (D11): a run
+        at an older head that finishes after a run at a newer one would
+        otherwise dismiss the newer head's change request. When the head
+        moved, nothing is dismissed and the newer run decides; when it
+        cannot be read, nothing is dismissed and the gap is logged at
+        error level.
+
+        When the posted reviews report no author, an empty one or two
+        different ones, nothing is listed or dismissed and the gap is
+        logged at error level.
+
+        Fail-open for the dismissal only (D5): a listing or a dismissal
+        the forge rejects is logged at error level and the run goes on
+        with its verdict; the stale review keeps blocking, the safe side.
+        A :class:`~repoach.forge.ForgeStateRefusedError` propagates, as
+        for every write of :meth:`_publish_all`.
+
+        Args:
+            pr_number: The pull request.
+            head_sha: The head the non-blocking reviews were posted on.
+            authors: The author of every non-blocking review this run
+                posted at ``head_sha``, as the forge reported it.
+        """
+        if len(authors) != 1 or "" in authors:
+            _log.error(
+                "review_team.stale_reviews_no_posted_author",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                authors=sorted(authors),
+            )
+            return
+        [bot] = authors
+        try:
+            reviews = self._forge.reviews(pr_number)
+        except ForgeError as exc:
+            _log.error(
+                "review_team.stale_reviews_unreadable",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                error=exc.message[:200],
+            )
+            return
+        stale = stale_change_requests(
+            reviews, author=bot, head_sha=head_sha, signature=REVIEW_BODY_SIGNATURE
+        )
+        if not stale:
+            return
+        try:
+            current_head = self._forge.head_sha(pr_number)
+        except ForgeError as exc:
+            _log.error(
+                "review_team.stale_reviews_head_unreadable",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                error=exc.message[:200],
+            )
+            return
+        if current_head != head_sha:
+            _log.info(
+                "review_team.stale_reviews_head_moved",
+                pr_number=pr_number,
+                head_sha=head_sha,
+                current_head=current_head,
+            )
+            return
+        message = (
+            f"Superseded: repoach review posted a non-blocking verdict at {head_sha[:7]} "
+            f"(run {current_run_id() or 'unrecorded'})."
+        )
+        for review in stale:
+            try:
+                self._forge.dismiss_review(pr_number, review.id, message)
+            except ForgeStateRefusedError:
+                raise
+            except ForgeError as exc:
+                _log.error(
+                    "review_team.stale_review_dismiss_failed",
+                    pr_number=pr_number,
+                    review_id=review.id,
+                    commit_sha=review.commit_sha,
+                    head_sha=head_sha,
+                    error=exc.message[:200],
+                )
+                continue
+            _log.info(
+                "review_team.stale_review_dismissed",
+                pr_number=pr_number,
+                review_id=review.id,
+                commit_sha=review.commit_sha,
+                head_sha=head_sha,
+            )
 
     def _publish_per_comment(
         self,
@@ -2329,37 +2723,67 @@ class ReviewTeamOrchestrator:
         newly = select_newly_escalated(eligible)
         if not newly:
             return
-
-        settings = get_settings()
-        routine_id = settings.claude_code_routine_id
-        token_secret = settings.claude_code_routine_token
-        if not routine_id or token_secret is None:
-            return
-        token = token_secret.get_secret_value()
-        if not token:
-            return
-
-        dossier = build_proposed_escalation_dossier(newly)
-        self._forge.barrier.refuse_if_closed("routine fire proposed_escalation")
-        result = fire_review_routine(
-            routine_id=routine_id,
-            token=token,
-            payload=dossier,
+        _fire_escalation_dossier(
+            lambda reason: self._forge.barrier.refuse_if_closed(reason),
+            pr_number,
+            build_proposed_escalation_dossier(newly),
+            kind="proposed_escalation",
+            n_findings=len(newly),
         )
-        if result.ok:
-            _log.info(
-                "review_team.proposed_escalation_fired",
-                pr_number=pr_number,
-                routine_id=routine_id,
-                n_findings=len(newly),
+
+    def _escalate_round_budget(
+        self,
+        budget: RoundBudget,
+        *,
+        pr_number: int,
+        head_sha: str,
+        open_blocking_ids: list[int],
+    ) -> None:
+        """Fire the ``round_budget_exhausted`` dossier (SP-REVIEW-ROUND-BUDGET D5).
+
+        Called by :meth:`review_pr` only when posting, with the budget
+        exhausted, and only once this run's row is stored and the forge
+        accepted its archive write (0.3, 0.4): a run whose row is missing
+        or whose archive write failed fires nothing. The head must not be
+        in the trusted archive yet (``RoundBudget.escalation_due``; the
+        ledger's ``head_is_new`` when no bot identity is known), so the
+        retry of a failed run at that head fires once, not twice. The
+        warning line is logged whether or not the routine is configured;
+        a fire failure is logged and never fails the review.
+
+        Args:
+            budget: The exhausted budget.
+            pr_number: The pull request.
+            head_sha: The head whose review found it exhausted.
+            open_blocking_ids: The findings still blocking at that head.
+        """
+        _log.warning(
+            "review_team.round_budget_exhausted",
+            pr_number=pr_number,
+            head_sha=head_sha[:12],
+            rounds_used=budget.rounds_used,
+            max_rounds=budget.max_rounds,
+            n_blocking=len(open_blocking_ids),
+        )
+        try:
+            _fire_escalation_dossier(
+                lambda reason: self._forge.barrier.refuse_if_closed(reason),
+                pr_number,
+                round_budget_dossier(
+                    budget,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    open_blocking_ids=open_blocking_ids,
+                ),
+                kind=DOSSIER_KIND,
+                n_findings=len(open_blocking_ids),
             )
-        else:
+        except Exception as exc:
             _log.warning(
-                "review_team.proposed_escalation_fire_failed",
+                "review_team.round_budget_escalation_failed",
                 pr_number=pr_number,
-                routine_id=routine_id,
-                status_code=result.status_code,
-                error=(result.error or "")[:200],
+                exc=type(exc).__name__,
+                message=str(exc)[:200],
             )
 
     def _fire_routine(self, team: TeamOutcome) -> None:
@@ -2492,7 +2916,7 @@ class ReviewTeamOrchestrator:
                     similarity=round(match.similarity, 3),
                 )
 
-    def _upsert_archive_comment(self, team: TeamOutcome) -> None:
+    def _upsert_archive_comment(self, team: TeamOutcome) -> bool:
         """Push a sticky comment carrying the full TeamOutcome JSON.
 
         The comment is identified by :data:`~repoach.forge.ARCHIVE_MARKER`
@@ -2500,7 +2924,28 @@ class ReviewTeamOrchestrator:
         machine-readable archive that survives the workflow runner —
         retrievable via ``repoach review report`` from any machine with
         PR-read access.
+
+        Its ``round_budget.reviewed_heads`` is what the next run counts
+        from (SP-REVIEW-ROUND-BUDGET 0.3 D1b); when this run could not
+        read the archive, the heads it held are missing from the team, so
+        the archive is left as it is rather than rewritten without them.
+
+        Returns:
+            True when the forge accepted the write; False when it was
+            skipped or refused, logged with the forge's error (0.4 D5:
+            the round-budget dossier then waits for a run whose archive
+            is published).
+
+        Raises:
+            ForgeStateRefusedError: The pull request is no longer open.
         """
+        if team.round_budget is not None and not team.round_budget.archive_read:
+            _log.warning(
+                "review_team.archive_upsert_skipped",
+                pr_number=team.pr_number,
+                reason="the archive could not be read; rewriting it would erase its reviewed heads",
+            )
+            return False
         payload = team_outcome_to_dict(team)
         body_json = archive_json(payload)
         archive_appendix = (
@@ -2527,7 +2972,10 @@ class ReviewTeamOrchestrator:
                 "review_team.archive_upsert_failed",
                 pr_number=team.pr_number,
                 stderr=exc.message[:200],
+                consequence="no round-budget dossier fires on this run",
             )
+            return False
+        return True
 
     def _render_report_body(self, team: TeamOutcome, *, archive_appendix: str) -> str:
         """Render the sticky archive as a ledger report (SP-VERDICT-FLIP 10a).
@@ -2549,6 +2997,7 @@ class ReviewTeamOrchestrator:
                 self._db_path,
                 pr_number=team.pr_number,
                 head_sha=team.head_sha or "",
+                fork_context=team.fork_context,
             )
             .model_copy(
                 update={
@@ -2569,6 +3018,9 @@ class ReviewTeamOrchestrator:
             generated_lines=team.generated_lines,
             owner_lines=team.owner_settlement_lines,
             thread_lines=team.thread_lines,
+            round_budget_lines=(
+                team.round_budget.section_lines() if team.round_budget is not None else None
+            ),
         )
 
 
@@ -2654,6 +3106,60 @@ def _optional_str(value: object) -> str | None:
     return None if value is None else str(value)
 
 
+def _fire_escalation_dossier(
+    refuse_if_closed: Callable[[str], None],
+    pr_number: int,
+    dossier: dict[str, object],
+    *,
+    kind: str,
+    n_findings: int,
+) -> None:
+    """Fire one escalation dossier through the settings-guarded routine seam.
+
+    Absent routine secrets mean a silent no-op, never an error, and the
+    barrier is not consulted; with them, ``refuse_if_closed`` (the
+    forge's write barrier) refuses the fire on a dry run.
+
+    Args:
+        refuse_if_closed: The forge barrier's refusal check, called with
+            the write's name before the routine fires.
+        pr_number: The pull request the dossier is about.
+        dossier: The JSON-serialisable payload; its ``kind`` names it.
+        kind: The dossier kind, used in the log event names.
+        n_findings: How many findings the dossier names, for the log.
+    """
+    settings = get_settings()
+    routine_id = settings.claude_code_routine_id
+    token_secret = settings.claude_code_routine_token
+    if not routine_id or token_secret is None:
+        return
+    token = token_secret.get_secret_value()
+    if not token:
+        return
+
+    refuse_if_closed(f"routine fire {kind}")
+    result = fire_review_routine(
+        routine_id=routine_id,
+        token=token,
+        payload=dossier,
+    )
+    if result.ok:
+        _log.info(
+            f"review_team.{kind}_fired",
+            pr_number=pr_number,
+            routine_id=routine_id,
+            n_findings=n_findings,
+        )
+    else:
+        _log.warning(
+            f"review_team.{kind}_fire_failed",
+            pr_number=pr_number,
+            routine_id=routine_id,
+            status_code=result.status_code,
+            error=(result.error or "")[:200],
+        )
+
+
 def team_outcome_to_dict(team: TeamOutcome) -> dict:
     """Serialise a TeamOutcome to a JSON-friendly dict (idempotent shape).
 
@@ -2673,6 +3179,7 @@ def team_outcome_to_dict(team: TeamOutcome) -> dict:
         "reverify_reasons": list(team.reverify_reasons),
         "findings_recorded": dict(team.findings_recorded),
         "cached": team.cached,
+        "round_budget": team.round_budget.as_json() if team.round_budget is not None else None,
         "findings": [entry.as_json() for entry in team.findings],
         "verdict_basis": list(team.verdict_basis),
         "owner_resolved": list(team.owner_resolved),

@@ -103,6 +103,12 @@ schema = 1
 # optional producer_inputs (globs). For instance path "data/embeddings.json",
 # check ["scripts/build_embeddings.py", "--check"], sources ["docs/**"].
 # generated = []
+# Fix rounds a pull request gets: pushes a review then reviewed, counted from
+# the ledger and the bot's archive comment whoever pushed. Once spent with
+# blocking findings left, the Coder pushes nothing more and the review
+# escalates by name. An integer from 1 to 100, read from this file on the
+# pull request's base branch, never from the pull request itself.
+# max_rounds = 4
 
 [gates]
 # Paths exempt from docstring rules. Default: the test roots
@@ -113,6 +119,12 @@ schema = 1
 # disabled_verifiers = []
 # A verifier's command, by verifier name.
 # verifier_commands = {}
+# Ceiling in seconds of one verifier run: min([commands].timeout_s, this).
+# Default: 600.
+# verifier_timeout_s = 600
+# Distinct ceiling for the project-scoped verifiers (go_vet, cargo_check);
+# when absent they fall back to verifier_timeout_s. Recommended: 1800.
+# verifier_timeout_project_scoped_s = 1800
 # Findings the refuter judges per pull request; the rest are reported
 # deferred, each one named. REPOACH_REFUTER_MAX_JUDGED outranks it.
 # refuter_max_judged = 10

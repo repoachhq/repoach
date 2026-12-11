@@ -79,7 +79,6 @@ jobs:
       && (github.event_name != 'issue_comment'
           || github.event.issue.pull_request != null)
       && github.event.comment.user.type != 'Bot'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -104,7 +103,6 @@ jobs:
       github.event_name == 'pull_request_review'
       && github.event.pull_request.draft != true
       && github.event.review.user.type != 'Bot'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -150,10 +148,6 @@ jobs:
           || github.event.issue.pull_request != null)
       && (github.event_name != 'issue_comment'
           || github.event.comment.user.type != 'Bot')
-      && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-          || (github.event_name == 'workflow_dispatch'
-              && github.actor == 'github-actions[bot]'
-              && github.event.inputs.retry_of))
     # SP-CI-FIX-LOOP-CLOSURE follow-up, kept at job level: a Coder push
     # fires a synchronize run whose review must not kill the parent's
     # in-progress review, so bot-triggered runs queue; owner events keep
@@ -164,7 +158,7 @@ jobs:
                 || github.event.issue.number
                 || github.event.inputs.pr_number }}
       cancel-in-progress: ${{ github.actor != 'github-actions[bot]' }}
-    runs-on: ${{ vars.REPOACH_REVIEW_RUNNER || vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # SP-CI-SECRETS-ISOLATION follow-up: the seven provider keys live
     # ONLY in the ``bots`` Environment (no repo-level copies), so this
     # job binds to it too — it boots the proxy sidecar and needs them.
@@ -181,6 +175,7 @@ jobs:
       verdict: ${{ steps.run_review.outputs.verdict }}
       pr_number: ${{ steps.pr.outputs.number }}
       head_ref: ${{ steps.pr.outputs.head_ref }}
+      is_cross_repository: ${{ steps.pr.outputs.is_cross_repository }}
       head_sha: ${{ steps.run_review.outputs.head_sha }}
       incomplete_cause: ${{ steps.run_review.outputs.incomplete_cause }}
     steps:
@@ -230,12 +225,42 @@ jobs:
           # auto_fix / auto_merge; issue_comment and dispatch payloads do
           # not carry it, so read it from the PR.
           number="${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number }}"
+          pr_json="$(gh pr view "$number" --repo "${{ github.repository }}" \
+            --json headRefName,isCrossRepository 2>/dev/null || true)"
           head_ref="$EVENT_HEAD_REF"
           if [ -z "$head_ref" ]; then
-            head_ref="$(gh pr view "$number" --repo "${{ github.repository }}" \
-              --json headRefName --jq .headRefName)"
+            head_ref="$(printf '%s' "$pr_json" | jq -r '.headRefName // empty' 2>/dev/null || true)"
           fi
+          is_cross_repository="$(printf '%s' "$pr_json" | jq -r \
+            'if .isCrossRepository == true then "true" elif .isCrossRepository == false then "false" else empty end' \
+            2>/dev/null || true)"
           echo "head_ref=${head_ref}" >> "$GITHUB_OUTPUT"
+          echo "is_cross_repository=${is_cross_repository}" >> "$GITHUB_OUTPUT"
+
+      # SP-FORK-REVIEW-TRIGGER (S7): an ordinary maintainer comment on a
+      # fork PR must not boot the LLM proxy (budget).  On issue_comment
+      # from a fork, only a comment starting with ``/repoach review``
+      # proceeds; anything else is a clean no-op (proceed=false) that
+      # skips every step up to the proxy.  Same-repository PRs and
+      # non-comment events are untouched.
+      - name: Require /repoach review on fork issue_comment
+        id: gate
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          proceed="true"
+          if [ "${{ github.event_name }}" = "issue_comment" ] \
+            && [ "${{ steps.pr.outputs.is_cross_repository }}" = "true" ]; then
+            body="${COMMENT_BODY#"${COMMENT_BODY%%[![:space:]]*}"}"
+            case "$body" in
+              "/repoach review"*) ;;
+              *)
+                echo "::notice::fork issue_comment without '/repoach review' prefix — no-op, no LLM spend"
+                proceed="false"
+                ;;
+            esac
+          fi
+          echo "proceed=${proceed}" >> "$GITHUB_OUTPUT"
 
       # Data-only checkout of the PR head: the hallucination guard,
       # round-2 file excerpts and ``load_spec`` read file contents
@@ -243,6 +268,7 @@ jobs:
       # directory as cwd.  Nothing here is installed or imported —
       # the executing package is the base-ref install above.
       - name: Checkout PR head (data only)
+        if: steps.gate.outputs.proceed == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
@@ -255,6 +281,7 @@ jobs:
       # runs a checkout that may predate the script: the base ref in
       # review, an un-rebased PR head in auto_fix.
       - name: Materialize job proxy helper
+        if: steps.gate.outputs.proceed == 'true'
         run: |
           cat > "$RUNNER_TEMP/job_proxy.sh" <<'JOB_PROXY_SH'
           #!/usr/bin/env bash
@@ -288,11 +315,19 @@ jobs:
           # as KEY=VALUE lines on stdout, and exits 0, 1 (timeout or spawned proxy
           # dead) or 3 (foreign proxy).
           #
+          # JOB_PROXY_PROVIDER_ENV (optional): path to a KEY=VALUE file holding the
+          # provider API keys.  When set, ``start`` loads its entries into the spawned
+          # proxy's environment ONLY, so those keys reach the proxy child and no
+          # other process of the step.  The file is parsed line by line (never
+          # sourced), so it is data, not code.  A malformed line aborts the spawn and
+          # ``start`` fails.  When unset, the proxy inherits the caller's environment
+          # unchanged.
+          #
           # The script uses bash, coreutils, awk, curl and the Python standard
           # library only; it imports nothing from repoach.
           #
           # Tunables (env): JOB_PROXY_HOST (127.0.0.1), JOB_PROXY_DIR (logs),
-          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python).
+          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python), JOB_PROXY_PROVIDER_ENV (unset).
           set -euo pipefail
 
           host="${JOB_PROXY_HOST:-127.0.0.1}"
@@ -377,9 +412,39 @@ jobs:
               return 0
           }
 
+          # Export each KEY=VALUE line of the file "$1" into the current shell, skipping
+          # blank lines and comments. The file is parsed, never sourced. A file that
+          # cannot be opened, or whose opened descriptor is not a regular file (swapped
+          # after start checked it), exits the shell. A line without
+          # "=" or whose KEY is not an identifier exits the shell: export would print the
+          # whole line, value included, so the error names the line number only.
+          load_provider_env() {
+              local line provider_line_number=0
+              exec 3< "$1" || exit 1
+              if [ ! -f /dev/fd/3 ]; then
+                  err "provider env file is not a readable file: $1"
+                  exit 1
+              fi
+              while IFS= read -r line || [ -n "$line" ]; do
+                  provider_line_number=$((provider_line_number + 1))
+                  case "$line" in ''|'#'*) continue ;; esac
+                  if [[ "$line" != *=* || ! "${line%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                      err "malformed provider env file: line ${provider_line_number} is not KEY=VALUE"
+                      exit 1
+                  fi
+                  export "${line?}"
+              done <&3
+              exec 3<&-
+          }
+
           start() {
               mkdir -p "$dir"
-              local port instance base_url pid rc message deadline rand
+              local port instance base_url pid rc message deadline rand provider_env proxy_module
+              provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
+              if [ -n "$provider_env" ] && { [ ! -f "$provider_env" ] || [ ! -r "$provider_env" ]; }; then
+                  err "JOB_PROXY_PROVIDER_ENV is set but not a readable file: $provider_env"
+                  return 1
+              fi
               port="$("$py" -c 'import socket, sys
           s = socket.socket()
           s.bind((sys.argv[1], 0))
@@ -388,10 +453,17 @@ jobs:
               rand="$("$py" -c 'import secrets; print(secrets.token_hex(8))')"
               instance="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}-$$-${rand}"
               base_url="http://${host}:${port}"
+              proxy_module="repoach.llm_proxy"
 
-              REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                  REPOACH_PROXY_INSTANCE="$instance" \
-                  nohup "$py" -m repoach.llm_proxy > "$log" 2>&1 &
+              (
+                  trap '' HUP
+                  if [ -n "$provider_env" ]; then
+                      load_provider_env "$provider_env"
+                  fi
+                  export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                      REPOACH_PROXY_INSTANCE="$instance"
+                  exec "$py" -m "$proxy_module"
+              ) > "$log" 2>&1 &
               pid=$!
               echo "$pid" > "$pidfile"
 
@@ -477,29 +549,19 @@ jobs:
           JOB_PROXY_SH
 
       - name: Start LLM proxy sidecar
+        if: steps.gate.outputs.proceed == 'true'
         id: start_proxy
         # SP-LLM-SINGLE-SOURCE-OF-TRUTH (2026-05-05): the agent process
         # is now proxy-only.  Boot the proxy in the background and
         # block until /health responds, then run the review CLI
         # against it.  All provider API keys (NIM, OpenRouter,
-        # DeepSeek, Kimi, Groq, Cerebras, Anthropic) are consumed by the proxy
-        # — agent_loop never touches them directly.
+        # DeepSeek, Kimi, Groq, Cerebras, Anthropic) are consumed by
+        # the proxy child only — the run block hands them over through
+        # a 0600 env file (JOB_PROXY_PROVIDER_ENV), never through a
+        # step env (SP-CI-PROVIDER-KEYS-PROXY-ONLY).
         env:
-          # Provider credentials — consumed by the proxy.
-          REPOACH_NVIDIA_NIM_API_KEY: ${{ secrets.NVIDIA_NIM_API_KEY }}
-          REPOACH_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          REPOACH_DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          REPOACH_KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
-          REPOACH_GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          REPOACH_CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-          REPOACH_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Capability chains.  These are not secret — they reference
-          # public model names — so we can declare them inline.
-          # Match the production .env used on the developer box.
-          # SP-LLM-SINGLE-SOURCE-OF-TRUTH (2026-05-05): chains live in
-          # the version-controlled ``chains.env`` at the repo root.
-          # The startup step below sources it so the same definition
-          # flows into both local and CI.
+          # No provider API keys here — they reach only the proxy child
+          # via JOB_PROXY_PROVIDER_ENV (see the run block).
           # Proxy auth — random per-run token shared between the
           # sidecar and the agent process.
           REPOACH_ANTHROPIC_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -530,10 +592,44 @@ jobs:
           set -a
           source chains.env
           set +a
-          bash "$RUNNER_TEMP/job_proxy.sh" start
+          # Provider credentials go ONLY to the proxy child: write them
+          # to a 0600 file under $RUNNER_TEMP and let the helper inject
+          # them into the spawned proxy's env (JOB_PROXY_PROVIDER_ENV).
+          # No step env carries them, so the agent CLI steps that handle
+          # PR content can never inherit them.
+          keys="$RUNNER_TEMP/job_proxy_provider.env"
+          # Remove the file on every exit path of this shell.
+          trap 'rm -f "$keys"' EXIT
+          # The subshell keeps umask 077 away from the proxy child.
+          (
+            umask 077
+            # A planted file or link would keep its mode or be followed:
+            # remove it, and refuse the write if one reappears.
+            rm -f "$keys"
+            set -o noclobber
+            {
+              printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
+            } > "$keys"
+          )
+          set +e
+          JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
+          rc=$?
+          set -e
+          rm -f "$keys"
+          if [ "$rc" -ne 0 ]; then
+            echo "job proxy start failed with exit $rc" >&2
+            exit "$rc"
+          fi
           echo "proxy_ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Run review-bot team
+        if: steps.gate.outputs.proceed == 'true'
         id: run_review
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -653,8 +749,7 @@ jobs:
       always()
       && ((needs.review.result == 'failure'
            && needs.review.outputs.incomplete_cause == 'transport'
-           && !github.event.inputs.retry_of
-           && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor))
+           && !github.event.inputs.retry_of)
           || (github.event_name == 'workflow_dispatch'
               && github.actor == 'github-actions[bot]'
               && github.event.inputs.retry_of
@@ -721,7 +816,7 @@ jobs:
     # defence in depth against a future trigger that bypasses review.
     if: >-
       needs.review.outputs.verdict != 'ERROR'
-      && contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
+      && needs.review.outputs.is_cross_repository == 'false'
     # SP-AUTO-MERGE-WAITS-FOR-CHECKS-NOT-ITSELF G4: the merge group is
     # shared with merge-on-ci.yml and never cancels a running job.
     # GitHub keeps one pending job per group, so a newer pending job may
@@ -730,7 +825,7 @@ jobs:
     concurrency:
       group: merge-${{ needs.review.outputs.head_ref }}
       cancel-in-progress: false
-    runs-on: ${{ vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # SP-CI-SECRETS-ISOLATION layer 3 — residual trust grant: unlike
     # the review job, auto_fix MUST execute PR-authored code by
     # design (the Coder gates run ruff + the pytest matrix on the
@@ -873,11 +968,19 @@ jobs:
           # as KEY=VALUE lines on stdout, and exits 0, 1 (timeout or spawned proxy
           # dead) or 3 (foreign proxy).
           #
+          # JOB_PROXY_PROVIDER_ENV (optional): path to a KEY=VALUE file holding the
+          # provider API keys.  When set, ``start`` loads its entries into the spawned
+          # proxy's environment ONLY, so those keys reach the proxy child and no
+          # other process of the step.  The file is parsed line by line (never
+          # sourced), so it is data, not code.  A malformed line aborts the spawn and
+          # ``start`` fails.  When unset, the proxy inherits the caller's environment
+          # unchanged.
+          #
           # The script uses bash, coreutils, awk, curl and the Python standard
           # library only; it imports nothing from repoach.
           #
           # Tunables (env): JOB_PROXY_HOST (127.0.0.1), JOB_PROXY_DIR (logs),
-          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python).
+          # JOB_PROXY_TIMEOUT_S (20), PYTHON (python), JOB_PROXY_PROVIDER_ENV (unset).
           set -euo pipefail
 
           host="${JOB_PROXY_HOST:-127.0.0.1}"
@@ -962,9 +1065,39 @@ jobs:
               return 0
           }
 
+          # Export each KEY=VALUE line of the file "$1" into the current shell, skipping
+          # blank lines and comments. The file is parsed, never sourced. A file that
+          # cannot be opened, or whose opened descriptor is not a regular file (swapped
+          # after start checked it), exits the shell. A line without
+          # "=" or whose KEY is not an identifier exits the shell: export would print the
+          # whole line, value included, so the error names the line number only.
+          load_provider_env() {
+              local line provider_line_number=0
+              exec 3< "$1" || exit 1
+              if [ ! -f /dev/fd/3 ]; then
+                  err "provider env file is not a readable file: $1"
+                  exit 1
+              fi
+              while IFS= read -r line || [ -n "$line" ]; do
+                  provider_line_number=$((provider_line_number + 1))
+                  case "$line" in ''|'#'*) continue ;; esac
+                  if [[ "$line" != *=* || ! "${line%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                      err "malformed provider env file: line ${provider_line_number} is not KEY=VALUE"
+                      exit 1
+                  fi
+                  export "${line?}"
+              done <&3
+              exec 3<&-
+          }
+
           start() {
               mkdir -p "$dir"
-              local port instance base_url pid rc message deadline rand
+              local port instance base_url pid rc message deadline rand provider_env proxy_module
+              provider_env="${JOB_PROXY_PROVIDER_ENV:-}"
+              if [ -n "$provider_env" ] && { [ ! -f "$provider_env" ] || [ ! -r "$provider_env" ]; }; then
+                  err "JOB_PROXY_PROVIDER_ENV is set but not a readable file: $provider_env"
+                  return 1
+              fi
               port="$("$py" -c 'import socket, sys
           s = socket.socket()
           s.bind((sys.argv[1], 0))
@@ -973,10 +1106,17 @@ jobs:
               rand="$("$py" -c 'import secrets; print(secrets.token_hex(8))')"
               instance="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}-$$-${rand}"
               base_url="http://${host}:${port}"
+              proxy_module="repoach.llm_proxy"
 
-              REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
-                  REPOACH_PROXY_INSTANCE="$instance" \
-                  nohup "$py" -m repoach.llm_proxy > "$log" 2>&1 &
+              (
+                  trap '' HUP
+                  if [ -n "$provider_env" ]; then
+                      load_provider_env "$provider_env"
+                  fi
+                  export REPOACH_PROXY_HOST="$host" REPOACH_PROXY_PORT="$port" \
+                      REPOACH_PROXY_INSTANCE="$instance"
+                  exec "$py" -m "$proxy_module"
+              ) > "$log" 2>&1 &
               pid=$!
               echo "$pid" > "$pidfile"
 
@@ -1066,13 +1206,6 @@ jobs:
         # sidecar pattern as the review job — Coder is a proxy-only
         # client now.
         env:
-          REPOACH_NVIDIA_NIM_API_KEY: ${{ secrets.NVIDIA_NIM_API_KEY }}
-          REPOACH_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          REPOACH_DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          REPOACH_KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
-          REPOACH_GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          REPOACH_CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-          REPOACH_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           # SP-LLM-SINGLE-SOURCE-OF-TRUTH (2026-05-05): chains live in
           # the version-controlled ``chains.env`` at the repo root.
           # The startup step below sources it so the same definition
@@ -1087,10 +1220,45 @@ jobs:
         run: |
           set -e
           mkdir -p logs
+          # Source the canonical chain definitions — same file local
+          # devs use; no inlined duplicates.
           set -a
           source chains.env
           set +a
-          bash "$RUNNER_TEMP/job_proxy.sh" start
+          # Provider credentials go ONLY to the proxy child: write them
+          # to a 0600 file under $RUNNER_TEMP and let the helper inject
+          # them into the spawned proxy's env (JOB_PROXY_PROVIDER_ENV).
+          # No step env carries them, so the agent CLI steps that handle
+          # PR content can never inherit them.
+          keys="$RUNNER_TEMP/job_proxy_provider.env"
+          # Remove the file on every exit path of this shell.
+          trap 'rm -f "$keys"' EXIT
+          # The subshell keeps umask 077 away from the proxy child.
+          (
+            umask 077
+            # A planted file or link would keep its mode or be followed:
+            # remove it, and refuse the write if one reappears.
+            rm -f "$keys"
+            set -o noclobber
+            {
+              printf '%s=%s\n' 'REPOACH_NVIDIA_NIM_API_KEY' '${{ secrets.NVIDIA_NIM_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_OPENROUTER_API_KEY' '${{ secrets.OPENROUTER_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_DEEPSEEK_API_KEY' '${{ secrets.DEEPSEEK_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_KIMI_API_KEY' '${{ secrets.KIMI_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_GROQ_API_KEY' '${{ secrets.GROQ_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_CEREBRAS_API_KEY' '${{ secrets.CEREBRAS_API_KEY }}'
+              printf '%s=%s\n' 'REPOACH_ANTHROPIC_API_KEY' '${{ secrets.ANTHROPIC_API_KEY }}'
+            } > "$keys"
+          )
+          set +e
+          JOB_PROXY_PROVIDER_ENV="$keys" bash "$RUNNER_TEMP/job_proxy.sh" start
+          rc=$?
+          set -e
+          rm -f "$keys"
+          if [ "$rc" -ne 0 ]; then
+            echo "job proxy start failed with exit $rc" >&2
+            exit "$rc"
+          fi
 
       - name: Run Coder auto-fix
         id: coder
@@ -1296,10 +1464,7 @@ jobs:
     # so a retry run never pushes.
     if: >-
       !failure() && !cancelled()
-      && (contains(fromJSON(vars.REPOACH_ALLOWED_ACTORS || '[]'), github.actor)
-          || (github.event_name == 'workflow_dispatch'
-              && github.actor == 'github-actions[bot]'
-              && github.event.inputs.retry_of))
+      && needs.review.outputs.is_cross_repository == 'false'
       && ((needs.auto_fix.outputs.pushed == 'true'
            && needs.auto_fix.outputs.re_verdict == 'APPROVE_OR_COMMENT')
           || (needs.auto_fix.outputs.pushed != 'true'
@@ -1307,7 +1472,7 @@ jobs:
     concurrency:
       group: merge-${{ needs.review.outputs.head_ref }}
       cancel-in-progress: false
-    runs-on: ${{ vars.REPOACH_REVIEW_RUNNER || vars.REPOACH_RUNNER || 'self-hosted' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
@@ -1321,6 +1486,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref || 'develop' }}
 
       - name: Set up Python 3.13
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0

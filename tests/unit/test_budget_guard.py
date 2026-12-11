@@ -13,6 +13,7 @@ from collections.abc import Coroutine
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,7 +26,14 @@ from repoach.llm_proxy.api.models.anthropic import Message as AnthropicMessage
 from repoach.llm_proxy.api.models.anthropic import MessagesRequest
 from repoach.llm_proxy.api.models.anthropic import Tool as AnthropicTool
 from repoach.llm_proxy.core.anthropic.tokens import ENCODER, get_token_count
-from repoach.llm_proxy.routing.budget_gate import SpendMeter, record_metered
+from repoach.llm_proxy.routing.budget_gate import (
+    DEFAULT_HOST,
+    SpendMeter,
+    candidate_host,
+    is_metered,
+    record_metered,
+    resolved_host,
+)
 from repoach.llm_proxy.routing.refs import ModelRef
 from repoach.providers import budget as budget_module
 from repoach.providers import direct as direct_module
@@ -43,6 +51,7 @@ from repoach.providers.budget import (
     budget_state,
     estimate_prompt_tokens,
     failed_call_is_billed,
+    is_metered_provider,
     load_budget_config,
     recent_spend,
     record_spend,
@@ -187,6 +196,27 @@ def test_estimate_is_an_upper_bound_on_the_fixture_prompts() -> None:
         assert estimate_prompt_tokens(len(text)) >= counted, path.name
 
 
+CALIBRATION_MARGIN = 107
+"""Percent of the ``cl100k_base`` count the estimate must reach on every fixture (0.14).
+
+Calibrated 2026-12-06: the densest of the five fixtures (``chains.env``,
+7 352 chars, 2 224 tokens, 3.306 chars/token) leaves the shipped rule a
+10.2 % margin at 3.0 chars/token, so 107 % pins that margin without
+touching the densest shapes of the corpus.
+"""
+
+
+def test_estimate_keeps_the_calibrated_margin_over_the_vendor_count_on_the_fixture_prompts() -> (
+    None
+):
+    """0.14: the calibrated rule stays an upper bound with a measured margin, not bare parity."""
+    for path in FIXTURE_PROMPTS:
+        text = path.read_text(encoding="utf-8")
+        counted = len(ENCODER.encode(text))
+        floor = -(-counted * CALIBRATION_MARGIN // 100)
+        assert estimate_prompt_tokens(len(text)) >= floor, path.name
+
+
 def _fixture_request(**fields: Any) -> MessagesRequest:
     text = (REPO_ROOT / "chains.env").read_text(encoding="utf-8")
     return MessagesRequest(
@@ -223,8 +253,8 @@ def test_request_max_tokens_falls_back_to_the_default() -> None:
 
 
 def test_estimator_name_states_the_shipped_rule() -> None:
-    assert ESTIMATOR_NAME == "ceil(chars / 3.2)"
-    assert [estimate_prompt_tokens(n) for n in (0, 32, 33, -5)] == [0, 10, 11, 0]
+    assert ESTIMATOR_NAME == "ceil(chars / 3.0)"
+    assert [estimate_prompt_tokens(n) for n in (0, 32, 33, -5)] == [0, 11, 11, 0]
 
 
 def test_the_estimator_rule_has_one_home() -> None:
@@ -233,7 +263,7 @@ def test_the_estimator_rule_has_one_home() -> None:
     homes = sorted(
         str(path.relative_to(package))
         for path in package.rglob("*.py")
-        if "/ 3.2" in path.read_text(encoding="utf-8")
+        if "/ 3.0" in path.read_text(encoding="utf-8")
     )
     assert homes == ["providers/budget.py"]
 
@@ -535,3 +565,31 @@ def test_a_refusal_reaches_the_run_even_when_its_ledger_row_cannot_be_built(
     assert event.refusal == "budget_exhausted"
     assert run_budget_json(run)["provider"]["refusal"] == "budget_exhausted"
     assert not run.recorded
+
+
+def test_is_metered_provider_meters_the_anthropic_host_under_any_name() -> None:
+    """0.14, #340: the metering predicate follows the resolved host, not the provider name."""
+    assert is_metered_provider("openai_compatible", "api.anthropic.com")
+    assert is_metered_provider("anthropic", "")
+    assert is_metered_provider("gemini", "generativelanguage.googleapis.com")
+    assert not is_metered_provider("openai_compatible", "api.example.com")
+    assert not is_metered_provider("claude_code", "")
+    assert not is_metered_provider("openai_compatible", "")
+
+
+def test_resolved_host_reads_the_transport_base_url_and_candidate_host_falls_back() -> None:
+    """0.14: the gateway resolves the host from the transport, and only the price key falls back."""
+    pointed = SimpleNamespace(_base_url="https://api.anthropic.com/v1")
+    other = SimpleNamespace(_base_url="https://api.example.com/v1")
+    bare = SimpleNamespace()
+    assert resolved_host(pointed) == "api.anthropic.com"
+    assert resolved_host(other) == "api.example.com"
+    assert resolved_host(bare) == ""
+    assert candidate_host(pointed) == "api.anthropic.com"
+    assert candidate_host(bare) == DEFAULT_HOST == "api.anthropic.com"
+    renamed = ModelRef.parse("openai_compatible/claude-opus-5-5")
+    assert is_metered(renamed, resolved_host(pointed))
+    assert not is_metered(renamed, resolved_host(other))
+    assert not is_metered(renamed, resolved_host(bare))
+    assert is_metered(ModelRef.parse("anthropic/claude-opus-5-5"), resolved_host(bare))
+    assert not is_metered(ModelRef.parse("claude_code/opus"), resolved_host(bare))

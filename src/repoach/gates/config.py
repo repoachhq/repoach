@@ -50,6 +50,9 @@ from .languages import Language, python_applicable
 
 _log = get_logger(__name__)
 
+VERIFIER_TIMEOUT_S = 600
+"""Default ceiling in seconds of one verifier invocation (``[gates].verifier_timeout_s``)."""
+
 GatesConfigError = ConfigError
 """A gate configuration problem is a project configuration problem: one
 error type, one bootstrap check, file and key named in the message."""
@@ -143,6 +146,14 @@ class GatesConfig:
         gate_cmd: ``[commands].gate``, the long-running project gate;
             ``""`` (or ``None``) means none.
         timeout_s: Kill a project command after this many seconds.
+        verifier_timeout_s: ``[gates].verifier_timeout_s``, the ceiling in
+            seconds of one per-file verifier invocation (default
+            :data:`VERIFIER_TIMEOUT_S`).
+        verifier_timeout_project_scoped_s: ``[gates].verifier_timeout_project_scoped_s``,
+            the ceiling of one project-scoped verifier invocation
+            (``project_scoped=True``); ``None`` when the key is absent, and
+            the project-scoped ceiling then falls back to
+            ``verifier_timeout_s`` (SP-PROJECT-SCOPED-TIMEOUT).
         docstring_exempt: Path prefixes exempt from missing-docstring claims.
         require_frontmatter: Whether a new spec without frontmatter is a
             blocking ``SpecPresenceViolation``.
@@ -177,6 +188,8 @@ class GatesConfig:
     test_cmd: str | None = None
     gate_cmd: str | None = None
     timeout_s: int = DEFAULT_TIMEOUT_S
+    verifier_timeout_s: int = VERIFIER_TIMEOUT_S
+    verifier_timeout_project_scoped_s: int | None = None
     docstring_exempt: tuple[str, ...] = REPOACH_DOCSTRING_EXEMPT
     require_frontmatter: bool = True
     forbidden_prefixes: tuple[str, ...] = ()
@@ -248,6 +261,25 @@ class GatesConfig:
         timeout_raw = commands.get("timeout_s", DEFAULT_TIMEOUT_S)
         if not isinstance(timeout_raw, int) or isinstance(timeout_raw, bool) or timeout_raw <= 0:
             raise ValueError(f"commands.timeout_s: must be a positive integer, got {timeout_raw!r}")
+        verifier_timeout_raw = gates.get("verifier_timeout_s", VERIFIER_TIMEOUT_S)
+        if (
+            not isinstance(verifier_timeout_raw, int)
+            or isinstance(verifier_timeout_raw, bool)
+            or verifier_timeout_raw <= 0
+        ):
+            raise ValueError(
+                f"gates.verifier_timeout_s: must be a positive integer, got {verifier_timeout_raw!r}"
+            )
+        project_scoped_timeout_raw = gates.get("verifier_timeout_project_scoped_s")
+        if project_scoped_timeout_raw is not None and (
+            not isinstance(project_scoped_timeout_raw, int)
+            or isinstance(project_scoped_timeout_raw, bool)
+            or project_scoped_timeout_raw <= 0
+        ):
+            raise ValueError(
+                "gates.verifier_timeout_project_scoped_s: must be a positive integer, "
+                f"got {project_scoped_timeout_raw!r}"
+            )
         overrides_raw = gates.get("verifier_commands", {})
         if not isinstance(overrides_raw, Mapping) or not all(
             isinstance(value, str) for value in overrides_raw.values()
@@ -286,6 +318,8 @@ class GatesConfig:
             test_cmd=_str_value(commands.get("test"), "commands.test"),
             gate_cmd=_str_value(commands.get("gate"), "commands.gate"),
             timeout_s=timeout_raw,
+            verifier_timeout_s=verifier_timeout_raw,
+            verifier_timeout_project_scoped_s=project_scoped_timeout_raw,
             docstring_exempt=exempt,
             require_frontmatter=require_raw,
             forbidden_prefixes=_str_tuple(
@@ -583,6 +617,7 @@ __all__ = [
     "REFUTER_CONTEXT_CEILING_DEFAULT",
     "REFUTER_CONTEXT_TOKENS_FLOOR",
     "REPOACH_DOCSTRING_EXEMPT",
+    "VERIFIER_TIMEOUT_S",
     "GatesConfig",
     "GatesConfigError",
     "RefuterBudget",

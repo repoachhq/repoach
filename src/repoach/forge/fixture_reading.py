@@ -43,6 +43,7 @@ RECORDED_FIELDS: frozenset[str] = frozenset(
         "bucket",
         "checks",
         "comments",
+        "commit_id",
         "commits",
         "conclusion",
         "context",
@@ -67,6 +68,7 @@ RECORDED_FIELDS: frozenset[str] = frozenset(
         "id",
         "iid",
         "in_reply_to_id",
+        "isCrossRepository",
         "isDraft",
         "isResolved",
         "line",
@@ -96,6 +98,7 @@ RECORDED_FIELDS: frozenset[str] = frozenset(
         "path",
         "permission",
         "position",
+        "pull_request_review_id",
         "pullRequest",
         "renamed_file",
         "repository",
@@ -134,7 +137,11 @@ RECORDED_FIELDS: frozenset[str] = frozenset(
 A recorded answer keeps only these keys (:func:`repoach.forge.recording.redact_stdout`): tokens
 (``runners_token``…), emails, ``node_id``\\ s and every other field the
 conformance suite never reads are dropped at record time, so a fixture
-cannot carry a secret the protocol does not need.
+cannot carry a secret the protocol does not need. GitLab's
+``source_project_id`` / ``target_project_id`` are read
+(``PullRequest.is_cross_repository``) but not kept: they are repository
+ids, so a recorded merge request reads as same-project
+(SP-FORK-GATE-HEAD-REF NG4).
 """
 
 

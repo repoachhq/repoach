@@ -28,6 +28,7 @@
       "author": "author-2",
       "body": "lgtm",
       "comments": [],
+      "commit_sha": "",
       "id": 80,
       "state": "APPROVED"
     },
@@ -35,6 +36,7 @@
       "author": "author-3",
       "body": "",
       "comments": [],
+      "commit_sha": "",
       "id": 81,
       "state": "APPROVED"
     }

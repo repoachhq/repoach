@@ -1,17 +1,17 @@
 ---
 id: SP-ANTHROPIC-BUDGET-GUARD
 title: Every metered Anthropic call is priced, summed against a configured budget, and refused by name when the budget is reached
-version: 0.13
+version: 0.16
 status: approved
 author: agent
 created: 2026-11-15
-updated: 2026-12-05
+updated: 2026-12-07
 
 owns:
-  code: [src/repoach/providers/budget.py, src/repoach/providers/prices.py, src/repoach/llm_proxy/routing/budget_gate.py, src/repoach/cli/budget_cmds.py, tests/unit/test_budget_guard.py, tests/unit/test_budget_window.py, tests/unit/test_budget_gate_dispatch.py, tests/unit/test_budget_gemini.py, tests/unit/test_prices_current_models.py, tests/unit/test_anthropic_key_kind.py, tests/integration/test_budget_exhausted_names_the_refusal.py]
+  code: [src/repoach/providers/budget.py, src/repoach/llm_proxy/budget_refusals.py, src/repoach/providers/prices.py, src/repoach/llm_proxy/routing/budget_gate.py, src/repoach/cli/budget_cmds.py, tests/unit/test_budget_guard.py, tests/unit/test_budget_window.py, tests/unit/test_budget_gate_dispatch.py, tests/unit/test_budget_gemini.py, tests/unit/test_prices_current_models.py, tests/unit/test_anthropic_key_kind.py, tests/integration/test_budget_exhausted_names_the_refusal.py]
   resources: [db:table:anthropic_spend, format:budget-refusal-line]
 
-depends_on: [SP-USAGE-LEDGER, SP-PROVIDER-DIRECT-ANTHROPIC, SP-UNIVERSAL-PROVIDERS, SP-BREAKER-PROVIDER-SCOPE, SP-FAILOVER-SKIPS-BLOCKED-PROVIDER, SP-CREDITS-CHECK, SP-CHAIN-STATUS-DIGEST, SP-REVIEW-TRANSPORT-ERROR-VERDICT, SP-PROXY-STATE-PERSIST, SP-UNIVERSAL-INSTALL, SP-DB-PATH-XDG, SP-PROVIDER-INIT-DEDUP, SP-PROXY-FIRST-BYTE-DEADLINE, SP-ORCH-DOCSTRING, SP-RETRY-BACKOFF-DEDUP, SP-BUDGET-RETRY-FIXES, SP-PROVIDER-TRANSPORT-SPI, SP-DIRECT-ANTIGRAVITY-ROUTE]
+depends_on: [SP-USAGE-LEDGER, SP-PROVIDER-DIRECT-ANTHROPIC, SP-UNIVERSAL-PROVIDERS, SP-BREAKER-PROVIDER-SCOPE, SP-FAILOVER-SKIPS-BLOCKED-PROVIDER, SP-CREDITS-CHECK, SP-CHAIN-STATUS-DIGEST, SP-REVIEW-TRANSPORT-ERROR-VERDICT, SP-PROXY-STATE-PERSIST, SP-UNIVERSAL-INSTALL, SP-DB-PATH-XDG, SP-PROVIDER-INIT-DEDUP, SP-PROXY-FIRST-BYTE-DEADLINE, SP-ORCH-DOCSTRING, SP-RETRY-BACKOFF-DEDUP, SP-BUDGET-RETRY-FIXES, SP-PROVIDER-TRANSPORT-SPI, SP-DIRECT-ANTIGRAVITY-ROUTE, SP-METERING-EVENT-HOME]
 provides_to: []
 
 constraints:
@@ -21,6 +21,44 @@ constraints:
 ---
 
 # Every metered Anthropic call is priced, summed against a budget, and refused by name when the budget is reached
+
+## Amendment (0.16, 2026-12-07): the refusal names move to a leaf below api, routing and providers
+
+SP-STRIP-RESERVED-EVENTS v0.4 (PR #385): `REFUSAL_BUDGET_EXHAUSTED`,
+`REFUSAL_UNPRICED_MODEL`, `REFUSAL_LEDGER_UNWRITABLE` and `BUDGET_REFUSALS`
+now live in `src/repoach/llm_proxy/budget_refusals.py`, a stdlib-only leaf
+this spec owns. `providers/budget.py` imports them and keeps exporting
+them, so every existing import is unchanged; the reserved-event filter
+builds its `GATEWAY_ERROR_TYPES` from the same tuple instead of keeping a
+copy. Values, order and the refusal behaviour are unchanged.
+
+## Amendment (0.15, 2026-12-06): METERING_EVENT moves below api and routing
+
+#344: `METERING_EVENT` now lives in `src/repoach/llm_proxy/metering.py`,
+owned by SP-METERING-EVENT-HOME; `routing/budget_gate.py` imports it from
+there instead of from `api/models/agent_v1.py`, so the routing layer no
+longer imports upward. The emitted SSE framing is unchanged. This spec
+declares the new `depends_on` edge.
+
+## Amendment (0.14, 2026-12-06): metering follows the resolved host, not the provider name
+
+Issue #340: the guard metered only candidates whose provider is named in
+`METERED_PROVIDERS`, so a generic Anthropic-compatible provider (e.g.
+`openai_compatible`) configured with `api.anthropic.com` as its base URL
+under another name spent on the same account without being reserved,
+recorded or refused. D2 now meters a candidate when its provider is named
+in `METERED_PROVIDERS` **or** when the hostname of its transport's base
+URL is in `METERED_HOSTS` (`api.anthropic.com`): one predicate,
+`is_metered_provider(name, host)` in `providers/budget.py`, serves both
+routes — the gateway's `is_metered(candidate, host)` over
+`resolved_host(provider)`, and the direct route's `_admit` over its own
+`base_url` host. The empty-base-URL fallback (`DEFAULT_HOST`, the price
+lookup key of a named metered provider) never meters a candidate by
+itself, so `claude_code` and every other subscription or local provider
+whose transport names no base URL stays unmetered (NG4). A host-metered
+candidate's rows land under the resolved host, so they use the
+`api.anthropic.com` price rows and the same `anthropic_spend` total. The
+Interface, the Tests table and AC12 carry it.
 
 ## Amendment (0.13, 2026-12-05): the guard also meters the Gemini gateway key
 
@@ -453,6 +491,8 @@ def budget_window(config: BudgetConfig, on: date) -> tuple[date, date | None]: .
 def budget_period_problem(period: str | None, since: str | None) -> str | None: ...  # project/config.py, the named refusal
 def resolve_budget_section(env: Mapping[str, str], section: BudgetSection | None = None) -> BudgetSection: ...  # project/config.py, D4/D10
 BUDGET_ENV_ONLY_VAR = "REPOACH_BUDGET_ENV_ONLY"   # project/config.py; "1": load_budget_config reads no repoach.toml (D10)
+METERED_HOSTS: frozenset[str] = frozenset({ANTHROPIC_HOST})   # 0.14, #340: API hosts metered under any provider name
+def is_metered_provider(name: str, host: str) -> bool: ...   # 0.14, D2: the one metering predicate, both routes
 
 class BudgetRefusedError(GatewayError):               # retryable = False; reason; state: BudgetState | None
     ...
@@ -482,6 +522,8 @@ def render_budget_line(state: BudgetState, *, warn_ratio: float = 0.8) -> str: .
 def key_kind(key: str) -> Literal["workspace", "user", "unknown"]: ...
 
 # src/repoach/llm_proxy/routing/budget_gate.py
+def resolved_host(provider: Any) -> str: ...   # 0.14: the transport base URL's hostname, "" when it names none
+def is_metered(candidate: ModelRef, host: str) -> bool: ...   # 0.14, D2: name in METERED_PROVIDERS or host in METERED_HOSTS
 def skip_for_budget(
     candidate: ModelRef, config: BudgetConfig, request: Any, *, host: str
 ) -> tuple[BudgetSkip | None, Reservation | None]: ...
@@ -587,6 +629,10 @@ estimated call by call, each admitted, each recorded from the real
 | `tests/integration/test_budget_exhausted_names_the_refusal.py::test_review_pr_dry_run_counts_the_metered_calls_and_the_tail[in_flight]` | 0.10: every reviewer's call reaches an upstream before any answers (a gated fake upstream), `BUDGET = "0.10"`: the held estimates refuse at least one call, which the tail serves and the fallback names | let a held estimate stop counting before its row lands; the old numbers (budget 1, 100 000 reported input tokens) make it red at metered 4, tail 0 |
 | `::test_review_pr_dry_run_counts_the_metered_calls_and_the_tail[one_at_a_time]` | 0.10: one reviewer at a time (`ReviewTeamOrchestrator(max_workers=1)`): the first recorded call (0.122 USD) passes the budget and `(metered, tail) == (1, 3)` | admit a call on the estimate alone, ignoring the recorded total |
 | `tests/unit/test_budget_window.py::test_budget_cmd_exits_2_on_unreadable_config` | D7: `repoach budget` under `REPOACH_BUDGET_PERIOD=monthly` with `REPOACH_BUDGET_SINCE` set exits 2, stderr starts `repoach: budget configuration invalid`, no traceback | remove the `except` of `budget_cmds.py:56-58` |
+| `tests/unit/test_budget_guard.py::test_is_metered_provider_meters_the_anthropic_host_under_any_name` | 0.14: the predicate meters `api.anthropic.com` under any name, keeps the named providers metered with an empty host, and meters neither another host nor an empty host | meter by name only, or meter any non-empty host |
+| `tests/unit/test_budget_guard.py::test_resolved_host_reads_the_transport_base_url_and_candidate_host_falls_back` | 0.14: `resolved_host` reads `_base_url`'s hostname (`""` when the transport names none), `candidate_host` falls back to `DEFAULT_HOST`, `is_metered` combines the two per candidate | drop the fallback, or read the provider config instead of the transport |
+| `tests/unit/test_budget_gate_dispatch.py::test_a_renamed_provider_at_the_anthropic_host_is_refused_when_the_budget_is_exhausted` | 0.14, #340: chain `openai_compatible/claude-opus-5-5` whose provider's base URL is `https://api.anthropic.com/v1`, budget 0.001: zero requests on it, the `claude_code` tail serves, `refusal == budget_exhausted`, `served_by == claude_code/opus`, one `budget_exhausted_fallback` log | meter by provider name only |
+| `::test_a_provider_at_another_host_is_dispatched_without_metering` | 0.14: the same chain with base URL `https://api.example.com` under a 0.001 budget is dispatched, holds no reservation and writes no spend row | meter by any base URL |
 | `tests/unit/test_budget_window.py::test_budget_cmd_prints_no_recent_calls` | D7: an empty table prints `recent: no metered call recorded` and no `recent: last` | remove `budget_cmds.py:76-78` |
 | `tests/unit/test_chain_status.py::test_chain_status_prints_budget_line_when_health_reports_it` | D7: a `/health` `budget.line` is printed as `  budget:  <line>` right after `  proxy: reachable` | remove `chain_status.py:161-163` |
 | `tests/unit/test_chain_status.py::test_chain_status_ignores_a_non_dict_budget` | D7: a string, a list, `{}` or `{"line": ""}` as `budget` prints no `budget:` line and the breaker lines still render | remove the `isinstance` check |
@@ -637,7 +683,7 @@ estimated call by call, each admitted, each recorded from the real
 - `get_proxy_service` is the composition root; `/health` builds the budget object in `routes.py`, like `credits`.
 - The registry reads the workspace id with `configured_env_value`, not through `Settings`.
 - The spend table lives in `breaker_probe_seed_db`; `REPOACH_BUDGET_DB_PATH` moves it.
-- Deferred: #344 (`METERING_EVENT`, refusal code names), #345 (walk accumulator), #346 (reserved events, `Decimal` parse).
+- Deferred: #344 (refusal code names), #345 (walk accumulator), #346 (reserved events, `Decimal` parse).
 
 ## Diagram
 ```mermaid
@@ -662,6 +708,7 @@ flowchart TD
 - [ ] AC8 (0.8): `pytest -q tests/unit/test_budget_gate_dispatch.py::test_a_turn_with_a_billed_failover_and_a_refused_hop_sums_the_cost_and_keeps_the_latest_budget tests/unit/test_budget_guard.py::test_direct_failed_call_billing_by_status tests/unit/test_budget_guard.py::test_a_direct_call_that_fails_after_it_was_sent_is_recorded_at_its_upper_bound tests/unit/test_budget_guard.py::test_a_direct_call_the_upstream_refused_is_not_recorded "tests/unit/test_ci_review.py::TestInProcessProviders::test_gateway_env_forwards_budget_vars_and_env_only"` → green. These characterise shipped behaviour: each is red under the mutation its Tests row names.
 - [ ] AC9 (0.9): `pytest -q tests/unit/test_budget_guard.py::test_request_prompt_tokens_counts_system_messages_and_tools tests/unit/test_budget_guard.py::test_request_max_tokens_falls_back_to_the_default tests/unit/test_budget_guard.py::test_estimator_name_states_the_shipped_rule tests/unit/test_budget_guard.py::test_the_estimator_rule_has_one_home tests/unit/test_budget_guard.py::test_record_upper_bound_takes_the_reported_counts_over_the_bound tests/unit/test_budget_guard.py::test_failed_call_is_billed_by_status tests/unit/test_budget_guard.py::test_direct_failed_call_billing_by_status tests/unit/test_budget_gate_dispatch.py::test_upstream_4xx_releases_hold_but_5xx_and_output_cap_record_upper_bound tests/unit/test_budget_gate_dispatch.py::test_a_refused_status_from_the_real_transport_books_nothing tests/unit/test_budget_gate_dispatch.py::test_a_refused_budget_retry_books_only_the_first_call tests/unit/test_budget_gate_dispatch.py::test_the_budget_retry_reuses_the_provider_the_walk_resolved` → green. Today (`1081cd2`): the in-band 400 case of the walk books an upper-bound row and the 402 case of the direct route books one too; `grep -rn "/ 3.2" src/repoach --include=*.py` also finds `llm_proxy/routing/budget_gate.py`.
 - [ ] AC10 (0.10): `pytest -q tests/integration/test_budget_exhausted_names_the_refusal.py tests/unit/test_budget_window.py::test_budget_cmd_exits_2_on_unreadable_config tests/unit/test_budget_window.py::test_budget_cmd_prints_no_recent_calls tests/unit/test_chain_status.py::test_chain_status_prints_budget_line_when_health_reports_it tests/unit/test_chain_status.py::test_chain_status_ignores_a_non_dict_budget tests/unit/test_budget_gate_dispatch.py::test_each_refusal_under_refuse_reaches_the_client_as_its_named_error` → green, every test of the integration file under both schedules (`in_flight`, `one_at_a_time`). Today (`c8b2d85`): CI on Python 3.11 failed `test_review_pr_dry_run_counts_the_metered_calls_and_the_tail` at metered 4, tail 0, which the `in_flight` schedule makes deterministic under the old numbers.
+- [ ] AC12 (2026-12-06): `pytest -q tests/unit/test_budget_guard.py tests/unit/test_budget_gate_dispatch.py` → green, including the four 0.14 selectors of the Tests table. Today (0.13): `test_a_renamed_provider_at_the_anthropic_host_is_refused_when_the_budget_is_exhausted` fails, since `openai_compatible/*` pointed at `api.anthropic.com` is not metered by name.
 - [ ] AC11 (0.11): `pytest -q tests/unit/test_budget_gate_dispatch.py::test_an_unbootable_provider_is_skipped_by_name_and_the_next_hop_serves tests/unit/test_budget_gate_dispatch.py::test_a_chain_with_no_bootable_provider_fails_naming_every_skipped_cause tests/unit/test_budget_gate_dispatch.py::test_an_unbootable_provider_message_is_scrubbed_from_the_log_and_kept_out_of_the_body tests/unit/test_anthropic_key_kind.py` → green (the third selector, 0.12). Today (`40a69fe`): the first answers 503 (`ANTHROPIC_API_KEY is not set`) with the tail never called, and `test_user_level_key_without_workspace_id_is_sent_without_the_header_and_doctor_warns` fails on the `ProviderConfigError` of the direct route.
 
 ## Open Questions

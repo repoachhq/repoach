@@ -76,7 +76,14 @@ class _StubReviewer:
 
 
 class _StubGitHubForge(GitHubForge):
-    """Capture archive bodies; returns canned diff."""
+    """Capture archive bodies; returns canned diff.
+
+    ``base_ref_name`` empty answers no ``gh pr view``: the review then
+    knows no base and leaves the archive unwritten (SP-REVIEW-ROUND-BUDGET
+    0.5 D2b).
+    """
+
+    base_ref_name = ""
 
     def __init__(self) -> None:
         super().__init__(
@@ -97,6 +104,9 @@ class _StubGitHubForge(GitHubForge):
             return GhResult(0, "[[]]", "", argv=args)
         if args[:2] == ["pr", "view"] and args[-1] == "state":
             return GhResult(0, json.dumps({"state": "OPEN"}), "", argv=args)
+        if args[:2] == ["pr", "view"] and self.base_ref_name:
+            view = {"headRefName": "feat/x", "baseRefName": self.base_ref_name, "state": "OPEN"}
+            return GhResult(0, json.dumps(view), "", argv=args)
         return GhResult(1, "", "not stubbed", argv=args)
 
     def _post_or_patch(self, pr_number: int, body: str, existing: int | None) -> GhResult:
@@ -248,6 +258,7 @@ def test_fetch_dialogue_returns_entries_in_chronological_order(
     assert [e.payload["i"] for e in entries] == [0, 1, 2]
 
 
+@pytest.mark.usefixtures("base_resolves")
 def test_archive_comment_renders_dialogue_section_when_db_has_rows(
     db_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -263,6 +274,7 @@ def test_archive_comment_renders_dialogue_section_when_db_has_rows(
             lambda r=role, **_kw: _StubReviewer([_outcome(r, ReviewVerdict.APPROVE)]),
         )
     gh = _StubGitHubForge()
+    gh.base_ref_name = "develop"
     orch = ReviewTeamOrchestrator(forge=gh, db_path=db_path, post_to_github=True)
     orch.review_pr(pr_number=45)
     assert gh.archive_calls, "archive comment should be upserted"

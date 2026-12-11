@@ -11,7 +11,7 @@ owns:
   code: [tests/unit/test_gate_merged_mr.py]
   resources: []
 
-depends_on: [SP-UNIVERSAL-FORGE, SP-CLI-STDOUT-ONE-JSON]
+depends_on: [SP-UNIVERSAL-FORGE, SP-CLI-STDOUT-ONE-JSON, SP-FORK-FREEZE-GITHUB-DIR]
 provides_to: []
 
 constraints: {}

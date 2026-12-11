@@ -99,6 +99,7 @@ WRITE_METHODS = frozenset(
     {
         "post_comment",
         "post_review",
+        "dismiss_review",
         "reply",
         "upsert_marked_comment",
         "merge",

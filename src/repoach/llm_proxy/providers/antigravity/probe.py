@@ -16,6 +16,7 @@ import tempfile
 
 from loguru import logger
 
+from repoach.llm_proxy.providers.antigravity.measure import clip_agy_text
 from repoach.llm_proxy.providers.cli_common import send_signal
 from repoach.llm_proxy.providers.exceptions import ProviderError
 
@@ -130,6 +131,9 @@ AGY_VERSION_PROBE_TIMEOUT_S = 15.0
 
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
+_VERSION_TEXT_MAX_CHARS = 200
+"""Cap of the unreadable ``--version`` output quoted in the refusal."""
+
 
 class AgyVersionError(ProviderError):
     """``agy --version`` failed, timed out, printed no ``X.Y.Z``, or is below the floor."""
@@ -151,7 +155,8 @@ def agy_version_problem(output: str) -> str | None:
     """Return why ``agy --version`` output is unusable, or None when it is accepted."""
     version = parse_agy_version(output)
     if version is None:
-        return f"agy --version printed no X.Y.Z: {output.strip()[:200]!r}"
+        shown = clip_agy_text(output.strip(), _VERSION_TEXT_MAX_CHARS)
+        return f"agy --version printed no X.Y.Z: {shown!r}"
     if version < AGY_MIN_VERSION:
         floor = ".".join(str(part) for part in AGY_MIN_VERSION)
         found = ".".join(str(part) for part in version)

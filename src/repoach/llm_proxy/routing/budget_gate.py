@@ -3,7 +3,8 @@
 The chain walk (:meth:`~repoach.llm_proxy.api.services.ClaudeProxyService._stream_with_failover`)
 asks :func:`skip_for_budget` about every candidate before it dispatches
 one, next to the rate-limit skip of SP-FAILOVER-SKIPS-BLOCKED-PROVIDER:
-a candidate of a metered provider (``anthropic/*``) whose estimate would
+a candidate of a metered provider (``anthropic/*``, or any provider whose
+resolved host is the Anthropic API host, amendment 0.14) whose estimate would
 pass the budget, whose model has no price row, or whose spend table
 cannot be read is skipped with zero dispatch cost and a named reason.
 What happens next is ``[budget].on_exhausted``: the next hop of the
@@ -39,11 +40,10 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
 from repoach.core.paths import project_root
-from repoach.llm_proxy.api.models.agent_v1 import METERING_EVENT
+from repoach.llm_proxy.metering import METERING_EVENT
 from repoach.llm_proxy.providers.anthropic_messages import ANTHROPIC_DEFAULT_MAX_TOKENS
 from repoach.llm_proxy.routing.refs import ModelRef
 from repoach.providers.budget import (
-    METERED_PROVIDERS,
     REFUSAL_LEDGER_UNWRITABLE,
     BudgetConfig,
     BudgetRefusedError,
@@ -52,6 +52,7 @@ from repoach.providers.budget import (
     admit,
     failed_call_is_billed,
     fallback_sentence,
+    is_metered_provider,
     load_budget_config,
     price_spend,
     record_spend,
@@ -89,9 +90,24 @@ class BudgetSkip(BaseModel):
     state: BudgetState | None = None
 
 
-def is_metered(candidate: ModelRef) -> bool:
-    """True for a candidate of a provider the guard meters (``anthropic``)."""
-    return candidate.provider_id in METERED_PROVIDERS
+def resolved_host(provider: Any) -> str:
+    """The hostname a provider's transport posts to; ``""`` when it names no base URL."""
+    base_url = str(getattr(provider, "_base_url", "") or "")
+    if not base_url:
+        return ""
+    return urlparse(base_url).hostname or ""
+
+
+def is_metered(candidate: ModelRef, host: str) -> bool:
+    """True for a candidate the guard meters (D2, amendment 0.14).
+
+    A provider named in :data:`~repoach.providers.budget.METERED_PROVIDERS`
+    is metered whatever its host; any other candidate is metered when its
+    resolved ``host`` is a metered host, so a generic provider pointed at
+    ``api.anthropic.com`` under another name is refused like
+    ``anthropic/*``. An empty host never meters by itself.
+    """
+    return is_metered_provider(candidate.provider_id, host)
 
 
 def gateway_budget_config(state_db: str) -> BudgetConfig:
@@ -104,11 +120,8 @@ def gateway_budget_config(state_db: str) -> BudgetConfig:
 
 
 def candidate_host(provider: Any) -> str:
-    """Return the API host a provider's transport posts to (the price lookup key)."""
-    base_url = str(getattr(provider, "_base_url", "") or "")
-    if not base_url:
-        return DEFAULT_HOST
-    return urlparse(base_url).hostname or ""
+    """Return the API host a metered provider's transport posts to (the price lookup key)."""
+    return resolved_host(provider) or DEFAULT_HOST
 
 
 def skip_for_budget(
@@ -133,7 +146,7 @@ def skip_for_budget(
         (``budget_exhausted``, ``unpriced_model``, ``budget_ledger_unwritable``)
         with its figures.
     """
-    if not is_metered(candidate):
+    if not is_metered(candidate, host):
         return None, None
     max_tokens = request_max_tokens(request, default=ANTHROPIC_DEFAULT_MAX_TOKENS)
     try:
@@ -433,7 +446,7 @@ class BudgetDispatchGuard:
             one; a budget configuration that cannot be read refuses
             (``budget_ledger_unwritable``) under the default ``next_hop``.
         """
-        if not is_metered(candidate):
+        if not is_metered(candidate, resolved_host(provider)):
             return None, None
         try:
             config = gateway_budget_config(self._state_db)
@@ -481,7 +494,7 @@ class BudgetDispatchGuard:
         ``repoach_metering`` event names what actually served.
         """
         for index, (candidate, provider) in enumerate(candidates):
-            if not is_metered(candidate):
+            if not is_metered(candidate, resolved_host(provider)):
                 continue
             try:
                 config = gateway_budget_config(self._state_db)
@@ -505,7 +518,7 @@ class BudgetDispatchGuard:
                 later = [
                     f"{ref.provider_id}/{ref.model}"
                     for ref, _provider in candidates[index + 1 :]
-                    if not is_metered(ref)
+                    if not is_metered(ref, resolved_host(_provider))
                 ]
                 if config.on_exhausted == "refuse" or not later:
                     return {
@@ -594,5 +607,6 @@ __all__ = [
     "metering_event",
     "record_incomplete",
     "record_metered",
+    "resolved_host",
     "skip_for_budget",
 ]

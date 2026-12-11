@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from repoach.forge import Diff, PullRequest
+from repoach.forge import Comment, Diff, PullRequest
 from repoach.review import coder_loop
 from repoach.review.coder_findings import run_coder_fix_from_findings
 from repoach.review.findings import (
@@ -66,11 +66,17 @@ class _ScriptedGh:
             head_ref=self._head or "",
             state="open",
             head_sha="shaHEAD",
+            is_cross_repository=False,
         )
 
     def diff(self, number: int) -> Diff:
         del number
         return Diff(text="diff")
+
+    def conversation_comments(self, number: int) -> list[Comment]:
+        """No archive comment on the PR yet (SP-REVIEW-ROUND-BUDGET reads them)."""
+        del number
+        return []
 
 
 class _FakeCoder:
@@ -89,6 +95,10 @@ def _seed_repo(tmp_path: Path) -> tuple[Path, Path]:
     work = tmp_path / "work"
     _run_git(["clone", "-q", str(origin), str(work)], tmp_path)
     _run_git(["checkout", "-q", "-b", "develop"], work)
+    # CI runners have no global git identity; the coder fix commits as the
+    # configured identity, so the test repo must carry one locally.
+    _run_git(["config", "user.email", "t@t"], work)
+    _run_git(["config", "user.name", "t"], work)
     (work / "readme.txt").write_text("seed\n", encoding="utf-8")
     _run_git(["add", "readme.txt"], work)
     _run_git(

@@ -54,10 +54,9 @@ from repoach.llm_proxy.providers.claude_code.usage_limit import (
     hold_sentence,
     is_usage_limit,
     parse_usage_limit,
-    status_line,
 )
 from repoach.llm_proxy.providers.exceptions import ProviderError, SubscriptionLimitError
-from repoach.llm_proxy.routing import get_breaker, reset_breaker
+from repoach.llm_proxy.routing import get_breaker, reset_breaker, status_line
 from repoach.llm_proxy.routing.breaker import SUBSCRIPTION_EXHAUSTED, wall_clock
 from repoach.llm_proxy.routing.refs import ModelRef
 from repoach.project.config import (
@@ -683,6 +682,10 @@ def test_direct_provider_raises_not_retryable(
     monkeypatch.delenv("REPOACH_LLM_PROXY_BASE_URL", raising=False)
     monkeypatch.setenv("REPOACH_PROVIDER", "claude_code")
     monkeypatch.setenv("REPOACH_TRANSPORT_RETRY_WINDOW_S", "300")
+    from tests.provider_fakes import write_fake_claude
+
+    cli, _ = write_fake_claude(tmp_path / "bin")
+    monkeypatch.setenv("REPOACH_CLAUDE_CODE_CLI_PATH", str(cli))
     monkeypatch.setattr(
         "repoach.agent_engine.agent_loop.configured_transport_window_s",
         configured_transport_window_s,

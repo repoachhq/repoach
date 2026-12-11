@@ -149,6 +149,7 @@ def render_ledger_report(
     generated_lines: list[str] | None = None,
     owner_lines: list[str] | None = None,
     thread_lines: list[str] | None = None,
+    round_budget_lines: list[str] | None = None,
 ) -> str:
     """Render the sticky archive report from the ledger and merge facts.
 
@@ -176,6 +177,10 @@ def render_ledger_report(
             recorded finding thread seen resolved on the forge, rendered
             as a ``## Closed threads`` section, fenced because the login
             comes from the forge (SP-FINDING-THREAD-IDS); omitted when empty.
+        round_budget_lines: The round budget's lines, given when it is
+            exhausted or counted from the ledger alone (no bot identity),
+            rendered as a ``## Round budget`` section
+            (SP-REVIEW-ROUND-BUDGET D6, D9); omitted when empty.
 
     Returns:
         The full markdown body for the sticky archive comment.
@@ -201,6 +206,8 @@ def render_ledger_report(
                 "",
             ]
         )
+    if round_budget_lines:
+        parts.extend(["## Round budget", "", *round_budget_lines, ""])
     if generated_lines:
         parts.extend(["## Generated artefacts", "", fenced(generated_lines), ""])
     if owner_lines:

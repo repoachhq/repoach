@@ -28,6 +28,9 @@ from tests.unit.test_provider_select import PROVIDER_ENV
 from tests.unit.test_review_team import _StubGitHubForge
 from tests.unit.test_universal_install import _repo
 
+pytestmark = pytest.mark.usefixtures("base_resolves")
+"""These tests run on a fake clone; ``base_resolves`` (``tests/conftest.py``) lets the base resolve."""
+
 MEMORY_SWITCHES = (
     "REPOACH_REVIEW_MEMORY_ENABLED",
     "REPOACH_BUILDER_MEMORY_ENABLED",

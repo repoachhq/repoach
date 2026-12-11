@@ -81,7 +81,10 @@ class _FakeTeam:
     finding_posts: int = 0
     threads_closed: list[dict[str, object]] = field(default_factory=list)
     thread_lines: list[str] = field(default_factory=list)
+    repost_skipped: list[dict[str, object]] = field(default_factory=list)
+    repost_lines: list[str] = field(default_factory=list)
     nit_digest: NitDigest | None = None
+    round_budget: Any = None
     nits_json = TeamOutcome.nits_json
 
 
@@ -104,6 +107,7 @@ _REQUIRED_TOP_LEVEL = {
     "owner_commands",
     "finding_posts",
     "threads_closed",
+    "repost_skipped",
 }
 
 _REQUIRED_REVIEW_ENTRY = {

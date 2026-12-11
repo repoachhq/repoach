@@ -1,17 +1,17 @@
 ---
 id: SP-PROVIDER-ANTIGRAVITY-CLI
 title: Antigravity CLI (agy) subprocess transport for the LLM proxy
-version: 0.4.4
+version: 0.4.5
 status: approved
 author: agent
 created: 2026-11-09
-updated: 2026-12-04
+updated: 2026-12-06
 
 owns:
   code: [src/repoach/llm_proxy/providers/antigravity/__init__.py, src/repoach/llm_proxy/providers/antigravity/client.py, src/repoach/llm_proxy/providers/antigravity/framing.py, src/repoach/llm_proxy/providers/antigravity/probe.py, src/repoach/llm_proxy/providers/antigravity/workdir.py, tests/unit/test_antigravity_cli_provider.py]
   resources: [format:antigravity-cli-json]
 
-depends_on: [SP-CHAINS-THINKING-CLASS, SP-PROXY-FIRST-BYTE-DEADLINE, SP-PROVIDER-INIT-DEDUP, SP-REVIEW-SURVIVES-TRANSPORT-FAILURES, SP-SECRET-ENV-UNIFY, SP-DEVAGENT-LOOP]
+depends_on: [SP-AGY-FAILURE-MEASUREMENT, SP-CHAINS-THINKING-CLASS, SP-PROXY-FIRST-BYTE-DEADLINE, SP-PROVIDER-INIT-DEDUP, SP-REVIEW-SURVIVES-TRANSPORT-FAILURES, SP-SECRET-ENV-UNIFY, SP-DEVAGENT-LOOP]
 provides_to: []
 
 constraints:
@@ -28,6 +28,7 @@ constraints:
 
 ## Changelog
 
+- v0.4.5 (2026-12-06): `depends_on` gains `SP-AGY-FAILURE-MEASUREMENT`; `client.py` imports `measure.py` for structured failure output measurement (issue #359 instrumentation), and `probe.py` imports it too (`clip_agy_text`). The measurement logs one structured line per non-zero exit, missing result event or non-`SUCCESS` status (SP-AGY-FAILURE-MEASUREMENT G3) and attaches it to the raised `ProviderError`. Error text changes: `agy` text quoted in error messages is redacted, and stream events are dropped from the stdout fallback. D2 mapping (error classes) unchanged. NG5 now points at `SP-AGY-FAILURE-MEASUREMENT` as the measurement spec.
 - v0.4.4 (2026-12-04): split ``client.py`` into sibling modules (``framing.py`` for prompt flattening and per-turn nonce delimiters G12/D11, and ``probe.py`` for version parsing and problem checks). Pure refactor; no behaviour change. Updated ``owns.code`` (#360).
 - v0.4.3 (2026-12-04): the group-kill runner bounds its post-kill pipe drain (`KILL_DRAIN_TIMEOUT_S`, PR #361 review round 4); no AC tick changed.
 - v0.4.2 (2026-12-04): new `probe.py` exports the synchronous preflight helpers `run_agy_version_probe(cli, *, timeout_s)` and `run_in_own_session(argv, *, env, cwd, timeout_s)` for `SP-DIRECT-ANTIGRAVITY-ROUTE` (they moved from `providers/select.py`, PR #361 review round 3). The transport (`client.py`, async `_probe_version`) is unchanged; no AC tick changed.
@@ -120,7 +121,7 @@ pages were read through a summarising fetch, not verbatim.
 - NG2: Multi-turn MCP inner-loop execution inside `agy` is out of scope; this spec provides the stateless one-shot + `<tool_use>` emulation transport matching `ClaudeCodeProvider`.
 - NG3: The user's own global hooks still run (F7: `PreInvocation` fired). They are code the user installed and chose to run on every `agy` session; with no tool available there is no tool call for a `PreToolUse` hook to approve. Disabling the user's hooks is not this transport's call.
 - NG4: Billing mode is not detected. `antigravity` carries the `subscription` capability and the direct route records it unpriced (`SUBSCRIPTION_PROVIDERS`, `prices.py:51`, `SP-DIRECT-ANTIGRAVITY-ROUTE`), including when `agy` runs with `modelProvider: "gemini"` and `GEMINI_API_KEY`, which bills the metered Gemini API. repoach cannot see which auth mode `agy` used. The same `GEMINI_API_KEY` also serves the gateway `gemini/*` hops (#355): setting it for those hands it to every `agy` turn too (D3).
-- NG5: Quota exhaustion and unauthenticated turns are not given a named error (no `SubscriptionLimitError`, no provider-scoped account fault) until their text is measured (D2). The measurement is deferred to issue #359: the `agy` text for an exhausted quota and for an unauthenticated turn is not measured (no spare account state to exhaust on this machine, 2026-12-03), and D2's plain `ProviderError` is the safe default meanwhile. Documented so far: in a non-interactive environment an unauthenticated `agy` exits with the error `authentication required` instead of waiting for a login; the doc gives neither the exit code nor the `status` (doc: https://antigravity.google/docs/cli/headless.md; the quote comes from the 2026-12-03 cross-check, the page was not re-fetched verbatim). That text is the candidate pattern for a named auth error, pending measurement. A locked keyring prints `Error: failed to retrieve token: secret keyring is locked` (doc: https://antigravity.google/docs/cli/troubleshooting/). No quota-exhaustion text is documented (five-hour and weekly limits only), so the quota half can only be settled by measurement. Once measured, a follow-up spec may map it to a named, provider-scoped error.
+- NG5: Quota exhaustion and unauthenticated turns are not given a named error (no `SubscriptionLimitError`, no provider-scoped account fault) until their text is measured (D2). The measurement is deferred to issue #359: the `agy` text for an exhausted quota and for an unauthenticated turn is not measured (no spare account state to exhaust on this machine, 2026-12-03), and D2's plain `ProviderError` is the safe default meanwhile. Documented so far: in a non-interactive environment an unauthenticated `agy` exits with the error `authentication required` instead of waiting for a login; the doc gives neither the exit code nor the `status` (doc: https://antigravity.google/docs/cli/headless.md; the quote comes from the 2026-12-03 cross-check, the page was not re-fetched verbatim). That text is the candidate pattern for a named auth error, pending measurement. A locked keyring prints `Error: failed to retrieve token: secret keyring is locked` (doc: https://antigravity.google/docs/cli/troubleshooting/). No quota-exhaustion text is documented (five-hour and weekly limits only), so the quota half can only be settled by measurement. The in-code capture of that text is specified by `SP-AGY-FAILURE-MEASUREMENT`. Once measured, a follow-up spec may map it to a named, provider-scoped error.
 - NG6: No thinking classification for `antigravity/` models (`THINKING_CLASSIFICATION` is left untouched, D4): the class of each family via `agy` is unmeasured.
 - NG7: No `--effort` or other reasoning flag (D5).
 - NG8: `cli_common.py` and `claude_code/` are not changed by this spec (F11-F13). Anything that must move there is a separate refactor PR/spec.

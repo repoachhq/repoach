@@ -19,11 +19,12 @@ from types import SimpleNamespace
 
 from repoach.review.findings import init_findings_schema, record_review_integrity
 from repoach.review.governed_spec import load_governed_spec_at_ref
-from repoach.review.merge_gate import compute_merge_decision, summarise_ledger_facts
+from repoach.review.merge_gate import ForkContext, compute_merge_decision, summarise_ledger_facts
 from repoach.review.orchestrator import ReviewTeamOrchestrator
 from repoach.review.spec_gate import (
     coverage_of_selectors,
     draft_scope,
+    draft_scope_at_head,
     fetch_spec_coverage,
     init_spec_coverage_schema,
     record_spec_coverage,
@@ -108,7 +109,9 @@ def _gate(repo: Path, tmp_path: Path, changed: list[str]) -> tuple[object, objec
     init_findings_schema(db)
     record_review_integrity(db, pr_number=7, head_sha=_HEAD, n_reviewers=4, n_unparsed=0)
     record_spec_coverage(db, pr_number=7, head_sha=_HEAD, coverage=coverage)
-    facts = no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=_HEAD))
+    facts = no_open_threads(
+        summarise_ledger_facts(db, pr_number=7, head_sha=_HEAD, fork_context=ForkContext.SAME_REPO)
+    )
     return facts, compute_merge_decision(facts)
 
 
@@ -211,8 +214,9 @@ def test_unreadable_base_ref_withholds_the_exemption(tmp_path: Path) -> None:
 
 
 def test_draft_selector_in_an_existing_file_stays_missing(tmp_path: Path) -> None:
-    (tmp_path / "tests/unit").mkdir(parents=True)
-    (tmp_path / "tests/unit/test_drafty.py").write_text(
+    repo = _repo(tmp_path, base_status=None, head_status="draft")
+    (repo / "tests/unit").mkdir(parents=True)
+    (repo / "tests/unit/test_drafty.py").write_text(
         "def test_first():\n    assert 1 == 1\n", encoding="utf-8"
     )
     scope = draft_scope(
@@ -223,11 +227,12 @@ def test_draft_selector_in_an_existing_file_stays_missing(tmp_path: Path) -> Non
         spec_path=_SPEC_PATH,
     )
     coverage = coverage_of_selectors(
-        tmp_path, spec_id="SP-DRAFTY", selectors=_SELECTORS, draft=scope
+        repo, spec_id="SP-DRAFTY", selectors=_SELECTORS, draft=scope, base_ref="develop"
     )
     assert coverage.missing == [_SELECTORS[1]]
     assert coverage.planned == []
     assert coverage.n_present == 1
+    assert coverage.draft_refusals == []
     assert coverage.covered is False
 
 
@@ -266,3 +271,215 @@ def test_ledger_round_trips_planned_and_adds_columns_to_an_old_table(tmp_path: P
     assert old.planned == [] and old.draft_refusals == [] and old.covered is True
     assert new.draft_refusals == list(scope.refusals)
     assert len(new.draft_refusals) == 2
+
+
+def test_draft_scope_undeclared_skips_only_the_code_outside_docs_refusal(tmp_path: Path) -> None:
+    undeclared_code = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert undeclared_code is not None
+    assert undeclared_code.allows_planned is True
+    assert undeclared_code.refusals == ()
+
+    declared_code = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=True,
+    )
+    assert declared_code is not None
+    assert declared_code.allows_planned is False
+    assert any("touches code outside docs" in refusal for refusal in declared_code.refusals)
+
+    approved_at_base = draft_scope(
+        head_status="draft",
+        base_status="approved",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert approved_at_base is not None
+    assert approved_at_base.allows_planned is False
+    assert len(approved_at_base.refusals) == 1
+    assert "'approved' at base" in approved_at_base.refusals[0]
+
+    owned_in_docs_path = "docs/prompts/drafty.md"
+    owned_in_docs = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED, owned_in_docs_path),
+        changed_files=[_OWNED, owned_in_docs_path],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert owned_in_docs is not None
+    assert owned_in_docs.allows_planned is False
+    assert owned_in_docs.refusals == (
+        f"draft spec PR touches owned code ({owned_in_docs_path}): "
+        "its acceptance selectors must be present",
+    )
+
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    unreadable_scope, _ = draft_scope_at_head(
+        repo,
+        "SP-DRAFTY",
+        base_ref="no-such-branch",
+        changed_files=[_OWNED],
+        declared=False,
+    )
+    assert unreadable_scope is not None
+    assert unreadable_scope.allows_planned is False
+    assert len(unreadable_scope.refusals) == 1
+    assert "unreadable" in unreadable_scope.refusals[0]
+
+    approved_head = draft_scope(
+        head_status="approved",
+        base_status="approved",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert approved_head is None
+
+
+def test_coverage_of_selectors_fails_closed_when_base_unreadable_for_planned(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    delivered_file = "tests/unit/test_delivered.py"
+    delivered_selector = f"{delivered_file}::test_ok"
+    absent_selector = "tests/unit/test_never_delivered.py"
+    _git(repo, "checkout", "-q", "develop")
+    (repo / "tests/unit").mkdir(parents=True, exist_ok=True)
+    (repo / delivered_file).write_text(
+        "def test_ok() -> None:\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "deliver test at base")
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "develop"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    _git(repo, "checkout", "-q", "docs/sp-drafty")
+    (repo / delivered_file).unlink(missing_ok=True)
+
+    undeclared = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert undeclared is not None
+
+    missing_base = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[delivered_selector, absent_selector],
+        draft=undeclared,
+    )
+    assert missing_base.covered is False
+    assert missing_base.planned == []
+    assert missing_base.missing == [delivered_selector, absent_selector]
+    assert any("fail closed" in refusal for refusal in missing_base.draft_refusals)
+
+    unreadable_base = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[delivered_selector, absent_selector],
+        draft=undeclared,
+        base_ref="no-such-branch",
+    )
+    assert unreadable_base.covered is False
+    assert unreadable_base.planned == []
+    assert unreadable_base.missing == [delivered_selector, absent_selector]
+    assert any("no-such-branch" in refusal for refusal in unreadable_base.draft_refusals)
+
+    at_base_sha = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[delivered_selector, absent_selector],
+        draft=undeclared,
+        base_ref=base_sha,
+    )
+    assert at_base_sha.covered is False
+    assert at_base_sha.missing == [delivered_selector]
+    assert at_base_sha.planned == [absent_selector]
+    assert at_base_sha.draft_refusals == []
+
+
+def test_coverage_of_selectors_fails_closed_when_base_unreadable_and_all_selectors_present(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    present_file = "tests/unit/test_delivered.py"
+    present_selector = f"{present_file}::test_ok"
+    (repo / "tests/unit").mkdir(parents=True, exist_ok=True)
+    (repo / present_file).write_text(
+        "def test_ok() -> None:\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    undeclared = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(_OWNED,),
+        changed_files=[_OWNED],
+        spec_path=_SPEC_PATH,
+        declared=False,
+    )
+    assert undeclared is not None
+
+    coverage = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[present_selector],
+        draft=undeclared,
+        base_ref="no-such-branch",
+    )
+
+    assert coverage.covered is False
+    assert coverage.n_present == 1
+    assert coverage.missing == []
+    assert coverage.planned == []
+    assert any(
+        "no-such-branch" in refusal and "fail closed" in refusal
+        for refusal in coverage.draft_refusals
+    )
+
+
+def test_coverage_of_selectors_fails_closed_for_declared_draft_without_base_ref(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path, base_status="draft", head_status="draft")
+    absent_selector = "tests/unit/test_never_delivered.py::test_x"
+    declared = draft_scope(
+        head_status="draft",
+        base_status="draft",
+        owns_code=(),
+        changed_files=[_SPEC_PATH],
+        spec_path=_SPEC_PATH,
+        declared=True,
+    )
+    assert declared is not None
+    assert declared.allows_planned is True
+    assert declared.base_ref is None
+
+    coverage = coverage_of_selectors(
+        repo,
+        spec_id="SP-DRAFTY",
+        selectors=[absent_selector],
+        draft=declared,
+    )
+
+    assert coverage.covered is False
+    assert coverage.planned == []
+    assert coverage.missing == [absent_selector]
+    assert any("fail closed" in refusal for refusal in coverage.draft_refusals)

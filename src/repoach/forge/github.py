@@ -36,7 +36,7 @@ from ..core.config import get_settings
 from ..core.logging import get_logger
 from .protocol import (
     ARCHIVE_MARKER,
-    MERGE_ATTEMPTS_MARKER,
+    MERGE_IDENTITY_ROLE,
     BranchProtection,
     CheckRun,
     CheckStatus,
@@ -62,6 +62,7 @@ from .protocol import (
     edited_since,
     maintainer_candidate,
     marked_body,
+    marker_author,
     trusted,
     unnumbered_write,
     write_barrier,
@@ -347,6 +348,26 @@ def _json_id(stdout: str) -> int | None:
         return None
 
 
+def _json_author(stdout: str) -> str:
+    """Extract the top-level ``user.login`` of a ``gh api`` JSON response.
+
+    The login is the account the forge attributes the created object
+    to, which the credential determines (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS
+    D10). Tolerant of empty / non-JSON output like :func:`_json_id`.
+
+    Returns:
+        The login, ``""`` when the response carries none.
+    """
+    if not stdout:
+        return ""
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        _log.debug("forge.github.author_json_decode_failed", error=str(exc)[:120])
+        return ""
+    return comment_author_login(data) or ""
+
+
 def _int_or_none(value: object) -> int | None:
     """Return ``value`` as an int when it is one (bools excluded), else ``None``."""
     if isinstance(value, int) and not isinstance(value, bool):
@@ -480,16 +501,28 @@ def comment_from_github(payload: dict[str, object]) -> Comment:
     )
 
 
+def _cross_repository_from_github(payload: dict[str, object]) -> bool | None:
+    """Return strict boolean ``isCrossRepository``, or ``None`` when absent or malformed."""
+    raw = payload.get("isCrossRepository")
+    return raw if isinstance(raw, bool) else None
+
+
 def pull_request_from_github(payload: dict[str, object], *, number: int) -> PullRequest:
     """Normalise a ``gh pr view/list --json`` payload into a :class:`PullRequest`.
 
-    Missing fields default to empty values — the historical callers
+    Missing text fields default to empty values — the historical callers
     read every field with ``.get(...) or ""`` and keep doing so here.
+    ``isCrossRepository`` is never coerced with ``bool(...)``: only an
+    exact JSON boolean produces ``True`` or ``False``, while absent,
+    ``null``, or non-boolean values preserve uncertainty as
+    ``is_cross_repository=None`` and ``provenance_known=False`` so
+    fail-closed guards refuse them (SP-FORK-NO-AUTOFIX-OR-BOT-MERGE).
     """
     author = payload.get("author")
     login = author.get("login") if isinstance(author, dict) else None
     raw_state = str(payload.get("state") or "OPEN").upper()
     raw_number = _int_or_none(payload.get("number"))
+    cross_repo = _cross_repository_from_github(payload)
     return PullRequest(
         number=raw_number if raw_number is not None else number,
         title=str(payload.get("title") or ""),
@@ -501,6 +534,7 @@ def pull_request_from_github(payload: dict[str, object], *, number: int) -> Pull
         base_ref=str(payload.get("baseRefName") or ""),
         url=str(payload.get("url") or ""),
         draft=bool(payload.get("isDraft")),
+        is_cross_repository=cross_repo,
     )
 
 
@@ -564,10 +598,10 @@ class GitHubForge:
         cwd: Path | None = None,
         gh_path: str | None = None,
         timeout_s: int = 60,
-        bot_login: str | None = None,
+        bot_login: str = "",
         read_only: bool = False,
         refusal: WriteRefusal = WriteRefusal.POSTING_DISABLED,
-        merge_login: str | None = None,
+        merge_login: str = "",
     ) -> None:
         """Initialise the wrapper.
 
@@ -579,24 +613,28 @@ class GitHubForge:
             timeout_s: Per-call timeout.
             bot_login: The GitHub login trust-bearing markers must be
                 authored by to be honoured (SP-EVIDENCE-SENTINEL-AUTHOR).
-                Defaults to :attr:`~repoach.core.config.Settings.review_bot_login`
-                when omitted, so production call sites need no change.
+                Injected by the caller — the factory
+                :func:`repoach.forge.select.select_forge` resolves it —
+                because this constructor never reads global settings.
+                Empty trusts no marker, ``merge_login`` included
+                (fail-closed).
             read_only: Refuse every write from the start
                 (SP-DRY-RUN-NEVER-POSTS); :attr:`barrier` can also be
                 closed later.
             refusal: The reason a ``read_only`` handle names.
-            merge_login: The merge identity's login, trusted beside
-                ``bot_login`` for :data:`~repoach.forge.protocol.MERGE_ATTEMPTS_MARKER`
-                only (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). Defaults
-                to :attr:`~repoach.core.config.Settings.merge_actor`; empty
-                trusts nobody new.
+            merge_login: The merge identity's login, injected beside
+                ``bot_login``; trusted for the marker that
+                :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to
+                :data:`~repoach.forge.protocol.MERGE_IDENTITY_ROLE`, and
+                for no other (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9).
+                Empty trusts nobody new (fail-closed).
         """
         self._barrier = ForgeWriteBarrier(refusal if read_only else None)
         self._cwd = cwd or Path.cwd()
         self._gh = gh_path or shutil.which("gh") or shutil.which(str(Path.home() / ".local/bin/gh"))
         self._timeout = timeout_s
-        self._bot_login = bot_login if bot_login is not None else get_settings().review_bot_login
-        self._merge_login = merge_login if merge_login is not None else get_settings().merge_actor
+        self._bot_login = bot_login
+        self._role_logins: dict[str, str] = {MERGE_IDENTITY_ROLE: merge_login}
         self._protection_cache: dict[str, BranchProtection] = {}
         self.merge_status_retry_s = 2.0
 
@@ -624,30 +662,20 @@ class GitHubForge:
         """Every write :attr:`barrier` refused, in order."""
         return self._barrier.refused
 
-    def _is_trusted_author(self, comment: object) -> bool:
-        """True when a raw comment payload was authored by :attr:`bot_username`.
-
-        Fails closed: an empty/unresolvable :attr:`bot_username` never
-        matches, and a missing/null author never matches — a missing
-        identity must never widen trust (SP-EVIDENCE-SENTINEL-AUTHOR).
-        """
-        return bool(self._bot_login) and comment_author_login(comment) == self._bot_login
-
     def _is_marker_author(self, comment: object, marker: str) -> bool:
         """True when a raw comment payload may carry ``marker``.
 
-        The review bot may carry every marker. The merge identity may carry
-        :data:`~repoach.forge.protocol.MERGE_ATTEMPTS_MARKER` alone: the
-        merge lanes write that comment with its token, and it never vouches
-        for a review verdict (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9).
-        An empty merge identity matches nobody.
+        Delegates to :func:`~repoach.forge.protocol.marker_author` with
+        the role logins injected at construction: the review bot may
+        carry every marker; the merge identity may carry only the marker
+        :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to
+        :data:`~repoach.forge.protocol.MERGE_IDENTITY_ROLE` — the merge
+        lanes write that comment with its token, and it never vouches for
+        a review verdict (SP-RELEASE-PR-CI-RUNS-FOR-THE-BOT-ACTOR D9). An
+        empty login matches nobody (fail-closed).
         """
-        if self._is_trusted_author(comment):
-            return True
-        return (
-            marker == MERGE_ATTEMPTS_MARKER
-            and bool(self._merge_login)
-            and comment_author_login(comment) == self._merge_login
+        return marker_author(
+            self._bot_login, comment_author_login(comment) or "", marker, self._role_logins
         )
 
     def is_trusted_author(self, comment: Comment) -> bool:
@@ -818,7 +846,7 @@ class GitHubForge:
             return api_result
         head_probe = ["cat-file", "-e", f"{head}^{{commit}}"]
         if not self._run_git(head_probe).ok:
-            self._run_git(["fetch", "--quiet", "origin", self._head_ref_spec(pr_number)])
+            self._run_git(["fetch", "--quiet", "origin", self.head_ref_spec(pr_number)])
             if not self._run_git(head_probe).ok:
                 _log.warning(
                     "gh_client.pr_diff_fallback_head_unavailable",
@@ -843,10 +871,9 @@ class GitHubForge:
         )
         return diff
 
-    @staticmethod
-    def _head_ref_spec(pr_number: int) -> str:
-        """The server-side ref holding a PR's head (``refs/pull/<N>/head``)."""
-        return f"refs/pull/{pr_number}/head"
+    def head_ref_spec(self, number: int) -> str:
+        """The server-side ref holding a PR's head (``refs/pull/<N>/head``), fork or not."""
+        return f"refs/pull/{number}/head"
 
     def _pr_view(self, pr_number: int) -> dict[str, object] | None:
         """Fetch PR metadata as a JSON dict.
@@ -1065,7 +1092,13 @@ class GitHubForge:
     def _list_review_id_comments(self, pr_number: int, review_id: int) -> list[dict[str, object]]:
         """Return the inline comments belonging to one specific review.
 
-        Wraps ``GET /repos/.../pulls/{pr}/reviews/{review_id}/comments``.
+        Reads ``GET /repos/.../pulls/{pr}/comments`` (paged) and keeps the
+        entries whose ``pull_request_review_id`` is ``review_id``.
+        ``GET .../reviews/{review_id}/comments`` is not used: it omits
+        the ``line`` key (measured on PR #408, 2026-12-08), so no created
+        comment could be paired with its draft and no ``finding_posts``
+        row was written for a batched review (SP-REVIEW-NO-REPOST-REFUTED
+        0.6 D8).
 
         Args:
             pr_number: PR number.
@@ -1074,29 +1107,14 @@ class GitHubForge:
 
         Returns:
             JSON-decoded list, each entry carrying at least ``"id"``,
-            ``"path"``, ``"line"``; ``[]`` on any failure.
+            ``"path"``, ``"line"``; ``[]`` on any failure, logged by
+            :meth:`_list_review_comments`.
         """
-        res = self._run(
-            [
-                "api",
-                f"repos/:owner/:repo/pulls/{pr_number}/reviews/{review_id}/comments",
-            ]
-        )
-        if not res.ok:
-            return []
-        try:
-            data = json.loads(res.stdout) if res.stdout.strip() else []
-        except json.JSONDecodeError as exc:
-            _log.warning(
-                "gh_client.review_id_comments_decode_failed",
-                pr_number=pr_number,
-                review_id=review_id,
-                error=str(exc)[:200],
-            )
-            return []
-        if not isinstance(data, list):
-            return []
-        return data
+        return [
+            comment
+            for comment in self._list_review_comments(pr_number)
+            if _int_or_none(comment.get("pull_request_review_id")) == review_id
+        ]
 
     def _paginated(self, endpoint: str, *, number: int | None) -> list[object]:
         """GET a paginated array endpoint; raise :class:`ForgeError` on failure."""
@@ -1216,7 +1234,7 @@ class GitHubForge:
         for c in comments:
             if not isinstance(c, dict) or not carries_marker(c.get("body") or "", ARCHIVE_MARKER):
                 continue
-            if not self._is_trusted_author(c):
+            if not self._is_marker_author(c, ARCHIVE_MARKER):
                 continue
             cid = c.get("id")
             if isinstance(cid, int):
@@ -1353,7 +1371,9 @@ class GitHubForge:
         for c in comments:
             comment = c if isinstance(c, dict) else {}
             body = comment.get("body") or ""
-            if carries_marker(body, ARCHIVE_MARKER) and self._is_trusted_author(comment):
+            if carries_marker(body, ARCHIVE_MARKER) and self._is_marker_author(
+                comment, ARCHIVE_MARKER
+            ):
                 return ArchiveFetch(body=body, api_error=None)
         return ArchiveFetch(body=None, api_error=None)
 
@@ -1420,7 +1440,8 @@ class GitHubForge:
                 "view",
                 str(number),
                 "--json",
-                "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft",
+                "number,title,body,headRefName,baseRefName,author,state,url,headRefOid,isDraft,"
+                "isCrossRepository",
             ]
         )
         if not res.ok:
@@ -1482,6 +1503,7 @@ class GitHubForge:
                 author=comment_author_login(r) or "",
                 state=str(r.get("state") or ""),
                 body=str(r.get("body") or ""),
+                commit_sha=str(r.get("commit_id") or ""),
             )
             for r in data
             if isinstance(r, dict)
@@ -1589,6 +1611,13 @@ class GitHubForge:
         no ``commit_sha`` the verdict alone is submitted through
         ``gh pr review``.
 
+        The returned ``author`` is the ``user.login`` GitHub reports for
+        the created review, never the configured bot login: the
+        dismissal of stale change requests selects by it
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D10). It is ``""`` when the
+        response carries none, and on the bare path, which returns no
+        review.
+
         Raises:
             ValueError: Inline comments were given without ``commit_sha``.
             ForgeError: The forge rejected the submission.
@@ -1599,7 +1628,7 @@ class GitHubForge:
             res = self._pr_review_submit(number, verdict=review.verdict, summary=review.body)
             if not res.ok:
                 raise_for_gh(res, number=number)
-            return Review(author=self._bot_login, state=review.verdict.upper(), body=review.body)
+            return Review(state=review.verdict.upper(), body=review.body)
         payload = [{"file": c.path, "line": c.line, "body": c.body} for c in review.comments]
         res = self._pr_review_submit_batch(
             number,
@@ -1620,11 +1649,33 @@ class GitHubForge:
                     posted.append(comment_from_github(entry))
         return Review(
             id=review_id or 0,
-            author=self._bot_login,
+            author=_json_author(res.stdout),
             state=review.verdict.upper(),
             body=review.body,
             comments=posted,
         )
+
+    @write_barrier
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Dismiss review ``review_id`` (``PUT pulls/<N>/reviews/<id>/dismissals``).
+
+        Raises:
+            ForgeError: The forge rejected the dismissal (403, 422, network).
+        """
+        payload = {"message": message, "event": "DISMISS"}
+        res = self._write(
+            [
+                "api",
+                "--method",
+                "PUT",
+                f"repos/:owner/:repo/pulls/{number}/reviews/{review_id}/dismissals",
+                "--input",
+                "-",
+            ],
+            input_data=json.dumps(payload),
+        )
+        if not res.ok:
+            raise_for_gh(res, number=number)
 
     @write_barrier
     def reply(self, number: int, comment_id: int, body: str) -> Comment:
@@ -1993,7 +2044,7 @@ class GitHubForge:
             "--state",
             "open",
             "--json",
-            "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft",
+            "number,title,headRefName,baseRefName,author,url,headRefOid,isDraft,isCrossRepository",
             "--limit",
             "100",
         ]
@@ -2087,6 +2138,7 @@ class GitHubForge:
             base_ref=base,
             url=url,
             draft=draft,
+            is_cross_repository=False,
         )
 
     def fetch_head(self, number: int) -> str:
@@ -2095,7 +2147,7 @@ class GitHubForge:
         Raises:
             ForgeError: ``git fetch`` failed.
         """
-        ref = self._head_ref_spec(number)
+        ref = self.head_ref_spec(number)
         res = self._run_git(["fetch", "--quiet", "origin", ref])
         if not res.ok:
             raise ForgeError(res.stderr.strip()[:200] or f"git fetch {ref} failed")

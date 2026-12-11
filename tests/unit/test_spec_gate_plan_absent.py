@@ -24,7 +24,7 @@ from repoach.forge import Diff, ForgeWriteBarrier, PullRequest
 from repoach.gates.config import DEFAULT_REFUTER_BUDGET
 from repoach.review.auto_merge import CIGateOutcome, GateEvaluation, decide_at_head
 from repoach.review.findings import init_findings_schema, record_review_integrity
-from repoach.review.merge_gate import compute_merge_decision, summarise_ledger_facts
+from repoach.review.merge_gate import ForkContext, compute_merge_decision, summarise_ledger_facts
 from repoach.review.orchestrator import ReviewTeamOrchestrator
 from repoach.review.plan import ActionPlan, PlanStep, render_plan_markdown
 from repoach.review.spec_gate import (
@@ -191,6 +191,7 @@ def _decide(repo: Path, db: Path, head: str, changed: list[str]) -> tuple[object
         forge=_Forge(changed),
         db=db,
         ci_green=True,
+        fork_context=ForkContext.SAME_REPO,
         repo_root=repo,
         head_sha=head,
         max_judged=0,
@@ -265,7 +266,11 @@ def test_plan_wins_over_the_ac_section(tmp_path: Path) -> None:
     db2 = _ledger(tmp_path / "second", head)
     record_spec_coverage(db2, pr_number=7, head_sha=head, coverage=coverage)
     reasons = compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db2, pr_number=7, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db2, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     )
     assert reasons.reasons == [f"{_HEADER}: {_PLAN_SELECTOR} (plan step 1)"]
 
@@ -422,7 +427,11 @@ def test_base_ref_unavailable_and_unparseable_plan_have_their_own_sentences(
     db = _ledger(tmp_path, head)
     record_spec_coverage(db, pr_number=7, head_sha=head, coverage=unavailable)
     reasons = compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     )
     assert unavailable.contract == "unavailable"
     assert reasons.reasons == [
@@ -436,7 +445,11 @@ def test_base_ref_unavailable_and_unparseable_plan_have_their_own_sentences(
     row = fetch_spec_coverage(db2, 7, head_sha=head)[-1]
     assert row.covered is False
     reasons = compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db2, pr_number=7, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db2, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     )
     assert len(reasons.reasons) == 1
     assert reasons.reasons[0].startswith("spec plan unparseable at develop: ")
@@ -465,7 +478,11 @@ def test_plan_file_without_the_marker_is_not_an_action_plan(tmp_path: Path) -> N
     db = _ledger(tmp_path, head)
     record_spec_coverage(db, pr_number=7, head_sha=head, coverage=coverage)
     reasons = compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     )
     assert reasons.reasons == [f"{_HEADER}: {_ABSENT} (AC3)"]
     assert not any("unparseable" in reason for reason in reasons.reasons)
@@ -488,14 +505,18 @@ def test_stored_plan_absent_row_is_regraded_by_the_new_rule(tmp_path: Path) -> N
     )
     record_spec_coverage(db, pr_number=7, head_sha=head, coverage=stale)
     assert compute_merge_decision(
-        no_open_threads(summarise_ledger_facts(db, pr_number=7, head_sha=head))
+        no_open_threads(
+            summarise_ledger_facts(
+                db, pr_number=7, head_sha=head, fork_context=ForkContext.SAME_REPO
+            )
+        )
     ).reasons
 
     _, decision = _decide(repo, db, head, changed)
 
     latest = fetch_spec_coverage(db, 7, head_sha=head)[-1]
-    assert SPEC_COVERAGE_RULE_VERSION == 2
-    assert latest.rule_version == 2
+    assert SPEC_COVERAGE_RULE_VERSION == 3
+    assert latest.rule_version == SPEC_COVERAGE_RULE_VERSION
     assert latest.contract == "acceptance-criteria"
     assert decision.merge is True, decision.reasons
 

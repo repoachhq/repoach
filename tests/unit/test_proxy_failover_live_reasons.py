@@ -20,18 +20,34 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
+from repoach.llm_proxy.api._failover import PeekResult
 from repoach.llm_proxy.api.model_router import ResolvedModel
 from repoach.llm_proxy.api.models.anthropic import Message, MessagesRequest
-from repoach.llm_proxy.api.services import ClaudeProxyService, _classify_failover_reason
+from repoach.llm_proxy.api.services import (
+    ClaudeProxyService,
+    _classify_empty_peek,
+    _classify_failover_reason,
+)
 from repoach.llm_proxy.config.settings import Settings
 from repoach.llm_proxy.providers.base import ProviderConfig
-from repoach.llm_proxy.providers.exceptions import UpstreamStatusError
+from repoach.llm_proxy.providers.claude_code.usage_limit import UsageLimit
+from repoach.llm_proxy.providers.exceptions import (
+    ProviderError,
+    RateLimitError,
+    SubscriptionLimitError,
+    UpstreamStatusError,
+)
 from repoach.llm_proxy.providers.open_router.client import OpenRouterProvider
 from repoach.llm_proxy.routing import get_breaker, reset_breaker
+from repoach.llm_proxy.routing.breaker import (
+    SUBSCRIPTION_EXHAUSTED,
+    SUBSCRIPTION_REASONS,
+)
 from repoach.llm_proxy.routing.refs import ModelRef
 
 
@@ -168,3 +184,44 @@ def test_classify_failover_reason_recovers_upstream_status_vocabulary() -> None:
     assert _classify_failover_reason(UpstreamStatusError(401)) == "auth_failed"
     assert _classify_failover_reason(UpstreamStatusError(429)) == "rate_limited"
     assert _classify_failover_reason(UpstreamStatusError(500)) == "provider_5xx"
+
+
+def test_subscription_reason_never_arrives_without_its_error() -> None:
+    """Pin SP-SUBSCRIPTION-HOLD-FOLLOWUPS: only a SubscriptionLimitError
+    classifies as subscription_exhausted, and the empty-peek path (a recovered
+    upstream status, no live exception) never yields a subscription reason —
+    so _trip_breaker's ValueError cannot fire mid-walk today."""
+    limit = UsageLimit(
+        resets_at=datetime(2026, 1, 1, 13, 50, tzinfo=UTC),
+        ttl_s=6600.0,
+        until=datetime(2026, 1, 1, 13, 50, tzinfo=UTC),
+        defaulted=False,
+        capped=False,
+        message="limit",
+    )
+    error = SubscriptionLimitError(
+        "subscription limit reached",
+        limit=limit,
+        until="until 13:50 UTC (the CLI's own answer)",
+    )
+    assert _classify_failover_reason(error) == SUBSCRIPTION_EXHAUSTED
+
+    others = [
+        UpstreamStatusError(429),
+        UpstreamStatusError(402),
+        UpstreamStatusError(400),
+        RateLimitError("429"),
+        ProviderError("boom"),
+        Exception("boom"),
+    ]
+    for exc in others:
+        assert _classify_failover_reason(exc) not in SUBSCRIPTION_REASONS
+
+    for status in (400, 401, 402, 403, 404, 429, 500, 502, 503):
+        peek = PeekResult(
+            buffered=[],
+            got_content=False,
+            stream_done=False,
+            upstream_status_code=status,
+        )
+        assert _classify_empty_peek(peek) not in SUBSCRIPTION_REASONS

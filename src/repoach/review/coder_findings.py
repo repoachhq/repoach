@@ -50,9 +50,11 @@ from .findings import (
     record_finding,
     update_finding_status,
 )
+from .merge_gate import ForkContext
 from .notifier import RoutineFireResult, fire_review_routine
 from .refuter import JUDGED_CLAIM_TYPES, Judge, make_refuter_judge, refute_finding
 from .reviewer import Coder
+from .round_budget import read_round_budget
 from .stuck import (
     assess_stuck,
     build_stuck_dossier,
@@ -350,6 +352,7 @@ class ReasonCode(StrEnum):
     RUFF_RED = "ruff_red"
     PYTEST_RED = "pytest_red"
     PUSH_FAILED = "push_failed"
+    FORK_PR_REFUSED = "fork_pr_refused"
 
 
 @dataclass
@@ -367,6 +370,7 @@ class CoderFindingsResult:
     still_open: int = 0
     placeholder_rejected: bool = False
     stuck: bool = False
+    round_budget_exhausted: bool = False
     wrong_base: bool = False
     no_op_reason: str | None = None
     reason_code: ReasonCode = ReasonCode.NONE
@@ -456,7 +460,14 @@ def run_coder_fix_from_findings(
     (:func:`stuck.assess_stuck`); when the cap or a no-progress stall is
     hit the open blocking findings are driven to ``stuck``, a routine
     dossier fires, and no fix is attempted (the push/CI loop stops). Each
-    successful push records one round.
+    successful push records one round. Before that, the pull request's
+    round budget (SP-REVIEW-ROUND-BUDGET) is read, ``[review].max_rounds``
+    at the resolved base tip and the reviewed heads from the bot's archive
+    comment and the ledger: once
+    ``[review].max_rounds`` fix rounds were reviewed, or the count cannot
+    be read, no fix is planned or pushed and ``round_budget_exhausted``
+    names it; the review that found the budget exhausted already
+    escalated, so nothing fires here and no finding changes state.
 
     Args:
         pr_number: PR / MR number (must target the integration branch).
@@ -493,10 +504,6 @@ def run_coder_fix_from_findings(
 
     repo = (repo_root or Path.cwd()).resolve()
     forge = forge or select_forge(cwd=repo)
-    settings = get_settings()
-    db = db_path or Path(settings.db_path)
-    init_schema(db)
-    init_findings_schema(db)
 
     pr: PullRequest | None
     try:
@@ -504,6 +511,25 @@ def run_coder_fix_from_findings(
     except ForgeError as exc:
         _log.warning("coder_findings.pr_view_failed", pr_number=pr_number, error=exc.message[:200])
         pr = None
+
+    fork_context = ForkContext.from_pull_request(pr)
+    if fork_context is not ForkContext.SAME_REPO:
+        reason = (
+            "cross-repository pull request refused"
+            if fork_context is ForkContext.FORK
+            else "same-repository provenance missing or unreadable; refusing"
+        )
+        _log.warning("coder_findings.provenance_refused", pr_number=pr_number, reason=reason)
+        return CoderFindingsResult(
+            pr_number=pr_number,
+            no_op_reason=reason,
+            reason_code=ReasonCode.FORK_PR_REFUSED,
+        )
+
+    settings = get_settings()
+    db = db_path or Path(settings.db_path)
+    init_schema(db)
+    init_findings_schema(db)
     base = pr.base_ref if pr is not None else ""
     head = pr.head_ref if pr is not None else ""
     integration_branch = settings.integration_branch
@@ -515,7 +541,7 @@ def run_coder_fix_from_findings(
             no_op_reason=f"base={base!r}, refusing (only {integration_branch} is allowed)",
         )
 
-    require_forge_pr_base(repo, base, "HEAD", forge=forge)
+    resolved_base = require_forge_pr_base(repo, base, "HEAD", forge=forge)
     head_sha = pr.head_sha if pr is not None else ""
     required, _ = resolve_required_checks(forge, None, repo, read_forge=False)
     ci_state, failed_rows = fetch_ci_status(
@@ -538,6 +564,30 @@ def run_coder_fix_from_findings(
             pr_number=pr_number,
             no_op_reason="no open blocking findings to resolve",
             reason_code=ReasonCode.NO_FIXES,
+        )
+
+    budget = read_round_budget(
+        db,
+        pr_number,
+        head_sha=head_sha,
+        forge=forge,
+        root=repo,
+        base=resolved_base.tip,
+        blocking=True,
+    )
+    if budget.spent:
+        _log.warning(
+            "coder_findings.round_budget_spent",
+            pr_number=pr_number,
+            rounds_used=budget.rounds_used,
+            max_rounds=budget.max_rounds,
+            error=budget.error,
+        )
+        return CoderFindingsResult(
+            pr_number=pr_number,
+            n_open_findings=len(findings),
+            round_budget_exhausted=True,
+            no_op_reason=budget.exhausted_line(),
         )
 
     init_stuck_schema(db)

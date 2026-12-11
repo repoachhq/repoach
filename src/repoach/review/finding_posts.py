@@ -104,7 +104,9 @@ class FindingPost(BaseModel):
         finding_id: The ``pr_findings`` row the comment states.
         pr_number: The pull / merge request.
         forge: ``github`` or ``gitlab``.
-        head_sha: The head the comment was anchored on.
+        head_sha: The head the comment was anchored on; for a
+            ``backfill`` row, the head of the finding it was linked to,
+            which the thread may have been opened before.
         comment_id: GitHub review comment id, GitLab note id.
         thread_id: GitHub root comment id, GitLab discussion id; ``None``
             for a GitLab note the forge refused to position.

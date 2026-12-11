@@ -123,6 +123,7 @@ def test_go_vet_default_failure_is_advisory(
     (outcome,) = report.outcomes
     assert outcome.status is status
     assert "project diagnostic" in outcome.detail
+    assert report.passed is (status is VerifierStatus.ADVISORY)
 
 
 def test_go_vet_timeout_is_reported_as_a_failure(
@@ -214,6 +215,17 @@ def test_go_vet_pins_the_local_toolchain(
 
     assert run_verifiers(tmp_path, files, _config(command)).passed
     assert set((tmp_path / "toolchains").read_text().splitlines()) == {"local"}
+
+
+@pytest.mark.parametrize("command", [None, "go vet {file}"])
+def test_go_vet_disables_cgo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str | None
+) -> None:
+    files = _fake_go(tmp_path, monkeypatch, 'printf "%s\\n" "$CGO_ENABLED" >> cgo')
+    monkeypatch.setenv("CGO_ENABLED", "1")
+
+    assert run_verifiers(tmp_path, files, _config(command)).passed
+    assert set((tmp_path / "cgo").read_text().splitlines()) == {"0"}
 
 
 def test_go_vet_override_can_opt_out_of_local_toolchain(

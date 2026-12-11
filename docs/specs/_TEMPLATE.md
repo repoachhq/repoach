@@ -38,7 +38,7 @@ owns:
 # cannot prove (runtime topics, raw SQL it can't parse) stay your responsibility
 # in ## Architecture Impact. Keep it honest — and the gate keeps you honest.
 depends_on: []                        # [other-spec-id, ...] components THIS one needs
-provides_to: []                       # AUTO-maintained by `ferova arch graph` (reverse edges); leave []
+provides_to: []                       # AUTO-maintained by `repoach arch graph` (reverse edges); leave []
 
 constraints: {}                       # numeric constraints specific to your domain (optional)
 ---

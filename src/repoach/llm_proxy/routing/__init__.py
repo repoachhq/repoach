@@ -20,8 +20,12 @@ from repoach.llm_proxy.routing.breaker import (
     TERMINAL_REASONS,
     BreakerState,
     get_breaker,
+    hold_statuses,
     reset_breaker,
+    status_line,
     ttl_for_reason,
+    wall_clock,
+    wall_now,
 )
 from repoach.llm_proxy.routing.chain import Chain
 from repoach.llm_proxy.routing.refs import ModelRef
@@ -38,7 +42,11 @@ __all__ = [
     "Tier",
     "classify_tier",
     "get_breaker",
+    "hold_statuses",
     "is_slow_completion",
     "reset_breaker",
+    "status_line",
     "ttl_for_reason",
+    "wall_clock",
+    "wall_now",
 ]

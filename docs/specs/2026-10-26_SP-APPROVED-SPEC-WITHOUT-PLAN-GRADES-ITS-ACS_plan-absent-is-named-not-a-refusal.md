@@ -1,11 +1,11 @@
 ---
 id: SP-APPROVED-SPEC-WITHOUT-PLAN-GRADES-ITS-ACS
 title: An approved spec without a plan is graded on its acceptance criteria, and every refusal names what is missing
-version: 0.6
+version: 0.7
 status: approved
 author: agent
 created: 2026-10-26
-updated: 2026-10-26
+updated: 2026-12-08
 
 owns:
   code: [src/repoach/cli/spec_cmds.py, src/repoach/review/spec_grading.py]
@@ -75,6 +75,19 @@ Taken by the owner on 2026-10-26, on the 0.1 open questions and F7.
   `oversized_steps`. The gate does not enforce the caps (tech_debt row
   98).
 - An undeclared PR whose base ref cannot be read: superseded by 0.4.
+
+## Amendment (0.7, 2026-12-08): ownership-resolved draft specs keep absent-file selectors planned (SP-OWNERSHIP-DRAFT-IS-PLANNED)
+
+- G7 is narrowed for `draft` / `proposed` specs: losing the draft
+  exemption for touching code outside `docs/` is restricted to PRs that
+  declare the spec (`declared=True`). An undeclared PR resolved by
+  ownership (`declared=False`) against a draft spec keeps selectors
+  whose test file is absent at both base and head as `planned`
+  (reported, non-blocking); deleting or renaming a test file present at
+  base, missing tests in existing files, specs past draft at base,
+  owned paths under `docs/`, and unreadable base refs still refuse.
+- `SPEC_COVERAGE_RULE_VERSION` moves from `2` to `3` so stored
+  ownership batches graded under rule `2` are recomputed at head.
 
 ## Amendment (0.6, 2026-10-27): where the PR-level grading lives
 
@@ -220,12 +233,17 @@ Measured 2026-10-26 on `origin/develop` `3412d55`, read-only
   `plan-absent` row is re-graded at head by the 0.3 mechanism before the
   next decision.
 
-- G7: A PR that declares no spec (no `--spec`, no `Spec:` line, no
-  branch match) is graded against every governed spec whose `owns.code`
-  matches at least one path of its diff, ownership read at base (a PR
-  cannot disown its code by editing a spec's `owns`), each spec graded
-  exactly as if declared (G1–G4, draft scope included: a draft spec whose
-  owned code the PR touches loses its exemption, as today). The merge
+- G7 (amended 0.7, 2026-12-08): A PR that declares no spec (no `--spec`,
+  no `Spec:` line, no branch match) is graded against every governed spec
+  whose `owns.code` matches at least one path of its diff, ownership read
+  at base (a PR cannot disown its code by editing a spec's `owns`), each
+  spec graded under G1–G4 with `declared=False`: losing the draft
+  exemption for touching code outside `docs/` is restricted to declared
+  PRs, so a draft spec resolved by ownership keeps selectors whose test
+  file is absent at both base and head as `planned`
+  (SP-OWNERSHIP-DRAFT-IS-PLANNED), while deleted or renamed base test
+  files, missing tests in existing files, base-approved specs, owned
+  `docs/` paths, and unreadable bases still refuse. The merge
   needs every resolved spec covered; each coverage refusal line is
   prefixed with `<id>: `. One line per resolved spec is reported:
   `spec resolved by ownership: <id> (<n> paths)`. The changed paths

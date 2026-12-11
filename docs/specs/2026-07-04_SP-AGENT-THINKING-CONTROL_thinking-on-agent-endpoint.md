@@ -1,17 +1,17 @@
 ---
 id: SP-AGENT-THINKING-CONTROL
 title: Thinking control on the /v1/agent endpoint
-version: 0.1
+version: 0.2
 status: approved
 author: jfaye (thinking-handling audit, 2026-07-04)
 created: 2026-07-04
-updated: 2026-07-04
+updated: 2026-12-06
 
 owns:
   code: [src/repoach/llm_proxy/api/agent_dispatcher.py]
   resources: []
 
-depends_on: []
+depends_on: [SP-METERING-EVENT-HOME]
 provides_to: []
 
 constraints: {}
@@ -117,7 +117,11 @@ exactly as for `/v1/messages` traffic.
 
 ## Architecture Impact
 
-- No edge added or removed. `agent_dispatcher.py` moves from the
+- 0.2 (2026-12-06, #344): adds dependency SP-AGENT-THINKING-CONTROL ->
+  SP-METERING-EVENT-HOME — `agent_dispatcher.py` now imports
+  `METERING_EVENT` from `llm_proxy/metering.py` (below both api and
+  routing) instead of from `api/models/agent_v1.py`.
+- No other edge added or removed. `agent_dispatcher.py` moves from the
   frontier into this spec's `owns.code`.
 
 ## Diagram

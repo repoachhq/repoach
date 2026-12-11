@@ -40,6 +40,7 @@ from pathlib import Path
 
 from ..core.logging import get_logger
 from .protocol import (
+    MERGE_IDENTITY_ROLE,
     BranchProtection,
     CheckRun,
     CheckStatus,
@@ -65,6 +66,7 @@ from .protocol import (
     edited_since,
     maintainer_candidate,
     marked_body,
+    marker_author,
     trusted,
     unnumbered_write,
     write_barrier,
@@ -209,8 +211,33 @@ def decode_concatenated(text: str) -> object:
     return merged
 
 
+def _cross_project_provenance(mr: dict[str, object]) -> bool | None:
+    """Return strict cross-project status from integer project ids, or ``None`` when unknown.
+
+    Returns ``True`` when ``source_project_id`` and ``target_project_id``
+    are both non-boolean integers and differ, ``False`` when both are
+    non-boolean integers and match, and ``None`` when either id is
+    missing or malformed (SP-FORK-NO-AUTOFIX-OR-BOT-MERGE).
+    """
+    source, target = mr.get("source_project_id"), mr.get("target_project_id")
+    if not all(isinstance(i, int) and not isinstance(i, bool) for i in (source, target)):
+        return None
+    return source != target
+
+
+def _cross_project(mr: dict[str, object]) -> bool:
+    """Whether a merge request comes from another project (a fork).
+
+    True only when ``source_project_id`` and ``target_project_id`` are
+    both integers (a boolean is not one) and differ; a missing or
+    malformed id reads as the same project (SP-FORK-GATE-HEAD-REF).
+    """
+    return _cross_project_provenance(mr) is True
+
+
 def pull_request_from_gitlab(mr: dict[str, object]) -> PullRequest:
     """Normalise a ``merge_requests/:iid`` payload into a :class:`PullRequest`."""
+    cross_project = _cross_project_provenance(mr)
     return PullRequest(
         number=_int(mr.get("iid")) or 0,
         title=str(mr.get("title") or ""),
@@ -222,6 +249,8 @@ def pull_request_from_gitlab(mr: dict[str, object]) -> PullRequest:
         base_ref=str(mr.get("target_branch") or ""),
         url=str(mr.get("web_url") or ""),
         draft=bool(mr.get("draft") or mr.get("work_in_progress")),
+        is_cross_repository=cross_project is True,
+        provenance_known=cross_project is not None,
     )
 
 
@@ -433,6 +462,7 @@ class GitLabForge:
         glab_path: str | None = None,
         timeout_s: int = 120,
         bot_username: str = "",
+        merge_username: str = "",
         project: str = PROJECT,
         read_only: bool = False,
         refusal: WriteRefusal = WriteRefusal.POSTING_DISABLED,
@@ -444,7 +474,16 @@ class GitLabForge:
             glab_path: Override the ``glab`` binary location.
             timeout_s: Per-call timeout.
             bot_username: The username whose markers are trusted; empty
-                trusts no marker.
+                trusts no marker, ``merge_username`` included
+                (fail-closed).
+            merge_username: The merge identity's username, injected
+                beside ``bot_username``; trusted for the marker that
+                :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps
+                to :data:`~repoach.forge.protocol.MERGE_IDENTITY_ROLE`,
+                and for no other. Empty trusts nobody new (fail-closed).
+                :func:`~repoach.forge.select.select_forge` passes one only
+                from its explicit ``merge_username`` argument, never from
+                ``REPOACH_MERGE_ACTOR``.
             project: The project path prefix for REST calls; the
                 ``projects/:id`` placeholder by default.
             read_only: Refuse every write from the start
@@ -457,6 +496,7 @@ class GitLabForge:
         self._glab = glab_path or shutil.which("glab")
         self._timeout = timeout_s
         self._bot_username = bot_username
+        self._role_logins: dict[str, str] = {MERGE_IDENTITY_ROLE: merge_username}
         self._project = project
 
     @property
@@ -486,6 +526,18 @@ class GitLabForge:
     def is_trusted_author(self, comment: Comment) -> bool:
         """True when ``comment`` was authored by :attr:`bot_username` (fail-closed)."""
         return trusted(self._bot_username, comment.author)
+
+    def _is_marker_author(self, comment: Comment, marker: str) -> bool:
+        """True when ``comment``'s author may carry ``marker``.
+
+        Delegates to :func:`~repoach.forge.protocol.marker_author` with
+        the logins injected at construction: the bot for every marker,
+        the merge identity for the marker
+        :data:`~repoach.forge.protocol.MARKER_TRUST_ROLES` maps to its
+        role only. An empty author, or an empty bot login, matches nobody
+        (fail-closed).
+        """
+        return marker_author(self._bot_username, comment.author, marker, self._role_logins)
 
     def is_maintainer(self, login: str) -> bool:
         """True when ``login`` is a project member with ``access_level >= 40``.
@@ -833,7 +885,10 @@ class GitLabForge:
 
         The MR is not approved (spec Q1). An inline comment that fails
         for a reason other than its position is logged and skipped so
-        the verdict note still lands.
+        the verdict note still lands. The returned ``author`` is the
+        ``author.username`` GitLab answers for the verdict note, ``""``
+        when it names none, never :attr:`bot_username`
+        (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D13).
 
         Raises:
             ValueError: Inline comments were given without ``commit_sha``.
@@ -874,6 +929,21 @@ class GitLabForge:
         )
 
     @write_barrier
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        """Refuse: GitLab posts no change request, so there is none to dismiss.
+
+        :meth:`reviews` lists approvals only and :meth:`post_review` posts a
+        note, so :func:`~repoach.forge.protocol.stale_change_requests`
+        never selects a GitLab review (SP-REVIEW-DISMISS-STALE-BOT-REVIEWS D6).
+
+        Raises:
+            ForgeError: Always.
+        """
+        raise ForgeError(
+            f"GitLab has no change-request review to dismiss (MR !{number}, review {review_id})"
+        )
+
+    @write_barrier
     def reply(self, number: int, comment_id: int, body: str) -> Comment:
         """Reply in the discussion holding note ``comment_id``.
 
@@ -903,12 +973,16 @@ class GitLabForge:
         raise ForgeNotFoundError(f"no discussion holds note {comment_id}", number=number)
 
     def _marked_notes(self, number: int, marker: str) -> list[Comment]:
-        """Every trusted conversation note ``marker`` opens, oldest (lowest id) first."""
+        """Every conversation note ``marker`` opens, oldest (lowest id) first.
+
+        A note counts when :meth:`_is_marker_author` admits its author for
+        ``marker``.
+        """
         return sorted(
             (
                 comment
                 for comment in self.conversation_comments(number)
-                if carries_marker(comment.body, marker) and self.is_trusted_author(comment)
+                if carries_marker(comment.body, marker) and self._is_marker_author(comment, marker)
             ),
             key=lambda comment: comment.id,
         )
@@ -1212,11 +1286,16 @@ class GitLabForge:
             base_ref=base,
             url=url,
             draft=draft,
+            is_cross_repository=False,
         )
+
+    def head_ref_spec(self, number: int) -> str:
+        """The server-side ref holding a merge request's head, fork or not."""
+        return f"refs/merge-requests/{number}/head"
 
     def fetch_head(self, number: int) -> str:
         """Fetch ``refs/merge-requests/<iid>/head`` into the local object store."""
-        ref = f"refs/merge-requests/{number}/head"
+        ref = self.head_ref_spec(number)
         res = self.git(["fetch", "--quiet", "origin", ref])
         if not res.ok:
             raise ForgeError(res.stderr.strip()[:200] or f"git fetch {ref} failed")

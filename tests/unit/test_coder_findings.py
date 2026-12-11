@@ -233,9 +233,15 @@ def _gh_mock(*, base: str = "develop", head: str = "feat/x") -> MagicMock:
     forge = MagicMock()
     forge.name = "github"
     forge.pull_request.return_value = PullRequest(
-        number=1, base_ref=base, head_ref=head, state="open", head_sha="head123"
+        number=1,
+        base_ref=base,
+        head_ref=head,
+        state="open",
+        head_sha="head123",
+        is_cross_repository=False,
     )
     forge.diff.return_value = Diff(text="diff")
+    forge.conversation_comments.return_value = []
     return forge
 
 

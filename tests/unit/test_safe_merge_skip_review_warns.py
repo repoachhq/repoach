@@ -54,6 +54,9 @@ case "$*" in
     "pr view"*"--json baseRefName"*)
         echo "develop"
         ;;
+    "pr view"*"--json state,mergedAt"*)
+        echo '{{"state": "OPEN", "mergedAt": null, "mergeCommit": null, "mergedBy": null}}'
+        ;;
     "pr view"*"--json state"*)
         echo "OPEN"
         ;;
@@ -107,7 +110,7 @@ case "$*" in
         exit 0
         ;;
     "review gate"*)
-        printf '{{"head_sha": "%s", "facts": {{}}}}' "{_FAKE_SHA}"
+        printf '{{"head_sha": "%s", "outcome": "APPROVE", "merge": true, "facts": {{}}}}' "{_FAKE_SHA}"
         exit 0
         ;;
     *)

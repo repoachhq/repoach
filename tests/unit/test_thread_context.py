@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 from unittest.mock import MagicMock
 
+from repoach.core.config import get_settings
 from repoach.forge.github import GhResult, GitHubForge
 from repoach.review.reviewer import BotRole
 from repoach.review.thread_context import (
@@ -29,11 +30,11 @@ _BOT_LOGIN = "repoach-review-bot"
 _FORGER_LOGIN = "pr-author"
 
 
-def _fake_forge(threads: list[dict[str, object]], *, bot_login: str | None = None) -> GitHubForge:
+def _fake_forge(threads: list[dict[str, object]], *, bot_login: str = "") -> GitHubForge:
     """A real :class:`GitHubForge` whose ``gh api`` returns ``threads`` as one slurped page.
 
-    ``bot_login`` ``None`` keeps the forge's own default — the configured
-    ``review_bot_login`` setting.
+    ``bot_login`` is injected into the forge. Empty (the default) is
+    fail-closed: the forge trusts nobody, with no settings fallback.
     """
     forge = GitHubForge(gh_path="/nonexistent/gh", bot_login=bot_login)
     forge._run = MagicMock(
@@ -128,21 +129,28 @@ def test_missing_bot_identity_fails_closed() -> None:
     assert resolved == []
 
 
-def test_defaults_bot_login_from_settings_when_omitted() -> None:
-    from repoach.core.config import get_settings
-
-    settings_login = get_settings().review_bot_login
+def test_sentinel_from_the_injected_bot_login_resolves_the_thread() -> None:
     threads = [
         _root(1, body="**[architect/major]** missing test for compute()"),
-        _reply(
-            2,
-            root_id=1,
-            body=f"**{EVIDENCE_REPLY_SENTINEL}:** covered",
-            login=settings_login,
-        ),
+        _reply(2, root_id=1, body=f"**{EVIDENCE_REPLY_SENTINEL}:** covered", login=_BOT_LOGIN),
+    ]
+    gh = _fake_forge(threads, bot_login=_BOT_LOGIN)
+
+    resolved = fetch_resolved_disagreements(gh, 1, role=BotRole.ARCHITECT)
+
+    assert len(resolved) == 1
+
+
+def test_a_forge_without_an_injected_login_trusts_no_sentinel() -> None:
+    """The configured ``review_bot_login`` is not a fallback for the forge."""
+    settings_login = get_settings().review_bot_login
+    assert settings_login
+    threads = [
+        _root(1, body="**[architect/major]** missing test for compute()"),
+        _reply(2, root_id=1, body=f"**{EVIDENCE_REPLY_SENTINEL}:** covered", login=settings_login),
     ]
     gh = _fake_forge(threads)
 
     resolved = fetch_resolved_disagreements(gh, 1, role=BotRole.ARCHITECT)
 
-    assert len(resolved) == 1
+    assert resolved == []
