@@ -963,3 +963,23 @@ def test_safe_merge_exits_4_when_merged_from_other_head_at_all_four_paths(
     assert len(matching) == 1, result.stdout
     assert "merged into develop" not in out
     assert _restored_last(calls), calls
+
+
+def test_step3_exit_4_when_merged_meanwhile_still_reconciles_to_exit_3(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        initial_state="OPEN",
+        pr_state=_OPEN_STATE,
+        ci_rc=4,
+        ci_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [3/7] scripts/ci_local.sh"
+    )
+    assert result.returncode == 3, out
+    assert expected in result.stdout, result.stdout
+    assert _restored_last(calls), calls

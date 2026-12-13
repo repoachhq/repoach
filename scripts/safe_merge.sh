@@ -158,6 +158,7 @@ restore_branch() {
 current_step=""
 passed_steps=0
 merged_by_this_run="no"
+exited_merged_other_head="no"
 gated_head=""
 readonly EXIT_MERGED_ELSEWHERE=3
 readonly EXIT_MERGED_OTHER_HEAD=4
@@ -183,7 +184,7 @@ cleanup_on_exit() {
     if [[ "$exit_code" -ne 0 ]] ; then
         git merge --abort 2>/dev/null || true
         restore_branch "$original_branch" || true
-        if [[ "$merged_by_this_run" != "yes" && "$exit_code" -ne "$EXIT_MERGED_OTHER_HEAD" ]] ; then
+        if [[ "$merged_by_this_run" != "yes" && "$exited_merged_other_head" != "yes" ]] ; then
             local reconciled=0
             reconcile_merged_elsewhere || reconciled=$?
             if [[ "$reconciled" -ne 0 ]] ; then
@@ -205,6 +206,7 @@ exit_already_merged() {
 }
 
 exit_merged_other_head() {
+    exited_merged_other_head="yes"
     fail "$1"
     restore_branch "$original_branch"
     exit "$EXIT_MERGED_OTHER_HEAD"

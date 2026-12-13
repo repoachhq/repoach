@@ -716,7 +716,7 @@ def test_pr_state_binds_winning_merge_to_gated_head(
     assert "local gate steps 1-6 passed" in other_line
 
     shorter = PassedThrough(5, gated_head=_GATED_HEAD)
-    for head_oid in (..., None, ""):
+    for head_oid in (..., None, "", 123):
         verdict = pr_state_verdict(_merged_with_head(head_oid), pr_number=7, outcome=shorter)
         assert verdict.word == "already-merged-other-head"
         line = verdict.lines[0]
