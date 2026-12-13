@@ -88,6 +88,9 @@ case "$1" in
     checkout)
         echo "$2" > "$FAKE_BRANCH_FILE"
         ;;
+    rev-parse)
+        echo "{_FAKE_SHA}"
+        ;;
     ls-remote)
         if [[ -n "$FAKE_REMOTE_SHA" ]] ; then
             printf '%s\\t%s\\n' "$FAKE_REMOTE_SHA" "$3"

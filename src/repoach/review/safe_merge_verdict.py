@@ -10,11 +10,16 @@ decides lives here, under unit tests, and the shell only dispatches.
 
 Run as ``python -m repoach.review.safe_merge_verdict gate --pr <N> --rc
 <rc>`` (gate stdout on stdin) or ``... pr-state --pr <N>
-[--passed-through <k> [--skipped-steps <csv>] [--lint-only-step3] |
---failed-step <step>]`` (the stdout of
-``gh pr view --json state,mergedAt,mergeCommit,mergedBy`` on stdin).
-The first stdout line is the verdict word, the next ones are the lines
-the script prints. The exit code is 0 whatever the verdict.
+[--passed-through <k> [--skipped-steps <csv>] [--lint-only-step3]
+[--gated-head <sha>] | --failed-step <step>]`` (the stdout of
+``gh pr view --json state,mergedAt,mergeCommit,mergedBy,headRefOid`` on
+stdin). The first stdout line is the verdict word, the next ones are the
+lines the script prints. The exit code is 0 whatever the verdict.
+
+A ``--gated-head`` given with ``--passed-through`` binds a winning merge
+to the head this run gated: a ``MERGED`` pull request whose ``headRefOid``
+is unreadable or differs from that head is named
+``already-merged-other-head`` instead of ``already-merged``.
 """
 
 from __future__ import annotations
@@ -35,7 +40,13 @@ from .auto_merge import OUTCOME_ALREADY_MERGED, UNEVALUATED_OUTCOMES
 _log = get_logger(__name__)
 
 VerdictWord = Literal["merge-ready", "already-merged", "refused", "unevaluable"]
-StateWord = Literal["already-merged", "closed", "not-merged", "unevaluable"]
+StateWord = Literal[
+    "already-merged",
+    "already-merged-other-head",
+    "closed",
+    "not-merged",
+    "unevaluable",
+]
 
 LAST_STEP = 7
 """The last numbered step of ``scripts/safe_merge.sh`` (``[k/7]``)."""
@@ -196,19 +207,24 @@ class PassedThrough:
         skipped: Steps that never ran (``--skip-review``), each from 1 to
             ``LAST_STEP``; those above ``steps`` are not rendered.
         lint_only: Whether step 3 ran lint-only (``--skip-tests``).
+        gated_head: The head this run gated, when the script recorded one;
+            a winning merge is bound to it before it is named
+            ``already-merged``.
 
     Raises:
-        ValueError: When ``steps`` or a skipped step is outside 1..7, or
-            when every step up to ``steps`` is skipped, which would
-            render ``local gate steps  passed``.
+        ValueError: When ``steps`` or a skipped step is outside 1..7, when
+            every step up to ``steps`` is skipped, which would render
+            ``local gate steps  passed``, or when ``gated_head`` is given
+            empty or whitespace-only.
     """
 
     steps: int
     skipped: tuple[int, ...] = ()
     lint_only: bool = False
+    gated_head: str | None = None
 
     def __post_init__(self) -> None:
-        """Reject a step outside 1..7 and a gate with no passed step."""
+        """Reject a step outside 1..7, a gate with no passed step, or an empty gated head."""
         if self.steps < 1:
             raise ValueError("passed_through must be >= 1")
         if self.steps > LAST_STEP:
@@ -217,6 +233,8 @@ class PassedThrough:
             raise ValueError(f"skipped steps must be within 1..{LAST_STEP}")
         if all(step in self.skipped for step in range(1, self.steps + 1)):
             raise ValueError("skipped steps leave no passed step")
+        if self.gated_head is not None and not _one_line(self.gated_head):
+            raise ValueError("gated_head must be non-empty when given")
 
 
 @dataclass(frozen=True)
@@ -271,17 +289,21 @@ def pr_state_verdict(
 
     Args:
         stdout: The output of ``gh pr view --json
-            state,mergedAt,mergeCommit,mergedBy``.
+            state,mergedAt,mergeCommit,mergedBy,headRefOid``.
         pr_number: The pull request, for the printed line.
         outcome: ``PassedThrough`` renders ``local gate steps 1-<k>
             passed``; ``FailedAt`` renders ``local gate failed at
             <step>`` (an empty step renders ``local gate not reached``);
-            ``None`` renders the plain line.
+            ``None`` renders the plain line. A ``PassedThrough`` carrying
+            a gated head binds the winning merge to it.
 
     Returns:
         ``already-merged`` with the single operator-facing line naming
         actor and commit (``unknown`` for a missing actor or commit)
-        when the state is ``MERGED``; ``closed`` with ``PR #<N> was
+        when the state is ``MERGED`` and, when a gated head is given, the
+        merged ``headRefOid`` equals it; ``already-merged-other-head``
+        with a line naming both heads when the merged head is unreadable
+        or differs (fail-closed); ``closed`` with ``PR #<N> was
         closed without merge`` when the state is ``CLOSED``;
         ``not-merged`` for any other state; ``unevaluable`` when the
         output carries no state.
@@ -297,6 +319,19 @@ def pr_state_verdict(
     actor = _one_line(_nested_text(payload, "mergedBy", "login") or "") or UNKNOWN
     commit = _one_line(_nested_text(payload, "mergeCommit", "oid") or "")
     sha7 = commit[:7] if commit else UNKNOWN
+    if isinstance(outcome, PassedThrough) and outcome.gated_head is not None:
+        raw_head = payload.get("headRefOid")
+        head_oid = _one_line(raw_head).lower() if isinstance(raw_head, str) else ""
+        gated_norm = _one_line(outcome.gated_head).lower()
+        if not head_oid or head_oid != gated_norm:
+            return SafeMergeVerdict(
+                word="already-merged-other-head",
+                lines=[
+                    f"PR #{pr_number} merged by {actor} at {sha7} from head "
+                    f"{head_oid[:7] or UNKNOWN}, not gated head {gated_norm[:7]}; "
+                    f"{_passed_through_text(outcome)}"
+                ],
+            )
     if isinstance(outcome, FailedAt):
         step_text = _one_line(outcome.step)
         suffix = f"local gate failed at {step_text}" if step_text else "local gate not reached"
@@ -336,9 +371,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     Args:
         argv: ``gate --pr <N> --rc <rc>`` or ``pr-state --pr <N>
             [--passed-through <k> [--skipped-steps <csv>]
-            [--lint-only-step3] | --failed-step <step>]``. ``<k>`` is an
-            integer from 1 to 7 and ``<csv>`` lists steps from 1 to 7;
-            ``--skipped-steps`` and ``--lint-only-step3`` need
+            [--lint-only-step3] [--gated-head <sha>] | --failed-step
+            <step>]``. ``<k>`` is an integer from 1 to 7 and ``<csv>``
+            lists steps from 1 to 7; ``--skipped-steps``,
+            ``--lint-only-step3`` and ``--gated-head`` need
             ``--passed-through``.
 
     Returns:
@@ -358,10 +394,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     state_mode.add_argument("--passed-through", type=_passed_through_arg, default=None)
     state.add_argument("--skipped-steps", type=_skipped_steps_arg, default=None)
     state.add_argument("--lint-only-step3", action="store_true")
+    state.add_argument("--gated-head", type=str, default=None)
     state_mode.add_argument("--failed-step", type=str, default=None)
     args = parser.parse_args(argv)
     outcome: StateOutcome | None = None
     if args.command == "pr-state":
+        if args.gated_head is not None and args.passed_through is None:
+            parser.error("--gated-head needs --passed-through")
         if args.passed_through is None and (args.skipped_steps is not None or args.lint_only_step3):
             parser.error("--skipped-steps and --lint-only-step3 need --passed-through")
         if args.passed_through is not None:
@@ -370,6 +409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.passed_through,
                     skipped=args.skipped_steps or (),
                     lint_only=args.lint_only_step3,
+                    gated_head=args.gated_head,
                 )
             except ValueError as exc:
                 parser.error(str(exc))

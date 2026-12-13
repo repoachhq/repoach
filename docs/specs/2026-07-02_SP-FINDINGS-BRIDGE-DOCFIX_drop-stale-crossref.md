@@ -1,23 +1,42 @@
 ---
 id: SP-FINDINGS-BRIDGE-DOCFIX
 title: Drop the stale coder_loop cross-reference from _files_in_diff
-version: 0.4
+version: 0.5
 status: approved
 author: jfaye (tech-debt survey 2026-07-02, ledger entry 10)
 created: 2026-07-02
-updated: 2026-10-25
+updated: 2026-12-11
 
 owns:
   code: [src/repoach/review/findings_bridge.py, src/repoach/review/review_cache.py, tests/unit/test_review_pr_records_once_per_head.py, tests/unit/test_replay_recomputes_spec_coverage.py]
   resources: []
 
-depends_on: [SP-FINDINGS-INIT-RACE, SP-UNIVERSAL-CI-ENTRY, SP-UNIVERSAL-FORGE, SP-GATE-REVERIFIES-AT-HEAD, SP-ORCH-DOCSTRING, SP-REFUTER-JUDGES-WHAT-IT-CAN, SP-RETRY-BACKOFF-DEDUP, SP-PLAN-SELECTOR-AUDIT-WIRE, SP-PLAN-CONTRACT-LINTS, SP-DEDUP-CLASSIFICATION-CONSTANTS, SP-UNIVERSAL-GATES, SP-FORK-FREEZE-GITHUB-DIR]
+depends_on: [SP-FINDINGS-INIT-RACE, SP-UNIVERSAL-CI-ENTRY, SP-UNIVERSAL-FORGE, SP-GATE-REVERIFIES-AT-HEAD, SP-ORCH-DOCSTRING, SP-REFUTER-JUDGES-WHAT-IT-CAN, SP-RETRY-BACKOFF-DEDUP, SP-PLAN-SELECTOR-AUDIT-WIRE, SP-PLAN-CONTRACT-LINTS, SP-DEDUP-CLASSIFICATION-CONSTANTS, SP-UNIVERSAL-GATES, SP-FORK-FREEZE-GITHUB-DIR, SP-UNIVERSAL-PROJECT-CONFIG]
 provides_to: []
 
 constraints: {}
 ---
 
 # Drop the stale coder_loop cross-reference from _files_in_diff
+
+## Amendment (0.5, 2026-12-11): a replay re-resolves the spec declaration
+
+Issue #416: `_replay` graded the stored `spec_id` and `spec_source` even
+when the PR's `Spec:` line or the `--spec` flag had changed since the
+cached run at the same head.
+
+- G9: a replay re-resolves the declaration from the flag, the current
+  description and the branch (`resolve_spec`, no model call). When it
+  differs from the stored one, the replay adopts the live id, source and
+  missing flag, logs `review_team.replay_spec_changed` and recomputes the
+  coverage row for the live spec; a missing live spec leaves
+  `spec_covered` unset. A stored `ownership` source with no id equals a
+  live resolution with no id.
+- G10: `SPEC_LINE_RE` stays strict. A line opening with `Spec:` that it
+  rejects (`Spec: SP-X (extra)`) is warned as
+  `review_team.unparsed_spec_line` by a fresh review and by a replay
+  whenever the declaration did not come from the description
+  (`unparsed_spec_lines`).
 
 ## Amendment (0.2, 2026-10-22): a re-review at the same head records nothing twice
 
@@ -275,6 +294,9 @@ N/A (docstring-only slice).
   docstring invariants of AC1 + AC2 and passes.
 - [ ] AC4: The full unit suite passes with no change to any
   non-docstring line of `findings_bridge.py`.
+- [ ] AC19 (0.5): `pytest -q tests/unit/test_replay_recomputes_spec_coverage.py::test_replay_re_resolves_changed_spec_declaration` -> green.
+- [ ] AC20 (0.5): `pytest -q tests/unit/test_replay_recomputes_spec_coverage.py::test_replay_re_resolves_missing_spec_declaration` -> green.
+- [ ] AC21 (0.5): `pytest -q tests/unit/test_replay_recomputes_spec_coverage.py::test_unparsed_spec_line_warns_without_matching_strict_regex` -> green.
 
 ## Open Questions
 
