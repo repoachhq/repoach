@@ -85,6 +85,9 @@ case "$1" in
     symbolic-ref)
         echo "{_FAKE_HEAD_BRANCH}"
         ;;
+    rev-parse)
+        echo "{_FAKE_SHA}"
+        ;;
     ls-remote)
         printf '{_FAKE_SHA}\\trefs/heads/{_FAKE_HEAD_BRANCH}\\n'
         ;;

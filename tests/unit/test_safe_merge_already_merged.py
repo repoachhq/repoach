@@ -85,6 +85,9 @@ case "$1" in
     checkout)
         echo "$2" > "$FAKE_BRANCH_FILE"
         ;;
+    rev-parse)
+        echo "${{FAKE_GATED_HEAD:-{_HEAD_SHA}}}"
+        ;;
     merge)
         if [[ "${{2:-}}" == "--no-edit" ]] ; then
             if [[ -n "${{FAKE_GIT_MERGE_POST_STATE_JSON:-}}" ]] ; then
@@ -184,12 +187,22 @@ _ALREADY_MERGED_GATE = {
 
 _OPEN_STATE = {"state": "OPEN", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
 _CLOSED_STATE = {"state": "CLOSED", "mergedAt": None, "mergeCommit": None, "mergedBy": None}
-_MERGED_STATE = {
-    "state": "MERGED",
-    "mergedAt": "2026-12-08T06:00:00Z",
-    "mergeCommit": {"oid": _MERGE_SHA},
-    "mergedBy": {"login": "app/repoach-merge"},
-}
+
+
+def _merged_state(head_oid: str | None = _HEAD_SHA) -> dict[str, object]:
+    """A ``MERGED`` payload, bound to ``head_oid`` unless it is ``None``."""
+    state: dict[str, object] = {
+        "state": "MERGED",
+        "mergedAt": "2026-12-08T06:00:00Z",
+        "mergeCommit": {"oid": _MERGE_SHA},
+        "mergedBy": {"login": "app/repoach-merge"},
+    }
+    if head_oid is not None:
+        state["headRefOid"] = head_oid
+    return state
+
+
+_MERGED_STATE = _merged_state()
 
 
 def _make_executable(path: Path, content: str) -> None:
@@ -908,3 +921,65 @@ def test_exit_code_and_winning_merge_line_across_steps_and_post_states(
     assert ("PR #42 merged into develop" in out) is merges
     if not merges:
         assert _restored_last(calls), calls
+
+
+_OTHER_HEAD = "9" * 40
+"""A merged head that differs from the head this run gated."""
+
+
+def _other_head_cell(path: str, head_oid: str | None) -> dict[str, Any]:
+    """Reach one of the four winning-merge paths with a merge from ``head_oid``."""
+    merged = _merged_state(head_oid)
+    if path == "step5":
+        return {"gate": _ALREADY_MERGED_GATE, "remote_sha": "", "pr_state": merged}
+    if path == "step6":
+        return {"gate": _SATISFIED_GATE, "remote_sha": "", "pr_state": merged}
+    if path == "step7-pre-merge":
+        return {"gate": _SATISFIED_GATE, "remote_sha": _HEAD_SHA, "pr_state": merged}
+    return {
+        "gate": _SATISFIED_GATE,
+        "remote_sha": _HEAD_SHA,
+        "pr_state": _OPEN_STATE,
+        "merge_rc": 4,
+        "merge_post_state": merged,
+    }
+
+
+@pytest.mark.parametrize("path", ["step5", "step6", "step7-pre-merge", "step7-post-failure"])
+@pytest.mark.parametrize("head_oid", [_OTHER_HEAD, None], ids=["other", "missing"])
+def test_safe_merge_exits_4_when_merged_from_other_head_at_all_four_paths(
+    tmp_path: Path, path: str, head_oid: str | None
+) -> None:
+    result, calls = _run(tmp_path, **_other_head_cell(path, head_oid))
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 4, out
+    shown = _OTHER_HEAD[:7] if head_oid is not None else "unknown"
+    expected = (
+        f"PR #42 merged by app/repoach-merge at abcdef1 from head {shown},"
+        f" not gated head {_HEAD_SHA[:7]}"
+    )
+    matching = [line for line in result.stdout.splitlines() if expected in line]
+    assert len(matching) == 1, result.stdout
+    assert "merged into develop" not in out
+    assert _restored_last(calls), calls
+
+
+def test_step3_exit_4_when_merged_meanwhile_still_reconciles_to_exit_3(tmp_path: Path) -> None:
+    result, calls = _run(
+        tmp_path,
+        gate=_SATISFIED_GATE,
+        initial_state="OPEN",
+        pr_state=_OPEN_STATE,
+        ci_rc=4,
+        ci_post_state=_MERGED_STATE,
+    )
+
+    out = result.stdout + result.stderr
+    expected = (
+        "PR #42 merged by app/repoach-merge at abcdef1 before the local gate finished;"
+        " local gate failed at [3/7] scripts/ci_local.sh"
+    )
+    assert result.returncode == 3, out
+    assert expected in result.stdout, result.stdout
+    assert _restored_last(calls), calls
