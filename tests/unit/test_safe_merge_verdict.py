@@ -677,3 +677,65 @@ def test_passed_through_rejects_out_of_range_steps(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         PassedThrough(steps, skipped=skipped)
+
+
+_GATED_HEAD = "a" * 40
+"""The head a run gated, reused across the binding assertions."""
+
+
+def _merged_with_head(head_oid: object = ...) -> str:
+    """A ``MERGED`` payload carrying ``headRefOid``; ``...`` omits the field."""
+    payload: dict[str, object] = {
+        "state": "MERGED",
+        "mergedAt": "2026-12-09T06:00:00Z",
+        "mergeCommit": {"oid": "abcdef1234567890"},
+        "mergedBy": {"login": "app/repoach-merge"},
+    }
+    if head_oid is not ...:
+        payload["headRefOid"] = head_oid
+    return json.dumps(payload)
+
+
+def test_pr_state_binds_winning_merge_to_gated_head(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gated = PassedThrough(6, gated_head=_GATED_HEAD)
+
+    for head in (_GATED_HEAD, _GATED_HEAD.upper()):
+        verdict = pr_state_verdict(_merged_with_head(head), pr_number=7, outcome=gated)
+        assert verdict.word == "already-merged"
+        assert verdict.lines == [
+            "PR #7 merged by app/repoach-merge at abcdef1; local gate steps 1-6 passed"
+        ]
+
+    other = pr_state_verdict(_merged_with_head("b" * 40), pr_number=7, outcome=gated)
+    assert other.word == "already-merged-other-head"
+    other_line = other.lines[0]
+    assert "bbbbbbb" in other_line
+    assert "aaaaaaa" in other_line
+    assert "local gate steps 1-6 passed" in other_line
+
+    shorter = PassedThrough(5, gated_head=_GATED_HEAD)
+    for head_oid in (..., None, ""):
+        verdict = pr_state_verdict(_merged_with_head(head_oid), pr_number=7, outcome=shorter)
+        assert verdict.word == "already-merged-other-head"
+        line = verdict.lines[0]
+        assert "unknown" in line
+        assert "aaaaaaa" in line
+
+    for bad in ("   ", "\x00"):
+        with pytest.raises(ValueError, match="gated_head"):
+            PassedThrough(5, gated_head=bad)
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["pr-state", "--pr", "7", "--gated-head", _GATED_HEAD])
+    assert excinfo.value.code == 2
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(_merged_with_head("b" * 40)))
+    argv = ["pr-state", "--pr", "7", "--passed-through", "6", "--gated-head", _GATED_HEAD]
+    assert main(argv) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "already-merged-other-head"
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(_merged_with_head(_GATED_HEAD)))
+    assert main(argv) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "already-merged"

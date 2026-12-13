@@ -1,11 +1,11 @@
 ---
 id: SP-SAFE-MERGE-NAMES-AN-ALREADY-MERGED-PR
 title: safe_merge tells a PR merged by someone else from a merge-ready PR and from a stale head
-version: 0.8
+version: 0.9
 status: approved
 author: agent
 created: 2026-12-08
-updated: 2026-12-09
+updated: 2026-12-12
 
 owns:
   code: [src/repoach/review/safe_merge_verdict.py, tests/unit/test_safe_merge_verdict.py, tests/unit/test_safe_merge_already_merged.py]
@@ -156,6 +156,36 @@ failure without naming the winning merge.
   is printed only immediately after this run's own `gh pr merge`
   command succeeds, never on an already-merged or winning-merge path.
 
+## Amendment — #432 (2026-12-12)
+
+Bind a winning merge to the head this run gated, closing NG4.
+
+- D11. **The gated head is recorded in step 2.** For a fork PR the script
+  sets `gated_head="$initial_head"` (no local checkout). For a same-repo
+  PR it sets `gated_head=$(git rev-parse HEAD)` right after confirming
+  `merged_branch == head_ref` and before `git merge --no-edit
+  origin/develop`, so the recorded head is the PR head the local gate
+  steps then run on.
+- D12. **`pr-state` compares `headRefOid` fail-closed.** The state read
+  requests `headRefOid`; when `--gated-head` is given with
+  `--passed-through`, a `MERGED` PR whose merged head is empty or
+  differs from the gated head (both normalized through `_one_line` and
+  lowercased) names the new word `already-merged-other-head`, whose line
+  reads `PR #<N> merged by <login> at <sha7> from head <sha7|unknown>,
+  not gated head <sha7>; local gate steps … passed`. A missing or empty
+  merged head is a mismatch. An equal head keeps the `already-merged`
+  verdict and exit `0`. `--gated-head` without `--passed-through` is a
+  usage error (exit `2`), and an empty or whitespace-only value is
+  refused.
+- D13. **Exit `4` on all four winning-merge paths.** The script documents
+  exit `4` as `merged by someone else from a different head than the one
+  this run gated (or merged head unreadable)` and, through
+  `exit_merged_other_head`, prints the verdict line, restores the
+  original branch and exits `4` at step 5 (`gate_word` is
+  `already-merged`), step 6 (fresh-head mismatch re-read), step 7
+  pre-merge and step 7 post-failure re-read. Exit `0` and the
+  `already-merged` word stay for an equal head.
+
 ## Goals
 
 - G1: a PR merged by someone else during steps 5–7 with all earlier
@@ -189,7 +219,13 @@ failure without naming the winning merge.
 ```python
 # src/repoach/review/safe_merge_verdict.py
 VerdictWord = Literal["merge-ready", "already-merged", "refused", "unevaluable"]
-StateWord = Literal["already-merged", "closed", "not-merged", "unevaluable"]
+StateWord = Literal[
+    "already-merged",
+    "already-merged-other-head",
+    "closed",
+    "not-merged",
+    "unevaluable",
+]
 
 class SafeMergeVerdict(BaseModel):
     word: VerdictWord | StateWord
@@ -201,6 +237,7 @@ class PassedThrough:
     steps: int
     skipped: tuple[int, ...] = ()
     lint_only: bool = False
+    gated_head: str | None = None
 
 @dataclass(frozen=True)
 class FailedAt:
@@ -220,12 +257,12 @@ def main(argv: Sequence[str] | None = None) -> int: ...
 ```
 
 CLI: `python -m repoach.review.safe_merge_verdict gate --pr <N> --rc <rc>`
-and `python -m repoach.review.safe_merge_verdict pr-state --pr <N> [--passed-through <k> [--skipped-steps <csv>] [--lint-only-step3] | --failed-step <step>]`,
+and `python -m repoach.review.safe_merge_verdict pr-state --pr <N> [--passed-through <k> [--skipped-steps <csv>] [--lint-only-step3] [--gated-head <sha>] | --failed-step <step>]`,
 input on stdin, verdict word on the first stdout line, exit 0. `<k>` is an
 integer from 1 to 7 and `<csv>` lists steps from 1 to 7 (ASCII digits,
-spaces around items allowed); `--skipped-steps` and `--lint-only-step3`
-need `--passed-through`, and a set that skips every step up to `<k>` is
-refused. Any bad input exits `2` before stdin is read. Free text printed
+spaces around items allowed); `--skipped-steps`, `--lint-only-step3` and
+`--gated-head` need `--passed-through`, and a set that skips every step up
+to `<k>` is refused. Any bad input exits `2` before stdin is read. Free text printed
 on the audit line (the failed step, the actor login, the commit) has
 whitespace collapsed and C0 control characters and DEL dropped.
 
@@ -457,6 +494,16 @@ and exits `3`.
   same helper already fails the pre-merge read —
   `pytest -q tests/unit/test_safe_merge_already_merged.py -k across_steps_and_post_states`.
 
+- [ ] AC33 (D12): `pr-state --passed-through <k> --gated-head <sha>` names
+  `already-merged` only when the merged `headRefOid` equals the gated head,
+  and `already-merged-other-head` with a line naming both heads when it is
+  empty, unreadable or different —
+  `pytest -q tests/unit/test_safe_merge_verdict.py::test_pr_state_binds_winning_merge_to_gated_head`.
+- [ ] AC34 (D11, D13): the script exits `4` with the verdict line and the
+  original branch restored when a merge from a different head is found at
+  step 5, step 6, step 7 pre-merge or step 7 post-failure —
+  `pytest -q tests/unit/test_safe_merge_already_merged.py::test_safe_merge_exits_4_when_merged_from_other_head_at_all_four_paths`.
+
 ## History
 
 - 0.1 (2026-12-08): approved (owner pre-approved the backlog item,
@@ -488,3 +535,7 @@ and exits `3`.
   the skip flags, exit `3` documented for any failure at steps 1-7, NG4
   (the audit line is not bound to the merge commit, #432), the exit-code
   matrix (AC32).
+- 0.9 (2026-12-12): issue #432 — step 2 records `gated_head`, `pr-state`
+  compares `headRefOid` fail-closed against `--gated-head`, the new word
+  `already-merged-other-head` and exit `4` cover step 5, step 6, step 7
+  pre-merge and step 7 post-failure (D11-D13, AC33-AC34).
