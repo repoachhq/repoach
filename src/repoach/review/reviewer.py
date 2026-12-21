@@ -444,7 +444,7 @@ class Reviewer:
     """
 
     role: BotRole = BotRole.ARCHITECT
-    persona_filename: str = "architect_0.5.1.md"
+    persona_filename: str = "architect_0.5.2.md"
     model_chain: tuple[str, ...] = DEFAULT_REVIEWER_CHAIN
     max_tokens: int = 4096
     temperature: float = 0.1
@@ -917,7 +917,7 @@ class Architect(Reviewer):
     """
 
     role = BotRole.ARCHITECT
-    persona_filename = "architect_0.5.1.md"
+    persona_filename = "architect_0.5.2.md"
     model_chain = PROXY_SONNET_CHAIN
 
 
@@ -936,7 +936,7 @@ class Sentinel(Reviewer):
     """
 
     role = BotRole.SENTINEL
-    persona_filename = "sentinel_0.4.3.md"
+    persona_filename = "sentinel_0.4.4.md"
     model_chain = PROXY_OPUS_CHAIN
 
 

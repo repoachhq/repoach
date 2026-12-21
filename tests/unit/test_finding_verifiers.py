@@ -50,6 +50,34 @@ def test_missing_test_refuted_when_symbol_exists(tmp_path: Path) -> None:
     assert method == "symbol_search"
 
 
+def test_missing_test_refuted_by_matching_tsx_test(tmp_path: Path) -> None:
+    (tmp_path / "frontend" / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "frontend" / "src" / "pages" / "DemoRedirectPage.tsx").write_text(
+        "export function DemoRedirectPage() { return null; }\n", encoding="utf-8"
+    )
+    test_file = tmp_path / "frontend" / "src" / "pages" / "__tests__" / "DemoRedirectPage.test.tsx"
+    test_file.parent.mkdir()
+    test_file.write_text(
+        'import { DemoRedirectPage } from "../DemoRedirectPage";\n'
+        'import { it, expect } from "vitest";\n'
+        'it("renders", () => { expect(DemoRedirectPage).toBeDefined(); });\n',
+        encoding="utf-8",
+    )
+
+    status, method, result = verify_finding(
+        _finding(
+            ClaimType.MISSING_TEST,
+            claim="no test for `DemoRedirectPage`",
+            file="frontend/src/pages/DemoRedirectPage.tsx",
+        ),
+        repo_root=tmp_path,
+    )
+
+    assert status is FindingStatus.REFUTED
+    assert method == "symbol_search"
+    assert "DemoRedirectPage.test.tsx" in result
+
+
 def test_missing_test_verified_when_absent(tmp_path: Path) -> None:
     (tmp_path / "tests").mkdir()
     status, _, _ = verify_finding(
