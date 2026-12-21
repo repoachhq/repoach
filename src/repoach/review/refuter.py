@@ -88,7 +88,7 @@ from .spec import load_spec
 _log = get_logger(__name__)
 
 _PROMPTS_DIR = prompts_dir()
-_PERSONA = "refuter_0.3.0.md"
+_PERSONA = "refuter_0.3.1.md"
 
 _VERDICT_LINE = re.compile(r"^VERDICT:\s*(\{.*\})\s*$")
 """The judge's verdict line — column one, nothing after the object.

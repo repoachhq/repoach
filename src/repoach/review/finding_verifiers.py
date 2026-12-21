@@ -23,6 +23,8 @@ from typing import Literal
 
 from ..core.logging import get_logger
 from ..gates.config import GatesConfig, applicable, load_gates_config
+from ..gates.selectors import is_js_test_file
+from ..lint.no_hardcoded_values import scan_file as scan_hardcoded
 from ..lint.no_inline_comments import scan_file as scan_inline
 from ..lint.no_silent_except import scan_file as scan_silent
 from .findings import (
@@ -37,6 +39,7 @@ from .hallucination_guard import (
     _extract_missing_test_symbols,
     make_repo_file_reader,
 )
+from .spec_gate import vitest_test_bodies
 
 _log = get_logger(__name__)
 
@@ -171,6 +174,19 @@ def is_python_test_file(path: str, test_roots: tuple[str, ...] = ()) -> bool:
     )
 
 
+def _is_js_source_file(path: str) -> bool:
+    return PurePosixPath(path).suffix in {
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mts",
+        ".cts",
+        ".mjs",
+        ".cjs",
+    }
+
+
 def _git_out(repo_root: Path, *args: str) -> str | None:
     """Return the stdout of a read-only ``git`` command, ``None`` when it fails."""
     try:
@@ -215,6 +231,9 @@ def _walked_files(repo_root: Path) -> list[str]:
 _DEFINITION = re.compile(r"^[ \t]*(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)", re.MULTILINE)
 """A ``def`` / ``class`` line of a Python test file and the name it defines."""
 
+_JS_BACKTICK_SYMBOL = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
+"""Backtick-quoted identifier in a JS/TS missing-test claim."""
+
 
 @dataclass(frozen=True)
 class _TestIndex:
@@ -225,7 +244,7 @@ class _TestIndex:
     at: str
 
 
-_INDEX_CACHE: dict[tuple[str, str, tuple[str, ...]], _TestIndex] = {}
+_INDEX_CACHE: dict[tuple[str, str, tuple[str, ...], str], _TestIndex] = {}
 """Test-name indexes of git trees, keyed by ``(root, head sha, test roots)``."""
 
 _INDEX_CACHE_SIZE = 8
@@ -233,12 +252,17 @@ _INDEX_CACHE_SIZE = 8
 
 
 def _build_index(
-    repo_root: Path, paths: list[str], test_roots: tuple[str, ...], at: str
+    repo_root: Path,
+    paths: list[str],
+    test_roots: tuple[str, ...],
+    at: str,
+    include_js: bool = False,
 ) -> _TestIndex:
-    """Read every Python test file among ``paths`` once and index its definitions."""
+    """Read test files among ``paths`` once and index their definitions."""
     candidates = sorted(p for p in paths if is_python_test_file(p, test_roots))
+    js_candidates = sorted(p for p in paths if include_js and is_js_test_file(p))
     where: dict[str, str] = {}
-    for path in candidates:
+    for path in [*candidates, *js_candidates]:
         try:
             text = (repo_root / path).read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -249,10 +273,21 @@ def _build_index(
             if name not in where:
                 line = text.count("\n", 0, match.start()) + 1
                 where[name] = f"{path}:{line}"
-    return _TestIndex(where=where, searched=len(candidates), at=at)
+        if path in js_candidates:
+            bodies = vitest_test_bodies(text)
+            for match in re.finditer(r"\b[A-Za-z_]\w*\b", text):
+                where.setdefault(
+                    match.group(0), f"{path}:{text.count(chr(10), 0, match.start()) + 1}"
+                )
+            for body in bodies:
+                for match in re.finditer(r"\b[A-Za-z_]\w*\b", body):
+                    where.setdefault(match.group(0), f"{path}:1")
+    return _TestIndex(where=where, searched=len(candidates) + len(js_candidates), at=at)
 
 
-def _test_index(repo_root: Path, test_roots: tuple[str, ...]) -> _TestIndex:
+def _test_index(
+    repo_root: Path, test_roots: tuple[str, ...], include_js: bool = False
+) -> _TestIndex:
     """Return the test-name index of ``repo_root``, built once per git head.
 
     A git work tree is listed and read once per ``(root, head sha, test
@@ -261,15 +296,15 @@ def _test_index(repo_root: Path, test_roots: tuple[str, ...]) -> _TestIndex:
     """
     head = _head_of(repo_root)
     if head is None:
-        return _build_index(repo_root, _walked_files(repo_root), test_roots, "")
-    key = (str(repo_root.resolve()), head, test_roots)
+        return _build_index(repo_root, _walked_files(repo_root), test_roots, "", include_js)
+    key = (str(repo_root.resolve()), head, test_roots, str(include_js))
     cached = _INDEX_CACHE.get(key)
     if cached is not None:
         return cached
     tracked = _tracked_files(repo_root)
     if tracked is None:
-        return _build_index(repo_root, _walked_files(repo_root), test_roots, "")
-    index = _build_index(repo_root, tracked, test_roots, head[:7])
+        return _build_index(repo_root, _walked_files(repo_root), test_roots, "", include_js)
+    index = _build_index(repo_root, tracked, test_roots, head[:7], include_js)
     if len(_INDEX_CACHE) >= _INDEX_CACHE_SIZE:
         _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
     _INDEX_CACHE[key] = index
@@ -277,7 +312,11 @@ def _test_index(repo_root: Path, test_roots: tuple[str, ...]) -> _TestIndex:
 
 
 def find_tests_by_name(
-    repo_root: Path, targets: list[str], test_roots: tuple[str, ...] = ()
+    repo_root: Path,
+    targets: list[str],
+    test_roots: tuple[str, ...] = (),
+    *,
+    include_js: bool = False,
 ) -> TestSearch:
     """Look for ``def`` / ``class`` of each target in every Python test file of the tree.
 
@@ -291,11 +330,12 @@ def find_tests_by_name(
         repo_root: Root of the tree to search.
         targets: Test names to look for (``test_``-prefixed).
         test_roots: The project's configured test roots.
+        include_js: Also index ``*.test.*`` / ``*.spec.*`` JS and TS files.
 
     Returns:
         The :class:`TestSearch`; ``found`` keeps the order of ``targets``.
     """
-    index = _test_index(repo_root, test_roots)
+    index = _test_index(repo_root, test_roots, include_js)
     found = tuple((t, index.where[t]) for t in targets if t in index.where)
     return TestSearch(found=found, searched=index.searched, at=index.at)
 
@@ -337,11 +377,29 @@ def _verify_missing_test(
     (SP-MISSING-TEST-VERIFIER-SCOPE), and a test written in
     ``api/tests/`` must (SP-GATE-REVERIFIES-AT-HEAD G11).
     """
+    is_js = _is_js_source_file(finding.file)
     symbols = _extract_missing_test_symbols(finding.claim)
+    if not symbols and is_js:
+        symbols = list(
+            dict.fromkeys(match.group(1) for match in _JS_BACKTICK_SYMBOL.finditer(finding.claim))
+        )
+        if not symbols and finding.file:
+            stem = PurePosixPath(finding.file).stem
+            if stem:
+                symbols = [stem]
     if not symbols:
         return FindingStatus.PROPOSED, "symbol_search", "no checkable symbol"
-    targets = _missing_test_search_targets(symbols)
-    search = find_tests_by_name(repo_root, targets, config.test_roots)
+    targets = (
+        list(dict.fromkeys([*symbols, *_missing_test_search_targets(symbols)]))
+        if is_js
+        else _missing_test_search_targets(symbols)
+    )
+    search = find_tests_by_name(
+        repo_root,
+        targets,
+        config.test_roots,
+        include_js=is_js,
+    )
     if search.found:
         target, where = search.found[0]
         return FindingStatus.REFUTED, "symbol_search", f"{target} exists at {where}"
@@ -395,7 +453,7 @@ def _verify_lint(
     target = repo_root / finding.file
     if not target.is_file():
         return FindingStatus.PROPOSED, "lint_scan", "file absent"
-    violations = len(scan_inline(target)) + len(scan_silent(target))
+    violations = len(scan_inline(target)) + len(scan_silent(target)) + len(scan_hardcoded(target))
     if violations:
         return FindingStatus.VERIFIED, "lint_scan", f"{violations} violation(s)"
     return FindingStatus.REFUTED, "lint_scan", "file clean"
