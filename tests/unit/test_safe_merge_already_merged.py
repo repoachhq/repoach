@@ -19,6 +19,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -138,14 +139,14 @@ fi
 exit "${FAKE_CI_RC:-0}"
 """
 
-_CRASHING_HELPER_PYTHON = """#!/usr/bin/env bash
-if [[ " $* " == *" repoach.review.safe_merge_verdict $FAKE_CRASHING_SUBCOMMAND "* ]] ; then
+_HELPER_PYTHON = """#!/usr/bin/env bash
+if [[ -n "$FAKE_CRASHING_SUBCOMMAND" && " $* " == *" repoach.review.safe_merge_verdict $FAKE_CRASHING_SUBCOMMAND "* ]] ; then
     echo "Traceback (most recent call last): injected $FAKE_CRASHING_SUBCOMMAND helper crash" >&2
     exit 1
 fi
 exec "$FAKE_REAL_PYTHON" "$@"
 """
-"""A ``python`` on PATH whose verdict-helper run of one subcommand crashes; every other run is real."""
+"""A PATH shim for pytest's interpreter, optionally crashing one verdict-helper subcommand."""
 
 _UNKNOWN_FACTS = {
     "ci_green": False,
@@ -254,12 +255,9 @@ def _run(
     branch_file.write_text(f"{_ORIGINAL_BRANCH}\n", encoding="utf-8")
 
     env = dict(os.environ)
-    if helper_crashes_on is not None:
-        real_python = shutil.which("python", path=env.get("PATH"))
-        assert real_python is not None
-        env["FAKE_REAL_PYTHON"] = real_python
-        env["FAKE_CRASHING_SUBCOMMAND"] = helper_crashes_on
-        _make_executable(fake_bin / "python", _CRASHING_HELPER_PYTHON)
+    env["FAKE_REAL_PYTHON"] = sys.executable
+    env["FAKE_CRASHING_SUBCOMMAND"] = helper_crashes_on or ""
+    _make_executable(fake_bin / "python", _HELPER_PYTHON)
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["FAKE_CALL_LOG"] = str(call_log)
     env["FAKE_GATE_JSON"] = str(gate_file)
@@ -317,6 +315,36 @@ def test_gate_already_merged_exits_zero_without_merging(tmp_path: Path) -> None:
     assert "stale head" not in out
     assert '"ci_green": "unknown"' in out
     assert '"ci_green": false' not in out
+    assert "MERGE_FAKE_INVOKED" not in calls
+    assert _restored_last(calls), calls
+
+
+@pytest.mark.parametrize("helper_crashes_on", [None, "pr-state"])
+def test_verdict_helper_ignores_path_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper_crashes_on: str | None
+) -> None:
+    """The Bash fixture uses pytest's interpreter even if the host Python is broken."""
+    host_bin = tmp_path / "host_bin"
+    host_bin.mkdir()
+    _make_executable(host_bin / "python", "#!/usr/bin/env bash\necho 'wrong Python' >&2\nexit 65\n")
+    monkeypatch.setenv("PATH", str(host_bin), prepend=os.pathsep)
+
+    result, calls = _run(
+        tmp_path,
+        gate=_ALREADY_MERGED_GATE,
+        remote_sha="",
+        pr_state=_MERGED_STATE,
+        helper_crashes_on=helper_crashes_on,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "wrong Python" not in out
+    if helper_crashes_on is None:
+        assert "PR #42 merged by app/repoach-merge at abcdef1; local gate steps 1-4 passed" in out
+    else:
+        assert "injected pr-state helper crash" in out
+        assert "PR #42 already merged (ALREADY_MERGED: #42 is already merged into 'develop')" in out
     assert "MERGE_FAKE_INVOKED" not in calls
     assert _restored_last(calls), calls
 
